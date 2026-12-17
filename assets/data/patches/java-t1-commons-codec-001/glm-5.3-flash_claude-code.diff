@@ -1,0 +1,300 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..8a76177 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -28,7 +28,7 @@ import java.util.function.BiConsumer;
+  * commonly used in Bitcoin and other blockchain systems.
+  * </p>
+  * <p>
+- * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted using BigInteger arithmetic. This is
++ * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted. This is
+  * necessary because Base58 encoding/decoding requires access to the complete data to properly handle leading zeros.
+  * </p>
+  * <p>
+@@ -90,6 +90,50 @@ public class Base58 extends BaseNCodec {
+     }
+     private static final BigInteger BASE = BigInteger.valueOf(58);
+ 
++    /**
++     * Number of Base58 digits combined into one decoding chunk. Five digits are less than 58^5 = 656,356,768, so a chunk fits into an unsigned 32-bit limb and the
++     * per-limb product {@code limb * 58^5 + chunk} stays below 2^63 during the limb-wise combine step of {@link #decodeDigits}.
++     */
++    private static final int DIGITS_PER_CHUNK = 5;
++
++    /** 58 raised to {@link #DIGITS_PER_CHUNK}; the radix of one decoding chunk. */
++    private static final long CHUNK_BASE = 656356768L;
++
++    /** Lookup of 58^shift for shift in {@code [0, DIGITS_PER_CHUNK)}. */
++    // @formatter:off
++    private static final long[] CHUNK_DIGIT_POW = {
++            1L,
++            58L,
++            3364L,
++            195112L,
++            11316496L
++    };
++    // @formatter:on
++
++    /**
++     * Maximum number of digits decoded by the direct limb-wise Horner loop. Longer inputs are decoded by {@link #decodeDigitsLarge}, which halves the digit
++     * range recursively and combines the halves with a single big multiplication, trading the quadratic Horner cost for sub-quadratic {@link BigInteger}
++     * multiplication.
++     */
++    private static final int DECODE_SPLIT_THRESHOLD = 512;
++
++    /**
++     * Growable cache of 58^n for n in {@code [0, DECODE_SPLIT_THRESHOLD]}, indexed by digit count. Powers beyond the cached range are computed by halved
++     * products and then cached, so every distinct exponent is computed at most once per JVM.
++     */
++    private static BigInteger[] CHUNK_POW58 = new BigInteger[DECODE_SPLIT_THRESHOLD + 1];
++
++    /** The number of initialized entries in {@link #CHUNK_POW58}; slots beyond it may be null. */
++    private static int chunkPow58High = DECODE_SPLIT_THRESHOLD + 1;
++
++    static {
++        BigInteger value = BigInteger.ONE;
++        for (int i = 0; i < CHUNK_POW58.length; i++) {
++            CHUNK_POW58[i] = value;
++            value = value.multiply(BASE);
++        }
++    }
++
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+ 
+@@ -219,8 +263,11 @@ public class Base58 extends BaseNCodec {
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * Leading characters that match the first Base58 alphabet entry represent leading zero bytes in the binary data.
++     * </p>
++     * <p>
++     * The conversion is delegated to {@link #decodeDigits}: the digits are combined in chunks of {@link #DIGITS_PER_CHUNK} through a limb-wise Horner
++     * evaluation (or, for long inputs, a sub-quadratic split-and-multiply), and the decoded bytes are prefixed with one zero byte per leading zero digit.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+@@ -228,31 +275,160 @@ public class Base58 extends BaseNCodec {
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+     private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
+-        int leadingZeros = 0;
++        final int leadingZeros = countLeadingZeroDigits(base58);
++        final byte[] decoded = decodeDigits(base58, leadingZeros, base58.length);
++        final byte[] result;
++        if (leadingZeros == 0) {
++            result = decoded;
++        } else {
++            result = new byte[leadingZeros + decoded.length];
++            System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
++        }
++        final byte[] buffer = ensureBufferSize(result.length, context);
++        System.arraycopy(result, 0, buffer, context.pos, result.length);
++        context.pos += result.length;
++    }
++
++    /**
++     * Counts the leading digits that map to zero bytes, that is the digits equal to the first Base58 alphabet entry.
++     *
++     * @param base58 The Base58 encoded data.
++     * @return The number of leading zero-valued digits.
++     */
++    private int countLeadingZeroDigits(final byte[] base58) {
+         final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        int leadingZeros = 0;
++        while (leadingZeros < base58.length && (base58[leadingZeros] & 0xff) == zero) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
+-        for (int i = base58.length - 1; i >= leadingZeros; i--) {
+-            final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
+-                throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
++        return leadingZeros;
++    }
++
++    /**
++     * Decodes the digit range {@code [from, to)} of {@code base58} into the unsigned payload bytes.
++     * <p>
++     * Ranges of at most {@link #DECODE_SPLIT_THRESHOLD} digits are combined most significant chunk first with a limb-wise Horner evaluation over a little-endian
++     * array of unsigned 32-bit limbs, and the normalized limbs are emitted as big-endian bytes directly, so no {@link BigInteger} is allocated. Longer ranges
++     * are delegated to {@link #decodeDigitsLarge}, which trades the quadratic Horner cost for sub-quadratic {@link BigInteger} multiplication.
++     * </p>
++     *
++     * @param base58 The Base58 encoded data.
++     * @param from   The index of the first digit of the range to decode.
++     * @param to     The index after the last digit of the range to decode.
++     * @return The decoded bytes, empty if no digits remain; leading zero digits are the caller's responsibility.
++     * @throws IllegalArgumentException if the data contains an invalid character.
++     */
++    private byte[] decodeDigits(final byte[] base58, final int from, final int to) {
++        final int digits = to - from;
++        if (digits == 0) {
++            return EMPTY_BYTE_ARRAY;
++        }
++        if (digits > DECODE_SPLIT_THRESHOLD) {
++            return toUnsignedBytes(decodeDigitsLarge(base58, from, digits));
++        }
++        final int chunks = (digits + DIGITS_PER_CHUNK - 1) / DIGITS_PER_CHUNK;
++        final long[] limbs = new long[chunks];
++        int top = 0;
++        // Horner over the chunk bases, most significant chunk first: a chunk of k digits contributes
++        // value = value * 58^k + chunk, evaluated limb-wise over the whole little-endian array. Only
++        // the final chunk may be shorter than DIGITS_PER_CHUNK digits.
++        for (int i = from; i < to; i += DIGITS_PER_CHUNK) {
++            final int end = Math.min(i + DIGITS_PER_CHUNK, to);
++            final int count = end - i;
++            final long multiplier = count == DIGITS_PER_CHUNK ? CHUNK_BASE : CHUNK_DIGIT_POW[count];
++            long chunk = 0;
++            for (int j = i; j < end; j++) {
++                final int b = base58[j] & 0xff;
++                final int digit = b < decodeTable.length ? decodeTable[b] : -1;
++                if (digit < 0) {
++                    throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
++                }
++                chunk = chunk * 58 + digit;
++            }
++            // Multiply the accumulated limbs by 58^count and add the chunk; the add carries at most
++            // one limb past the current top.
++            long carry = chunk;
++            for (int g = 0; g <= top || carry != 0; g++) {
++                final long t = (g <= top ? limbs[g] : 0) * multiplier + (carry & 0xffffffffL) + (carry >>> 32);
++                if (g < limbs.length) {
++                    limbs[g] = t & 0xffffffffL;
++                }
++                carry = t >>> 32;
++                if (g > top) {
++                    top = g;
++                }
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++        while (top > 0 && limbs[top] == 0) {
++            top--;
++        }
++        // Emit the limbs as big-endian bytes, most significant limb first; the top limb contributes
++        // only its significant bytes, every lower limb fills exactly four.
++        final int bytesInTop = (64 - Long.numberOfLeadingZeros(limbs[top]) + 7) >>> 3;
++        final byte[] out = new byte[4 * top + bytesInTop];
++        for (int k = 0; k < bytesInTop; k++) {
++            out[k] = (byte) (limbs[top] >>> (8 * (bytesInTop - 1 - k)));
++        }
++        for (int g = top - 1; g >= 0; g--) {
++            final long v = limbs[g];
++            final int off = bytesInTop + 4 * (top - 1 - g);
++            out[off] = (byte) (v >>> 24);
++            out[off + 1] = (byte) (v >>> 16);
++            out[off + 2] = (byte) (v >>> 8);
++            out[off + 3] = (byte) v;
++        }
++        return out;
++    }
++
++    /**
++     * Decodes {@code digits} digits starting at {@code from} recursively: the digit range is split near the middle, both halves are decoded to unsigned
++     * magnitudes, and the combination is a single multiply-add, {@code high * 58^lowDigits + low}, which {@link BigInteger} evaluates with its sub-quadratic
++     * algorithms. Only leaf ranges up to {@link #DECODE_SPLIT_THRESHOLD} digits run the quadratic limb-wise Horner loop, so the total cost drops from quadratic
++     * in the input length to that of a few big multiplications per level.
++     *
++     * @param base58 The Base58 encoded data.
++     * @param from   The index of the first digit of the range.
++     * @param digits The number of digits in the range.
++     * @return The unsigned magnitude of the decoded value; sign bit not set.
++     * @throws IllegalArgumentException if the data contains an invalid character.
++     */
++    private BigInteger decodeDigitsLarge(final byte[] base58, final int from, final int digits) {
++        if (digits <= DECODE_SPLIT_THRESHOLD) {
++            return new BigInteger(1, decodeDigits(base58, from, from + digits));
++        }
++        // Split near the middle; the low digit count is rounded to a chunk multiple so the shift
++        // 58^lowDigits below DECODE_SPLIT_THRESHOLD comes from the cache (deeper splits recurse).
++        int lowDigits = digits / 2 / DIGITS_PER_CHUNK * DIGITS_PER_CHUNK;
++        if (lowDigits == 0) {
++            lowDigits = DIGITS_PER_CHUNK;
++        }
++        final int lowFrom = from + digits - lowDigits;
++        final BigInteger high = decodeDigitsLarge(base58, from, digits - lowDigits);
++        final BigInteger low = decodeDigitsLarge(base58, lowFrom, lowDigits);
++        return high.multiply(powerOf58(lowDigits)).add(low);
++    }
++
++    /**
++     * Returns 58^n, from the cache for n up to {@link #DECODE_SPLIT_THRESHOLD} and by halved products above it, storing each newly computed power back into the
++     * cache so it is built at most once. Callers must not mutate the returned instance.
++     *
++     * @param n The exponent.
++     * @return 58^n.
++     */
++    private static BigInteger powerOf58(final int n) {
++        if (n < chunkPow58High && CHUNK_POW58[n] != null) {
++            return CHUNK_POW58[n];
++        }
++        final int half = n / 2;
++        final BigInteger result = powerOf58(half).multiply(powerOf58(n - half));
++        // Grow the cache geometrically; powers are pure values, sharing them is safe.
++        if (n >= chunkPow58High) {
++            int newLen = Math.max(chunkPow58High * 2, n + 1);
++            CHUNK_POW58 = Arrays.copyOf(CHUNK_POW58, newLen);
++            chunkPow58High = newLen;
++        }
++        CHUNK_POW58[n] = result;
++        return result;
+     }
+ 
+     /**
+@@ -294,6 +470,32 @@ public class Base58 extends BaseNCodec {
+         code(array, offset, length, context, this::convertFromBase58);
+     }
+ 
++    /**
++     * Decodes a byte array containing characters in the Base58 alphabet.
++     * <p>
++     * Base58 decoding needs the whole input before any output can be produced, so this override skips the per-call accumulation of the generic
++     * {@link BaseNCodec#decode(byte[])} path and converts the array directly. The result is identical to the accumulated path, which would convert exactly this
++     * array at EOF.
++     * </p>
++     *
++     * @param array A byte array containing Base58 character data.
++     * @return A byte array containing binary data.
++     */
++    @Override
++    public byte[] decode(final byte[] array) {
++        if (BinaryCodec.isEmpty(array)) {
++            return array;
++        }
++        final int leadingZeros = countLeadingZeroDigits(array);
++        final byte[] decoded = decodeDigits(array, leadingZeros, array.length);
++        if (leadingZeros == 0) {
++            return decoded;
++        }
++        final byte[] result = new byte[leadingZeros + decoded.length];
++        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
++        return result;
++    }
++
+     /**
+      * Encodes the given binary data as Base58.
+      * <p>
+@@ -341,7 +543,6 @@ public class Base58 extends BaseNCodec {
+         }
+         return base58;
+     }
+-
+     /**
+      * Returns whether or not the {@code octet} is in the Base58 alphabet.
+      *

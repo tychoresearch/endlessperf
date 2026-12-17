@@ -1,0 +1,439 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+index 71f8ccd..4e5b583 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+@@ -81,6 +81,9 @@ public class ByteChannel(public val autoFlush: Boolean = false) : ByteReadChanne
+ 
+     @OptIn(InternalAPI::class)
+     private fun moveFlushToReadBuffer() {
++        // Nothing has been flushed: no need to lock, and the writer can't be waiting for the flush buffer to drain
++        if (flushBufferSize == 0) return
++
+         synchronized(flushBufferMutex) {
+             flushBuffer.transferTo(_readBuffer)
+             flushBufferSize = 0
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..0119e0b 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -441,45 +441,76 @@ public suspend fun ByteReadChannel.readUTF8LineTo(
+         }
+     }
+ 
+-    Buffer().use { lineBuffer ->
+-        while (!isClosedForRead) {
+-            while (!readBuffer.exhausted()) {
+-                when (val b = readBuffer.readByte()) {
+-                    CR -> {
+-                        // Check if LF follows CR after awaiting
+-                        if (readBuffer.exhausted()) awaitContent()
+-                        if (readBuffer.buffer[0] == LF) {
+-                            checkLineEndingAllowed(LineEndingMode.CRLF)
+-                            readBuffer.discard(1)
+-                        } else {
+-                            checkLineEndingAllowed(LineEndingMode.CR)
+-                        }
+-                        out.append(lineBuffer.readString())
+-                        return true
+-                    }
+-
+-                    LF -> {
+-                        checkLineEndingAllowed(LineEndingMode.LF)
+-                        out.append(lineBuffer.readString())
+-                        return true
+-                    }
++    // Holds the beginning of the line when it doesn't fit in the head segment
++    var lineBuffer: Buffer? = null
++    while (!isClosedForRead) {
++        while (true) {
++            val source = readBuffer
++            if (source.exhausted()) break
++            val buffer = source.buffer
++
++            val delimiter = buffer.lineDelimiterInHead()
++            if (delimiter < 0) {
++                val partial = lineBuffer ?: Buffer().also { lineBuffer = it }
++                buffer.readTo(partial, -1L - delimiter)
++                continue
++            }
+ 
+-                    else -> lineBuffer.writeByte(b)
++            val line = buffer.readLine(lineBuffer, delimiter.toLong())
++            if (buffer.readByte() == CR) {
++                // Check if LF follows CR after awaiting
++                if (readBuffer.exhausted()) awaitContent()
++                if (readBuffer.buffer[0] == LF) {
++                    checkLineEndingAllowed(LineEndingMode.CRLF)
++                    readBuffer.discard(1)
++                } else {
++                    checkLineEndingAllowed(LineEndingMode.CR)
+                 }
++            } else {
++                checkLineEndingAllowed(LineEndingMode.LF)
+             }
+-            if (lineBuffer.size >= max) {
+-                throw TooLongLineException("Line exceeds limit of $max characters")
+-            }
+-
+-            awaitContent()
++            out.append(line)
++            return true
++        }
++        if ((lineBuffer?.size ?: 0L) >= max) {
++            throw TooLongLineException("Line exceeds limit of $max characters")
+         }
+ 
+-        return (lineBuffer.size > 0).also { remaining ->
+-            if (remaining) {
+-                out.append(lineBuffer.readString())
+-            }
++        awaitContent()
++    }
++
++    val partial = lineBuffer
++    if (partial == null || partial.exhausted()) return false
++    out.append(partial.readString())
++    return true
++}
++
++/**
++ * Returns the offset of the first CR or LF in the head segment, or `-1 - size of the head segment` if there is none.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.lineDelimiterInHead(): Int {
++    var result = 0
++    UnsafeBufferOperations.readFromHead(this) { array, start, end ->
++        var index = start
++        while (index < end) {
++            val b = array[index]
++            if (b == CR || b == LF) break
++            index++
+         }
++        result = if (index < end) index - start else -1 - (end - start)
++        0
+     }
++    return result
++}
++
++/**
++ * Reads a line of [count] bytes, preceded by the bytes accumulated in [partial] if any.
++ */
++private fun Buffer.readLine(partial: Buffer?, count: Long): String {
++    if (partial == null || partial.exhausted()) return readString(count)
++    readTo(partial, count)
++    return partial.readString()
+ }
+ 
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+@@ -546,12 +577,11 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+ /**
+  * Reads bytes from the ByteReadChannel until a specified sequence of bytes is encountered or the specified limit is reached.
+  *
+- * This uses the KMP algorithm for finding the string match using a partial match table.
++ * The input is scanned a segment at a time, using the Boyer-Moore-Horspool algorithm when possible.
+  *
+  *
+  * [Report a problem](https://ktor.io/feedback/?fqname=io.ktor.utils.io.readUntil)
+  *
+- * @see [Knuth–Morris–Pratt algorithm](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)
+  * @param matchString The sequence of bytes to look for.
+  * @param writeChannel The channel to write the read bytes to.
+  * @param limit The maximum number of bytes to read before throwing an exception.
+@@ -559,6 +589,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,73 +599,215 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
+-    var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
+-    var rc = 0L
+-
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
+-    }
+-
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
+-        }
+-    }
++    val search = MatchStringSearch(matchString.toByteArray(), limit)
+ 
+     while (!isClosedForRead) {
+-        val byte = readByte()
++        if (readBuffer.exhausted()) awaitContent()
++        if (readBuffer.exhausted()) throw EOFException("Not enough data available")
+ 
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
+-        }
++        val result = search.scanHead(readBuffer.buffer, writeChannel)
++        if (search.written) writeChannel.flushIfNeeded()
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
+-            }
+-        } else {
+-            writeChannel.writeByte(byte)
+-            rc++
+-        }
+-
+-        if (rc > limit) {
+-            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++        when (result) {
++            MatchStringSearch.FOUND -> return search.count
++            MatchStringSearch.LIMIT_EXCEEDED -> throw IOException(
++                "Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\""
++            )
+         }
+     }
+ 
+     if (ignoreMissing) {
+-        appendPartialMatch()
++        writeChannel.writeFully(search.pattern, 0, search.matchIndex)
+         writeChannel.flush()
+-        return rc
++        return search.count + search.matchIndex
+     }
+ 
+     throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
+ }
+ 
+ /**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
++ * State of [readUntil]: looks for [pattern] segment by segment, copying all the other bytes to the output.
++ *
++ * A partial match is dropped as soon as a byte mismatches, and only the mismatching byte may start a new match.
++ * When the first byte of the pattern doesn't occur again in it, this is the same as looking for the leftmost
++ * occurrence, so the Boyer-Moore-Horspool algorithm is used to skip over the input instead of inspecting every byte.
+  */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
++@OptIn(UnsafeIoApi::class, InternalAPI::class)
++private class MatchStringSearch(val pattern: ByteArray, private val limit: Long) {
++    /** The number of bytes matched so far, they are only written to the output if the match fails. */
++    var matchIndex = 0
+ 
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
++    /** The number of bytes written to the output. */
++    var count = 0L
++
++    /** Whether the last [scanHead] call has written anything. */
++    var written = false
++
++    private var status = CONTINUE
++
++    private val skipSearch = pattern.size > 1 && pattern.indexOf(pattern[0], 1) == -1
++    private var skipTable: IntArray? = null
++
++    /**
++     * Consumes the head segment of [source] (or its part up to the end of the match or the limit).
++     */
++    fun scanHead(source: Buffer, writeChannel: ByteWriteChannel): Int {
++        written = false
++        status = CONTINUE
++        var transfer = 0
++        var skip = 0
++
++        UnsafeBufferOperations.readFromHead(source) { array, start, end ->
++            if (skipSearch && matchIndex == 0 && limit - count >= end - start) {
++                val position = indexOf(array, start, end)
++                if (position >= 0) {
++                    transfer = position - start
++                    skip = pattern.size
++                    status = FOUND
++                } else {
++                    // Keep the trailing partial match: it may complete in the next segment
++                    val tail = partialMatchAtEnd(array, maxOf(start, end - pattern.size + 1), end)
++                    transfer = tail - start
++                    skip = end - tail
++                    matchIndex = skip
++                }
++                count += transfer
++                0
++            } else {
++                scanBytes(array, start, end, writeChannel) - start
++            }
+         }
+-        if (byteString[i] == byteString[j]) {
+-            j++
++
++        if (transfer > 0) {
++            source.readTo(writeChannel.writeBuffer, transfer.toLong())
++            written = true
+         }
+-        table[i] = j
++        if (skip > 0) source.skip(skip.toLong())
++        return status
+     }
+ 
+-    return table
++    /**
++     * Inspects the bytes one by one, until the partial match is resolved and skipping search can be used again.
++     * Returns the index of the first byte not consumed.
++     */
++    private fun scanBytes(array: ByteArray, start: Int, end: Int, writeChannel: ByteWriteChannel): Int {
++        val first = pattern[0]
++        var index = start
++        while (index < end) {
++            if (matchIndex == 0) {
++                if (skipSearch && limit - count >= end - index) break
++
++                val allowed = limit - count
++                val scanEnd = if (allowed < end - index) index + maxOf(allowed, 0L).toInt() + 1 else end
++                var position = index
++                while (position < scanEnd && array[position] != first) position++
++
++                if (position > index) {
++                    writeChannel.writeBuffer.write(array, index, position)
++                    written = true
++                    count += position - index
++                    index = position
++                }
++
++                if (index < scanEnd) {
++                    index++
++                    if (++matchIndex == pattern.size) {
++                        status = FOUND
++                        break
++                    }
++                }
++            } else {
++                val byte = array[index++]
++                if (byte != pattern[matchIndex]) {
++                    writeChannel.writeBuffer.write(pattern, 0, matchIndex)
++                    written = true
++                    count += matchIndex
++                    matchIndex = 0
++                }
++
++                if (byte == pattern[matchIndex]) {
++                    if (++matchIndex == pattern.size) {
++                        status = FOUND
++                        break
++                    }
++                } else {
++                    writeChannel.writeBuffer.writeByte(byte)
++                    written = true
++                    count++
++                }
++            }
++
++            if (count > limit) {
++                status = LIMIT_EXCEEDED
++                break
++            }
++        }
++        return index
++    }
++
++    /**
++     * Finds the leftmost occurrence of the pattern in `array[start, end)`, returns -1 if there is none.
++     */
++    private fun indexOf(array: ByteArray, start: Int, end: Int): Int {
++        val table = skipTable ?: buildSkipTable().also { skipTable = it }
++        val last = pattern.size - 1
++        val lastByte = pattern[last]
++        var position = start
++        while (position + last < end) {
++            val byte = array[position + last]
++            if (byte == lastByte) {
++                var index = 0
++                while (index < last && array[position + index] == pattern[index]) index++
++                if (index == last) return position
++            }
++            position += table[byte.toInt() and 0xff]
++        }
++        return -1
++    }
++
++    /**
++     * Returns the start of the suffix of `array[from, end)` that is a proper prefix of the pattern, or [end].
++     * There can be only one such suffix, as the first byte of the pattern doesn't occur again in it.
++     */
++    private fun partialMatchAtEnd(array: ByteArray, from: Int, end: Int): Int {
++        val first = pattern[0]
++        var position = from
++        while (position < end) {
++            if (array[position] == first) {
++                var index = 1
++                while (position + index < end && array[position + index] == pattern[index]) index++
++                if (position + index == end) return position
++            }
++            position++
++        }
++        return end
++    }
++
++    /**
++     * Builds the bad character shift table of the Boyer-Moore-Horspool algorithm.
++     */
++    private fun buildSkipTable(): IntArray {
++        val last = pattern.size - 1
++        val table = IntArray(256)
++        table.fill(pattern.size)
++        for (index in 0 until last) {
++            table[pattern[index].toInt() and 0xff] = last - index
++        }
++        return table
++    }
++
++    private fun ByteArray.indexOf(value: Byte, startIndex: Int): Int {
++        for (index in startIndex until size) {
++            if (this[index] == value) return index
++        }
++        return -1
++    }
++
++    companion object {
++        const val CONTINUE = 0
++        const val FOUND = 1
++        const val LIMIT_EXCEEDED = 2
++    }
+ }
+ 
+ // Used in formatting errors
+@@ -650,12 +823,23 @@ private fun ByteString.toSingleLineString() =
+  * @param byteString The ByteString to look for and skip if found.
+  * @return Returns `true` if the byteString was found and skipped, otherwise returns `false`.
+  */
++@OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.skipIfFound(byteString: ByteString): Boolean {
+-    if (peek(byteString.size) == byteString) {
+-        discard(byteString.size.toLong())
+-        return true
++    val count = byteString.size
++    if (isClosedForRead) return false
++    if (!awaitContent(count)) return false
++
++    val buffer = readBuffer.buffer
++    if (buffer.size < count) {
++        if (readBuffer.peek().readByteString(count) != byteString) return false
++    } else {
++        for (index in 0 until count) {
++            if (buffer[index.toLong()] != byteString[index]) return false
++        }
+     }
+-    return false
++
++    discard(count.toLong())
++    return true
+ }
+ 
+ /**

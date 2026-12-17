@@ -1,0 +1,245 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..27d6bf7 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -18,6 +18,13 @@ func haveCLMUL() bool
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
++// castagnoliSSE42x4 computes four independent CRC states over four consecutive
++// pieces of p.  The states are returned before the final complement so that
++// the pieces can be combined without making the CRC32 dependency chain
++// serial.
++//go:noescape
++func castagnoliSSE42x4(crc uint32, p []byte, states *[5]uint32)
++
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+@@ -26,8 +33,112 @@ func ieeeCLMUL(crc uint32, p []byte) uint32
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
++// A matrix in crc32Shift[i] maps bit i of a CRC state to the state produced by
++// shifting that bit through a number of zero bytes.  Consecutive entries are
++// powers of two bytes, which makes shifting a state by an arbitrary length
++// inexpensive when combining independently computed pieces.  The nibble table
++// makes applying a matrix eight table lookups instead of up to 32 branches.
++type crc32ShiftMatrix struct {
++	bits   [32]uint32
++	nibble [8][16]uint32
++}
++
++var crc32Shift = makeCRC32Shift()
++
++func crc32ShiftByte(crc uint32) uint32 {
++	for i := 0; i < 8; i++ {
++		if crc&1 != 0 {
++			crc = crc>>1 ^ Castagnoli
++		} else {
++			crc >>= 1
++		}
++	}
++	return crc
++}
++
++func crc32MatrixTimesBits(mat [32]uint32, vec uint32) uint32 {
++	var sum uint32
++	for i := 0; vec != 0; i++ {
++		if vec&1 != 0 {
++			sum ^= mat[i]
++		}
++		vec >>= 1
++	}
++	return sum
++}
++
++func makeCRC32Shift() [64]crc32ShiftMatrix {
++	var shift [64]crc32ShiftMatrix
++	for i := 0; i < 32; i++ {
++		shift[0].bits[i] = crc32ShiftByte(uint32(1) << uint(i))
++	}
++	for i := 1; i < len(shift); i++ {
++		for j := 0; j < 32; j++ {
++			shift[i].bits[j] = crc32MatrixTimesBits(shift[i-1].bits, shift[i-1].bits[j])
++		}
++	}
++	for i := range shift {
++		for j := 0; j < len(shift[i].nibble); j++ {
++			for k := 1; k < len(shift[i].nibble[j]); k++ {
++				shift[i].nibble[j][k] = shift[i].nibble[j][k&(k-1)] ^ shift[i].bits[j*4+bitIndex(uint32(k&-k))]
++			}
++		}
++	}
++	return shift
++}
++
++func bitIndex(bit uint32) int {
++	index := 0
++	for bit > 1 {
++		bit >>= 1
++		index++
++	}
++	return index
++}
++
++func crc32MatrixTimes(mat *crc32ShiftMatrix, vec uint32) uint32 {
++	return mat.nibble[0][vec&0xf] ^
++		mat.nibble[1][(vec>>4)&0xf] ^
++		mat.nibble[2][(vec>>8)&0xf] ^
++		mat.nibble[3][(vec>>12)&0xf] ^
++		mat.nibble[4][(vec>>16)&0xf] ^
++		mat.nibble[5][(vec>>20)&0xf] ^
++		mat.nibble[6][(vec>>24)&0xf] ^
++		mat.nibble[7][vec>>28]
++}
++
++func crc32ShiftState(crc uint32, length int) uint32 {
++	for i := 0; length != 0; i++ {
++		if length&1 != 0 {
++			crc = crc32MatrixTimes(&crc32Shift[i], crc)
++		}
++		length >>= 1
++	}
++	return crc
++}
++
++func updateCastagnoliParallel(crc uint32, p []byte) uint32 {
++	var states [5]uint32
++	castagnoliSSE42x4(crc, p, &states)
++
++	// The first state includes the caller's initial CRC.  The other three were
++	// started from a zero raw CRC by the assembly routine.  Concatenating raw
++	// CRC states consists of shifting the preceding state over the next piece
++	// and XORing in that piece's state.
++	leading := int(states[4])
++	remaining := len(p) - leading
++	part := (remaining >> 2) &^ 7
++	crc = crc32ShiftState(states[0], part) ^ states[1]
++	crc = crc32ShiftState(crc, part) ^ states[2]
++	crc = crc32ShiftState(crc, remaining-3*part) ^ states[3]
++	return ^crc
++}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
++		if len(p) >= 2048 {
++			return updateCastagnoliParallel(crc, p)
++		}
+ 		return castagnoliSSE42(crc, p)
+ 	}
+ 	// Use slicing-by-8 on larger inputs.
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..c1b6599 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -91,6 +91,109 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++// func castagnoliSSE42x4(crc uint32, p []byte, states *[5]uint32)
++TEXT ·castagnoliSSE42x4(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL R10, R10
++	XORL R11, R11
++
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++	XORQ R15, R15
++
++	// Align the common starting pointer.  The aligned remainder is divided
++	// into pieces whose starts are all 8-byte aligned.
++x4_align:
++	TESTQ CX, CX
++	JZ x4_aligned
++	MOVQ SI, R14
++	ANDQ $7, R14
++	JZ x4_aligned
++	CRC32B (SI), AX
++	INCQ SI
++	DECQ CX
++	INCQ R15
++	JMP x4_align
++
++x4_aligned:
++	MOVQ CX, DX
++	SHRQ $2, DX                 // length of each of the first three pieces
++	ANDQ $-8, DX                // keep all four piece starts aligned
++	LEAQ (SI)(DX*1), DI
++	LEAQ (DI)(DX*1), R8
++	LEAQ (R8)(DX*1), R9
++
++	MOVQ DX, R12
++	SHRQ $3, R12                // common number of 8-byte words
++	MOVQ R12, R14
++	SHRQ $1, R14                // two iterations per loop
++	TESTQ R14, R14
++	JZ x4_words_odd
++
++x4_words:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), R10
++	CRC32Q (R9), R11
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), BX
++	CRC32Q 8(R8), R10
++	CRC32Q 8(R9), R11
++	ADDQ $16, SI
++	ADDQ $16, DI
++	ADDQ $16, R8
++	ADDQ $16, R9
++	DECQ R14
++	JNZ x4_words
++
++x4_words_odd:
++	MOVQ R12, R14
++	ANDQ $1, R14
++	JZ x4_words_done
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), R10
++	CRC32Q (R9), R11
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	ADDQ $8, R9
++
++x4_words_done:
++	// The last piece contains the bytes left after the three equal pieces.
++	MOVQ CX, R12
++	SUBQ DX, R12
++	SUBQ DX, R12
++	SUBQ DX, R12
++	SUBQ DX, R12
++
++	CMPQ R12, $8
++	JB x4_tail3
++	CRC32Q (R9), R11
++	ADDQ $8, R9
++	SUBQ $8, R12
++
++x4_tail3:
++	TESTQ R12, R12
++	JZ x4_done
++
++x4_tail3_loop:
++	CRC32B (R9), R11
++	INCQ R9
++	DECQ R12
++	JNZ x4_tail3_loop
++
++x4_done:
++	MOVQ states+32(FP), R13
++	MOVL AX, 0(R13)
++	MOVL BX, 4(R13)
++	MOVL R10, 8(R13)
++	MOVL R11, 12(R13)
++	MOVL R15, 16(R13)
++	RET
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX

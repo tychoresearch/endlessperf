@@ -1,0 +1,621 @@
+diff --git a/cJSON.c b/cJSON.c
+index bc95cde..6f2b587 100644
+--- a/cJSON.c
++++ b/cJSON.c
+@@ -208,6 +208,450 @@ CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
+     }
+ }
+ 
++/*
++ * add_item_to_array used to walk from the head on every append, which is
++ * quadratic for large arrays and objects. The public cJSON layout cannot grow
++ * a tail pointer, and the first child's prev must stay NULL. Heap nodes are
++ * recorded here with a generation so an array/object can cache its tail
++ * without dangling after the node is freed or its address is reused. Stack
++ * cJSON values are simply absent and fall back to a walk. The table is libc
++ * malloc/free so custom hooks (and failing allocators) cannot turn a
++ * successful add into a failure, and so printing can still recognise libc free.
++ */
++typedef struct live_slot
++{
++    cJSON *key; /* NULL empty, &live_tomb_obj tombstone */
++    cJSON *tail;
++    unsigned int gen;
++    unsigned int tail_gen;
++} live_slot;
++
++static live_slot *live_slots = NULL;
++static size_t live_cap = 0;
++static size_t live_count = 0;
++static size_t live_used = 0;
++static unsigned int live_gen_counter = 0;
++static cJSON live_tomb_obj;
++static const cJSON *live_hot_array = NULL;
++static cJSON *live_hot_tail = NULL;
++static live_slot *live_hot_slot = NULL;
++static cJSON *live_last_reg = NULL;
++static unsigned int live_last_gen = 0;
++
++static size_t live_hash_ptr(const cJSON *pointer)
++{
++    size_t bits = 0;
++
++    /* Hash the address bits. memcpy avoids a pointer-to-integer cast. */
++    memcpy(&bits, &pointer, sizeof(pointer));
++    bits ^= bits >> 16;
++    bits *= (size_t)0x9e3779b1u;
++    bits ^= bits >> 13;
++    return bits;
++}
++
++static unsigned int live_gen_next(void)
++{
++    live_gen_counter++;
++    if (live_gen_counter == 0u)
++    {
++        live_gen_counter = 1u;
++    }
++    return live_gen_counter;
++}
++
++static live_slot *live_lookup(const cJSON *key, cJSON_bool for_insert)
++{
++    size_t mask = 0;
++    size_t index = 0;
++    size_t first_tomb = (size_t)-1;
++    size_t probes = 0;
++    live_slot *slot = NULL;
++
++    if ((key == NULL) || (live_cap == 0) || (key == &live_tomb_obj))
++    {
++        return NULL;
++    }
++
++    mask = live_cap - 1;
++    index = live_hash_ptr(key) & mask;
++    while (probes < live_cap)
++    {
++        slot = &live_slots[index];
++        if (slot->key == NULL)
++        {
++            if (!for_insert)
++            {
++                return NULL;
++            }
++            if (first_tomb != (size_t)-1)
++            {
++                return &live_slots[first_tomb];
++            }
++            return slot;
++        }
++        if (slot->key == &live_tomb_obj)
++        {
++            if (for_insert && (first_tomb == (size_t)-1))
++            {
++                first_tomb = index;
++            }
++        }
++        else if (slot->key == key)
++        {
++            return slot;
++        }
++        index = (index + 1) & mask;
++        probes++;
++    }
++
++    if (for_insert && (first_tomb != (size_t)-1))
++    {
++        return &live_slots[first_tomb];
++    }
++    return NULL;
++}
++
++static void live_reinsert(const live_slot *entry)
++{
++    live_slot *slot = NULL;
++
++    slot = live_lookup(entry->key, true);
++    if (slot == NULL)
++    {
++        return;
++    }
++    slot->key = entry->key;
++    slot->tail = entry->tail;
++    slot->gen = entry->gen;
++    slot->tail_gen = entry->tail_gen;
++    live_count++;
++    live_used++;
++}
++
++static cJSON_bool live_grow(void)
++{
++    size_t new_cap = 16;
++    size_t i = 0;
++    size_t old_cap = 0;
++    live_slot *fresh = NULL;
++    live_slot *old_slots = NULL;
++
++    if (live_cap != 0)
++    {
++        if (live_cap > (((size_t)-1) / 2))
++        {
++            return false;
++        }
++        new_cap = live_cap * 2;
++    }
++    if (new_cap > (((size_t)-1) / sizeof(live_slot)))
++    {
++        return false;
++    }
++
++    fresh = (live_slot*)malloc(new_cap * sizeof(live_slot));
++    if (fresh == NULL)
++    {
++        return false;
++    }
++    memset(fresh, 0, new_cap * sizeof(live_slot));
++
++    old_slots = live_slots;
++    old_cap = live_cap;
++    live_slots = fresh;
++    live_cap = new_cap;
++    live_count = 0;
++    live_used = 0;
++    /* old slot pointers are about to be freed */
++    live_hot_slot = NULL;
++
++    if (old_slots != NULL)
++    {
++        for (i = 0; i < old_cap; i++)
++        {
++            if ((old_slots[i].key != NULL) && (old_slots[i].key != &live_tomb_obj))
++            {
++                live_reinsert(&old_slots[i]);
++            }
++        }
++        free(old_slots);
++    }
++
++    return true;
++}
++
++static unsigned int live_generation(const cJSON *node)
++{
++    live_slot *slot = NULL;
++
++    slot = live_lookup(node, false);
++    if (slot == NULL)
++    {
++        return 0;
++    }
++    return slot->gen;
++}
++
++static cJSON_bool live_tail_is_linked(const cJSON *array, const cJSON *tail)
++{
++    if ((array == NULL) || (tail == NULL) || (array->child == NULL) || (tail->next != NULL))
++    {
++        return false;
++    }
++    if (tail == array->child)
++    {
++        return true;
++    }
++    if ((tail->prev != NULL) && (tail->prev->next == tail))
++    {
++        return true;
++    }
++    return false;
++}
++
++static void live_set_tail(cJSON *array, cJSON *tail)
++{
++    live_slot *slot = NULL;
++    unsigned int gen = 0;
++
++    if (array == NULL)
++    {
++        return;
++    }
++    if ((array == live_hot_array) && (live_hot_slot != NULL) && (live_hot_slot->key == array))
++    {
++        slot = live_hot_slot;
++    }
++    else
++    {
++        slot = live_lookup(array, false);
++        if (slot == NULL)
++        {
++            if (live_hot_array == array)
++            {
++                live_hot_array = NULL;
++                live_hot_tail = NULL;
++                live_hot_slot = NULL;
++            }
++            return;
++        }
++    }
++
++    if ((tail != NULL) && (tail == live_last_reg))
++    {
++        gen = live_last_gen;
++    }
++    else
++    {
++        gen = (tail == NULL) ? 0u : live_generation(tail);
++    }
++    if (gen == 0u)
++    {
++        slot->tail = NULL;
++        slot->tail_gen = 0;
++        if (live_hot_array == array)
++        {
++            live_hot_array = NULL;
++            live_hot_tail = NULL;
++            live_hot_slot = NULL;
++        }
++        return;
++    }
++
++    slot->tail = tail;
++    slot->tail_gen = gen;
++    live_hot_array = array;
++    live_hot_tail = tail;
++    live_hot_slot = slot;
++}
++
++static cJSON *live_get_tail(const cJSON *array)
++{
++    live_slot *slot = NULL;
++    cJSON *tail = NULL;
++    unsigned int gen = 0;
++
++    if ((array == live_hot_array) && (live_hot_tail != NULL) && live_tail_is_linked(array, live_hot_tail))
++    {
++        return live_hot_tail;
++    }
++    if (live_hot_array == array)
++    {
++        live_hot_array = NULL;
++        live_hot_tail = NULL;
++        live_hot_slot = NULL;
++    }
++
++    slot = live_lookup(array, false);
++    if ((slot == NULL) || (slot->tail == NULL) || (slot->tail_gen == 0u))
++    {
++        return NULL;
++    }
++    tail = slot->tail;
++    gen = live_generation(tail);
++    if ((gen == 0u) || (gen != slot->tail_gen))
++    {
++        return NULL;
++    }
++    if (!live_tail_is_linked(array, tail))
++    {
++        return NULL;
++    }
++    live_hot_array = array;
++    live_hot_tail = tail;
++    live_hot_slot = slot;
++    return tail;
++}
++
++static void live_register(cJSON *node)
++{
++    live_slot *slot = NULL;
++
++    if (node == NULL)
++    {
++        return;
++    }
++    if ((live_cap == 0) || ((live_used + 1) > (live_cap / 2)))
++    {
++        if (!live_grow() && (live_cap == 0))
++        {
++            return;
++        }
++    }
++
++    slot = live_lookup(node, true);
++    if ((slot == NULL) || (slot->key == node))
++    {
++        return;
++    }
++    if (slot->key == NULL)
++    {
++        live_used++;
++    }
++    live_count++;
++    slot->key = node;
++    slot->tail = NULL;
++    slot->tail_gen = 0;
++    slot->gen = live_gen_next();
++    live_last_reg = node;
++    live_last_gen = slot->gen;
++}
++
++static void live_unregister(cJSON *node)
++{
++    live_slot *slot = NULL;
++
++    if (node == NULL)
++    {
++        return;
++    }
++    if (node == live_last_reg)
++    {
++        live_last_reg = NULL;
++        live_last_gen = 0;
++    }
++    if ((node == live_hot_array) || (node == live_hot_tail))
++    {
++        live_hot_array = NULL;
++        live_hot_tail = NULL;
++        live_hot_slot = NULL;
++    }
++    if (live_cap == 0)
++    {
++        return;
++    }
++
++    slot = live_lookup(node, false);
++    if (slot == NULL)
++    {
++        return;
++    }
++    slot->key = &live_tomb_obj;
++    slot->tail = NULL;
++    slot->tail_gen = 0;
++    slot->gen = 0;
++    if (live_count > 0)
++    {
++        live_count--;
++    }
++    if (live_count == 0)
++    {
++        /* Drop tombstones but keep the allocation so the next build does not rehash. */
++        memset(live_slots, 0, live_cap * sizeof(live_slot));
++        live_used = 0;
++        live_hot_array = NULL;
++        live_hot_tail = NULL;
++        live_hot_slot = NULL;
++        live_last_reg = NULL;
++        live_last_gen = 0;
++    }
++}
++
++/* item is leaving parent. Call before unlinking so item->prev is still valid. */
++static void live_note_detach(cJSON *parent, cJSON *item)
++{
++    live_slot *slot = NULL;
++
++    if ((parent == NULL) || (item == NULL))
++    {
++        return;
++    }
++
++    slot = live_lookup(parent, false);
++    if ((slot != NULL) && (slot->tail == item))
++    {
++        if ((item != parent->child) && (item->prev != NULL))
++        {
++            live_set_tail(parent, item->prev);
++        }
++        else
++        {
++            slot->tail = NULL;
++            slot->tail_gen = 0;
++            if (live_hot_array == parent)
++            {
++                live_hot_array = NULL;
++                live_hot_tail = NULL;
++                live_hot_slot = NULL;
++            }
++        }
++        return;
++    }
++
++    if ((live_hot_array == parent) && (live_hot_tail == item))
++    {
++        live_hot_array = NULL;
++        live_hot_tail = NULL;
++        live_hot_slot = NULL;
++    }
++}
++
++/* item is being replaced. Call before item is deleted. */
++static void live_note_replace(cJSON *parent, cJSON *item, cJSON *replacement)
++{
++    live_slot *slot = NULL;
++
++    if ((parent == NULL) || (item == NULL))
++    {
++        return;
++    }
++
++    slot = live_lookup(parent, false);
++    if ((slot != NULL) && (slot->tail == item))
++    {
++        live_set_tail(parent, replacement);
++        return;
++    }
++
++    if ((live_hot_array == parent) && (live_hot_tail == item))
++    {
++        live_hot_array = NULL;
++        live_hot_tail = NULL;
++        live_hot_slot = NULL;
++    }
++}
++
+ /* Internal constructor. */
+ static cJSON *cJSON_New_Item(const internal_hooks * const hooks)
+ {
+@@ -215,6 +659,7 @@ static cJSON *cJSON_New_Item(const internal_hooks * const hooks)
+     if (node)
+     {
+         memset(node, '\0', sizeof(cJSON));
++        live_register(node);
+     }
+ 
+     return node;
+@@ -239,6 +684,7 @@ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
+         {
+             global_hooks.deallocate(item->string);
+         }
++        live_unregister(item);
+         global_hooks.deallocate(item);
+         item = next;
+     }
+@@ -1433,6 +1879,10 @@ success:
+ 
+     item->type = cJSON_Array;
+     item->child = head;
++    if (current_item != NULL)
++    {
++        live_set_tail(item, current_item);
++    }
+ 
+     input_buffer->offset++;
+ 
+@@ -1605,6 +2055,10 @@ success:
+ 
+     item->type = cJSON_Object;
+     item->child = head;
++    if (current_item != NULL)
++    {
++        live_set_tail(item, current_item);
++    }
+ 
+     input_buffer->offset++;
+     return true;
+@@ -1870,9 +2324,7 @@ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+         return false;
+     }
+ 
+-    child = array->child;
+-
+-    if (child == NULL)
++    if (array->child == NULL)
+     {
+         /* list is empty, start new one */
+         array->child = item;
+@@ -1880,13 +2332,26 @@ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+     else
+     {
+         /* append to the end */
+-        while (child->next)
++        child = live_get_tail(array);
++        if (child == NULL)
+         {
+-            child = child->next;
++            child = array->child;
++            while (child->next)
++            {
++                child = child->next;
++            }
+         }
+         suffix_object(child, item);
+     }
+ 
++    /* The appended item may already have successors. */
++    child = item;
++    while (child->next)
++    {
++        child = child->next;
++    }
++    live_set_tail(array, child);
++
+     return true;
+ }
+ 
+@@ -2095,6 +2560,8 @@ CJSON_PUBLIC(cJSON *) cJSON_DetachItemViaPointer(cJSON *parent, cJSON * const it
+         return NULL;
+     }
+ 
++    live_note_detach(parent, item);
++
+     if (item->prev != NULL)
+     {
+         /* not the first element */
+@@ -2217,6 +2684,7 @@ CJSON_PUBLIC(cJSON_bool) cJSON_ReplaceItemViaPointer(cJSON * const parent, cJSON
+ 
+     item->next = NULL;
+     item->prev = NULL;
++    live_note_replace(parent, item, replacement);
+     cJSON_Delete(item);
+ 
+     return true;
+@@ -2455,6 +2923,11 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateIntArray(const int *numbers, int count)
+         p = n;
+     }
+ 
++    if (p != NULL)
++    {
++        live_set_tail(a, p);
++    }
++
+     return a;
+ }
+ 
+@@ -2491,6 +2964,11 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateFloatArray(const float *numbers, int count)
+         p = n;
+     }
+ 
++    if (p != NULL)
++    {
++        live_set_tail(a, p);
++    }
++
+     return a;
+ }
+ 
+@@ -2527,6 +3005,11 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateDoubleArray(const double *numbers, int count)
+         p = n;
+     }
+ 
++    if (p != NULL)
++    {
++        live_set_tail(a, p);
++    }
++
+     return a;
+ }
+ 
+@@ -2563,6 +3046,11 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateStringArray(const char *const *strings, int co
+         p = n;
+     }
+ 
++    if (p != NULL)
++    {
++        live_set_tail(a, p);
++    }
++
+     return a;
+ }
+ 
+@@ -2635,6 +3123,11 @@ CJSON_PUBLIC(cJSON *) cJSON_Duplicate(const cJSON *item, cJSON_bool recurse)
+         child = child->next;
+     }
+ 
++    if (next != NULL)
++    {
++        live_set_tail(newitem, next);
++    }
++
+     return newitem;
+ 
+ fail:
+@@ -2975,5 +3468,10 @@ CJSON_PUBLIC(void *) cJSON_malloc(size_t size)
+ 
+ CJSON_PUBLIC(void) cJSON_free(void *object)
+ {
++    /* Also used for strings and print buffers: a miss is a no-op. */
++    if (object != NULL)
++    {
++        live_unregister((cJSON*)object);
++    }
+     global_hooks.deallocate(object);
+ }

@@ -1,0 +1,246 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..9e72d6b 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -90,6 +90,31 @@ public class Base58 extends BaseNCodec {
+     }
+     private static final BigInteger BASE = BigInteger.valueOf(58);
+ 
++    /**
++     * Number of Base58 digits processed per step when decoding; 58^5 fits in 30 bits.
++     */
++    private static final int DIGITS_PER_LIMB = 5;
++
++    /**
++     * 58^DIGITS_PER_LIMB, the multiplier applied per group of digits.
++     */
++    private static final long LIMB_MULTIPLIER = 58L * 58 * 58 * 58 * 58;
++
++    /**
++     * Number of digits above which decoding splits the input recursively to benefit from subquadratic BigInteger multiplication.
++     */
++    private static final int DIVIDE_AND_CONQUER_THRESHOLD = 2048;
++
++    /**
++     * Maximum number of digits converted directly (without further splitting) when splitting the input recursively.
++     */
++    private static final int DIVIDE_AND_CONQUER_LEAF = 512;
++
++    /**
++     * Lazily computed constants {@code SPLIT_POWERS[k] = 58^(DIVIDE_AND_CONQUER_LEAF * 2^k)}. BigInteger is immutable, so racy initialization is safe.
++     */
++    private static final BigInteger[] SPLIT_POWERS = new BigInteger[32];
++
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+ 
+@@ -219,8 +244,8 @@ public class Base58 extends BaseNCodec {
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * Converts the Base58 digits to binary data using 32-bit limb arithmetic (and BigInteger multiplication for very long inputs). Leading characters that
++     * match the first Base58 alphabet entry represent leading zero bytes in the binary data.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+@@ -228,31 +253,181 @@ public class Base58 extends BaseNCodec {
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+     private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
++        final int length = base58.length;
+         int leadingZeros = 0;
+         final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        while (leadingZeros < length && (base58[leadingZeros] & 0xff) == zero) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
+-        for (int i = base58.length - 1; i >= leadingZeros; i--) {
++        final byte[] table = decodeTable;
++        // Validate from the end so that the reported character is the same as in a right-to-left conversion.
++        for (int i = length - 1; i >= leadingZeros; i--) {
+             final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
++            if (b >= table.length || table[b] < 0) {
+                 throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++        final int digits = length - leadingZeros;
++        if (digits > DIVIDE_AND_CONQUER_THRESHOLD) {
++            final byte[] decoded = toUnsignedBytes(decodeLarge(base58, leadingZeros, length));
++            final int resultLength = leadingZeros + decoded.length;
++            final byte[] buffer = ensureBufferSize(resultLength, context);
++            final int pos = context.pos;
++            Arrays.fill(buffer, pos, pos + leadingZeros, (byte) 0);
++            System.arraycopy(decoded, 0, buffer, pos + leadingZeros, decoded.length);
++            context.pos += resultLength;
++            return;
++        }
++        final int[] mag = new int[magnitudeLength(digits)];
++        final int magLength = decodeSmall(base58, leadingZeros, length, mag);
++        // Number of significant bytes in the most significant limb.
++        int topBytes = 0;
++        if (magLength > 0) {
++            final int top = mag[magLength - 1];
++            topBytes = top >>> 24 != 0 ? 4 : top >>> 16 != 0 ? 3 : top >>> 8 != 0 ? 2 : 1;
++        }
++        final int decodedLength = magLength == 0 ? 0 : (magLength - 1) * 4 + topBytes;
++        final int resultLength = leadingZeros + decodedLength;
++        // The input buffer is no longer needed, so the result may overwrite it.
++        final byte[] buffer = ensureBufferSize(resultLength, context);
++        int pos = context.pos;
++        Arrays.fill(buffer, pos, pos + leadingZeros, (byte) 0);
++        pos += leadingZeros;
++        if (magLength > 0) {
++            final int top = mag[magLength - 1];
++            for (int s = (topBytes - 1) * 8; s >= 0; s -= 8) {
++                buffer[pos++] = (byte) (top >>> s);
++            }
++            for (int j = magLength - 2; j >= 0; j--) {
++                final int w = mag[j];
++                buffer[pos++] = (byte) (w >>> 24);
++                buffer[pos++] = (byte) (w >>> 16);
++                buffer[pos++] = (byte) (w >>> 8);
++                buffer[pos++] = (byte) w;
++            }
++        }
++        context.pos += resultLength;
++    }
++
++    /**
++     * Gets an upper bound of the number of 32-bit limbs needed to hold the value of the given number of Base58 digits, plus the scratch limbs written by
++     * {@link #decodeSmall(byte[], int, int, int[])}.
++     */
++    private static int magnitudeLength(final int digits) {
++        // 58 < 2^6, so each digit needs fewer than 6 bits.
++        return (int) (((long) digits * 6 + 31) / 32) + 3;
++    }
++
++    /**
++     * Converts the (already validated) Base58 digits in {@code [from, to)} into little-endian 32-bit limbs.
++     *
++     * @param mag The limbs, at least {@link #magnitudeLength(int)} long.
++     * @return The number of used limbs in {@code mag}.
++     */
++    private int decodeSmall(final byte[] base58, final int from, final int to, final int[] mag) {
++        final byte[] table = decodeTable;
++        int i = from;
++        // The first (possibly shorter) group of digits initializes the value.
++        final int first = from + (to - from) % DIGITS_PER_LIMB;
++        long value = 0;
++        for (; i < first; i++) {
++            value = value * 58 + table[base58[i] & 0xff];
++        }
++        int magLength = 0;
++        if (value != 0) {
++            mag[magLength++] = (int) value;
++        }
++        for (int r = (to - i) / DIGITS_PER_LIMB % 3; r > 0; r--) {
++            // Make the number of remaining groups a multiple of three: mag = mag * 58^5 + group.
++            long carry = 0;
++            for (int end = i + DIGITS_PER_LIMB; i < end; i++) {
++                carry = carry * 58 + table[base58[i] & 0xff];
++            }
++            for (int j = 0; j < magLength; j++) {
++                final long t = (mag[j] & 0xffffffffL) * LIMB_MULTIPLIER + carry;
++                mag[j] = (int) t;
++                carry = t >>> 32;
++            }
++            if (carry != 0) {
++                mag[magLength++] = (int) carry;
++            }
++        }
++        while (i < to) {
++            // Three groups per pass: mag = ((mag * 58^5 + group1) * 58^5 + group2) * 58^5 + group3. Each multiplication trails the previous one by one
++            // limb, so the three carry chains are independent (instruction-level parallelism) and each limb is loaded and stored once.
++            long carry1 = 0;
++            for (int end = i + DIGITS_PER_LIMB; i < end; i++) {
++                carry1 = carry1 * 58 + table[base58[i] & 0xff];
++            }
++            long carry2 = 0;
++            for (int end = i + DIGITS_PER_LIMB; i < end; i++) {
++                carry2 = carry2 * 58 + table[base58[i] & 0xff];
++            }
++            long carry3 = 0;
++            for (int end = i + DIGITS_PER_LIMB; i < end; i++) {
++                carry3 = carry3 * 58 + table[base58[i] & 0xff];
++            }
++            for (int j = 0; j < magLength; j++) {
++                final long t = (mag[j] & 0xffffffffL) * LIMB_MULTIPLIER + carry1;
++                final long u = (t & 0xffffffffL) * LIMB_MULTIPLIER + carry2;
++                final long v = (u & 0xffffffffL) * LIMB_MULTIPLIER + carry3;
++                mag[j] = (int) v;
++                carry1 = t >>> 32;
++                carry2 = u >>> 32;
++                carry3 = v >>> 32;
++            }
++            // Flush the carries (each less than 2^30) into up to three new limbs.
++            final long u = carry1 * LIMB_MULTIPLIER + carry2;
++            final long v = (u & 0xffffffffL) * LIMB_MULTIPLIER + carry3;
++            final long w = (u >>> 32) * LIMB_MULTIPLIER + (v >>> 32);
++            mag[magLength] = (int) v;
++            mag[magLength + 1] = (int) w;
++            mag[magLength + 2] = (int) (w >>> 32);
++            magLength += 3;
++            while (magLength > 0 && mag[magLength - 1] == 0) {
++                magLength--;
++            }
++        }
++        return magLength;
++    }
++
++    /**
++     * Converts the (already validated) Base58 digits in {@code [from, to)} to a BigInteger by splitting the digits recursively, so that the subquadratic
++     * multiplication of BigInteger can be used for large inputs.
++     */
++    private BigInteger decodeLarge(final byte[] base58, final int from, final int to) {
++        final int digits = to - from;
++        if (digits <= DIVIDE_AND_CONQUER_LEAF) {
++            final int[] mag = new int[magnitudeLength(digits)];
++            final int magLength = decodeSmall(base58, from, to, mag);
++            final byte[] bytes = new byte[magLength * 4];
++            for (int j = magLength - 1, p = 0; j >= 0; j--) {
++                final int w = mag[j];
++                bytes[p++] = (byte) (w >>> 24);
++                bytes[p++] = (byte) (w >>> 16);
++                bytes[p++] = (byte) (w >>> 8);
++                bytes[p++] = (byte) w;
++            }
++            return new BigInteger(1, bytes);
++        }
++        int k = 0;
++        int low = DIVIDE_AND_CONQUER_LEAF;
++        while (low < digits - low) {
++            low *= 2;
++            k++;
++        }
++        final BigInteger high = decodeLarge(base58, from, to - low);
++        final BigInteger lowValue = decodeLarge(base58, to - low, to);
++        return high.multiply(powerOf58(k)).add(lowValue);
++    }
++
++    private static BigInteger powerOf58(final int k) {
++        BigInteger power = SPLIT_POWERS[k];
++        if (power == null) {
++            power = k == 0 ? BASE.pow(DIVIDE_AND_CONQUER_LEAF) : powerOf58(k - 1).pow(2);
++            SPLIT_POWERS[k] = power;
++        }
++        return power;
+     }
+ 
+     /**

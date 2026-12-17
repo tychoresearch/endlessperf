@@ -1,0 +1,428 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..5cd003f 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -54,6 +54,7 @@ var castagnoliOnce sync.Once
+ func castagnoliInit() {
+ 	castagnoliTable = makeTable(Castagnoli)
+ 	castagnoliTable8 = makeTable8(Castagnoli)
++	initCastagnoliArch()
+ }
+ 
+ // IEEETable is the table for the IEEE polynomial.
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..cae428f 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -7,18 +7,23 @@ package crc32
+ // This file contains the code to call the SSE 4.2 version of the Castagnoli
+ // and IEEE CRC.
+ 
+-// haveSSE41/haveSSE42/haveCLMUL are defined in crc_amd64.s and use
++// haveSSE41/haveSSE42/haveCLMUL are defined in crc32_amd64.s and use
+ // CPUID to test for SSE 4.1, 4.2 and CLMUL support.
+ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
+-// castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
++// castagnoliSSE42 is defined in crc32_amd64.s and uses the SSE4.2 CRC32
+ // instruction.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+-// ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
++// castagnoliSSE42Multi computes CRC-32C of p using three parallel CRC32
++// streams of n bytes (n = (len(p)/24)*8) plus a serial tail.
++//go:noescape
++func castagnoliSSE42Multi(crc uint32, p []byte, n uint64) uint32
++
++// ieeeCLMUL is defined in crc32_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+@@ -26,9 +31,74 @@ func ieeeCLMUL(crc uint32, p []byte) uint32
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
++// sse42Table maps each byte of a CRC value to the CRC of that byte followed
++// by K-1 zeros (K = 2^k), used to multiply a CRC by x^{8K} in the CRC ring.
++type sse42Table [4]Table
++
++// Tables for shifting a CRC by 2^k zero bytes, k = 0..maxShiftPow.
++const maxShiftPow = 30
++
++var castagnoliShiftTables [maxShiftPow + 1]sse42Table
++
++const (
++	// Below this, serial SSE4.2 is as fast or faster (combine overhead).
++	sse42MultiCutoff = 384
++	// Cap per-stream bytes so 2*n still fits in the shift tables (2^maxShiftPow).
++	sse42MaxStream = 1 << 28
++)
++
++func initCastagnoliArch() {
++	if sse42 {
++		initCastagnoliShiftTables()
++	}
++}
++
++func initCastagnoliShiftTables() {
++	tab := castagnoliTable
++	t0 := &castagnoliShiftTables[0]
++	// One zero byte: HW(crc, [0]) = tab[crc&0xFF] ^ (crc >> 8).
++	for i := 0; i < 256; i++ {
++		t0[0][i] = tab[uint8(i)]
++		t0[1][i] = uint32(i)
++		t0[2][i] = uint32(i) << 8
++		t0[3][i] = uint32(i) << 16
++	}
++	// 2^{k} zero bytes composed from two 2^{k-1} shifts.
++	for k := 1; k <= maxShiftPow; k++ {
++		src := &castagnoliShiftTables[k-1]
++		dst := &castagnoliShiftTables[k]
++		for i := 0; i < 256; i++ {
++			dst[0][i] = applyShift(src, applyShift(src, uint32(i)))
++			dst[1][i] = applyShift(src, applyShift(src, uint32(i)<<8))
++			dst[2][i] = applyShift(src, applyShift(src, uint32(i)<<16))
++			dst[3][i] = applyShift(src, applyShift(src, uint32(i)<<24))
++		}
++	}
++}
++
++func applyShift(t *sse42Table, crc uint32) uint32 {
++	return t[0][crc&0xFF] ^
++		t[1][(crc>>8)&0xFF] ^
++		t[2][(crc>>16)&0xFF] ^
++		t[3][crc>>24]
++}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+-		return castagnoliSSE42(crc, p)
++		for len(p) >= sse42MultiCutoff {
++			n := uint64(len(p)/24) * 8
++			if n > sse42MaxStream {
++				n = sse42MaxStream
++				crc = castagnoliSSE42Multi(crc, p[:3*n], n)
++				p = p[3*n:]
++				continue
++			}
++			return castagnoliSSE42Multi(crc, p, n)
++		}
++		if len(p) > 0 {
++			return castagnoliSSE42(crc, p)
++		}
++		return crc
+ 	}
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..6c08e7f 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -55,13 +55,24 @@ align_4:
+ 
+ aligned:
+ 	// The input is now 8-byte aligned and we can process 8-byte chunks.
++	CMPQ CX, $32
++	JL aligned8
++
++	CRC32Q 0(SI), AX
++	CRC32Q 8(SI), AX
++	CRC32Q 16(SI), AX
++	CRC32Q 24(SI), AX
++	ADDQ   $32, SI
++	SUBQ   $32, CX
++	JMP    aligned
++
++aligned8:
+ 	CMPQ CX, $8
+-	JL less_than_8
+-
++	JL   less_than_8
+ 	CRC32Q (SI), AX
+-	ADDQ $8, SI
+-	SUBQ $8, CX
+-	JMP aligned
++	ADDQ   $8, SI
++	SUBQ   $8, CX
++	JMP    aligned8
+ 
+ less_than_8:
+ 	// We may have some bytes left over; process 4 bytes, then 2, then 1.
+@@ -91,6 +102,235 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++// func castagnoliSSE42Multi(crc uint32, p []byte, n uint64) uint32
++// 3-way parallel CRC32-C of p. n = (len(p)/24)*8 is the per-stream length
++// (multiple of 8). CRCs start from the Go-style crc (inverted internally).
++TEXT ·castagnoliSSE42Multi(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), R8
++	MOVQ p_len+16(FP), R13
++	MOVQ n+32(FP), R11
++
++	NOTL AX
++
++	// Stream pointers: A=R8, B=R9, C=R10
++	MOVQ R8, R9
++	ADDQ R11, R9
++	MOVQ R9, R10
++	ADDQ R11, R10
++
++	// Leftover after 3*n bytes
++	MOVQ R8, R14
++	ADDQ R11, R14
++	ADDQ R11, R14
++	ADDQ R11, R14 // p+3n
++	MOVQ R11, DX
++	ADDQ R11, DX
++	ADDQ R11, DX // 3n
++	SUBQ DX, R13 // leftover len
++
++	XORL BX, BX // crcB
++	XORL CX, CX // crcC
++
++	MOVQ R11, R12
++	SHRQ $7, R12 // n/128
++	JZ   mloop64_check
++
++mloop128:
++	CRC32Q 0(R8), AX
++	CRC32Q 0(R9), BX
++	CRC32Q 0(R10), CX
++	CRC32Q 8(R8), AX
++	CRC32Q 8(R9), BX
++	CRC32Q 8(R10), CX
++	CRC32Q 16(R8), AX
++	CRC32Q 16(R9), BX
++	CRC32Q 16(R10), CX
++	CRC32Q 24(R8), AX
++	CRC32Q 24(R9), BX
++	CRC32Q 24(R10), CX
++	CRC32Q 32(R8), AX
++	CRC32Q 32(R9), BX
++	CRC32Q 32(R10), CX
++	CRC32Q 40(R8), AX
++	CRC32Q 40(R9), BX
++	CRC32Q 40(R10), CX
++	CRC32Q 48(R8), AX
++	CRC32Q 48(R9), BX
++	CRC32Q 48(R10), CX
++	CRC32Q 56(R8), AX
++	CRC32Q 56(R9), BX
++	CRC32Q 56(R10), CX
++	CRC32Q 64(R8), AX
++	CRC32Q 64(R9), BX
++	CRC32Q 64(R10), CX
++	CRC32Q 72(R8), AX
++	CRC32Q 72(R9), BX
++	CRC32Q 72(R10), CX
++	CRC32Q 80(R8), AX
++	CRC32Q 80(R9), BX
++	CRC32Q 80(R10), CX
++	CRC32Q 88(R8), AX
++	CRC32Q 88(R9), BX
++	CRC32Q 88(R10), CX
++	CRC32Q 96(R8), AX
++	CRC32Q 96(R9), BX
++	CRC32Q 96(R10), CX
++	CRC32Q 104(R8), AX
++	CRC32Q 104(R9), BX
++	CRC32Q 104(R10), CX
++	CRC32Q 112(R8), AX
++	CRC32Q 112(R9), BX
++	CRC32Q 112(R10), CX
++	CRC32Q 120(R8), AX
++	CRC32Q 120(R9), BX
++	CRC32Q 120(R10), CX
++
++	ADDQ $128, R8
++	ADDQ $128, R9
++	ADDQ $128, R10
++	SUBQ $1, R12
++	JNZ  mloop128
++
++mloop64_check:
++	MOVQ R11, R12
++	ANDQ $127, R12
++	CMPQ R12, $64
++	JB   mloop8_check
++
++	CRC32Q 0(R8), AX
++	CRC32Q 0(R9), BX
++	CRC32Q 0(R10), CX
++	CRC32Q 8(R8), AX
++	CRC32Q 8(R9), BX
++	CRC32Q 8(R10), CX
++	CRC32Q 16(R8), AX
++	CRC32Q 16(R9), BX
++	CRC32Q 16(R10), CX
++	CRC32Q 24(R8), AX
++	CRC32Q 24(R9), BX
++	CRC32Q 24(R10), CX
++	CRC32Q 32(R8), AX
++	CRC32Q 32(R9), BX
++	CRC32Q 32(R10), CX
++	CRC32Q 40(R8), AX
++	CRC32Q 40(R9), BX
++	CRC32Q 40(R10), CX
++	CRC32Q 48(R8), AX
++	CRC32Q 48(R9), BX
++	CRC32Q 48(R10), CX
++	CRC32Q 56(R8), AX
++	CRC32Q 56(R9), BX
++	CRC32Q 56(R10), CX
++	ADDQ   $64, R8
++	ADDQ   $64, R9
++	ADDQ   $64, R10
++	SUBQ   $64, R12
++
++mloop8_check:
++	SHRQ $3, R12 // remaining 8-byte chunks (0..7)
++	JZ   mcombine
++
++mloop8:
++	CRC32Q 0(R8), AX
++	CRC32Q 0(R9), BX
++	CRC32Q 0(R10), CX
++	ADDQ   $8, R8
++	ADDQ   $8, R9
++	ADDQ   $8, R10
++	SUBQ   $1, R12
++	JNZ    mloop8
++
++	// Combine: crc = shift(crcA, 2n) ^ shift(crcB, n) ^ crcC
++mcombine:
++	MOVL CX, R15 // save crcC
++	MOVL BX, DI  // save crcB
++
++	// shift crcA (AX) by 2n bytes
++	MOVQ R11, BX
++	SHLQ $1, BX
++	LEAQ ·castagnoliShiftTables(SB), SI
++shiftA:
++	TESTQ $1, BX
++	JZ    shiftA_next
++	MOVL  AX, DX
++	MOVBLZX DX, R12
++	MOVL  (SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  1024(SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  2048(SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  3072(SI)(R12*4), AX
++shiftA_next:
++	ADDQ $4096, SI
++	SHRQ $1, BX
++	JNZ  shiftA
++
++	MOVL AX, R8 // shift(crcA, 2n)
++
++	// shift crcB (DI) by n bytes
++	MOVL DI, AX
++	MOVQ R11, BX
++	LEAQ ·castagnoliShiftTables(SB), SI
++shiftB:
++	TESTQ $1, BX
++	JZ    shiftB_next
++	MOVL  AX, DX
++	MOVBLZX DX, R12
++	MOVL  (SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  1024(SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  2048(SI)(R12*4), AX
++	SHRL  $8, DX
++	MOVBLZX DX, R12
++	XORL  3072(SI)(R12*4), AX
++shiftB_next:
++	ADDQ $4096, SI
++	SHRQ $1, BX
++	JNZ  shiftB
++
++	XORL R8, AX
++	XORL R15, AX
++
++	// Serial leftover (0..23 bytes) at R14, length R13; crc in AX (hw form)
++	MOVQ R14, SI
++	MOVQ R13, DX
++	CMPQ DX, $8
++	JB   mless8
++mleftover8:
++	CRC32Q (SI), AX
++	ADDQ   $8, SI
++	SUBQ   $8, DX
++	CMPQ   DX, $8
++	JAE    mleftover8
++
++mless8:
++	BTQ $2, DX
++	JNC mless4
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06 // CRC32L (SI), AX
++	ADDQ $4, SI
++mless4:
++	BTQ $1, DX
++	JNC mless2
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06 // CRC32W (SI), AX
++	ADDQ $2, SI
++mless2:
++	BTQ $0, DX
++	JNC mdone
++	CRC32B (SI), AX
++
++mdone:
++	NOTL AX
++	MOVL AX, ret+40(FP)
++	RET
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX
+diff --git a/crc32_amd64p32.go b/crc32_amd64p32.go
+index 1f6cd34..edcbf59 100644
+--- a/crc32_amd64p32.go
++++ b/crc32_amd64p32.go
+@@ -18,6 +18,8 @@ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
+ 
++func initCastagnoliArch() {}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+ 		return castagnoliSSE42(crc, p)
+diff --git a/crc32_generic.go b/crc32_generic.go
+index 10a6367..d4ec961 100644
+--- a/crc32_generic.go
++++ b/crc32_generic.go
+@@ -6,6 +6,8 @@
+ 
+ package crc32
+ 
++func initCastagnoliArch() {}
++
+ // This file contains the generic version of updateCastagnoli which does
+ // slicing-by-8, or uses the fallback for very small sizes.
+ 
+diff --git a/crc32_s390x.go b/crc32_s390x.go
+index befb58f..0d5adf2 100644
+--- a/crc32_s390x.go
++++ b/crc32_s390x.go
+@@ -25,6 +25,8 @@ func vectorizedCastagnoli(crc uint32, p []byte) uint32
+ //go:noescape
+ func vectorizedIEEE(crc uint32, p []byte) uint32
+ 
++func initCastagnoliArch() {}
++
+ func genericCastagnoli(crc uint32, p []byte) uint32 {
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {

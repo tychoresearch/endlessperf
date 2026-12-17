@@ -1,0 +1,510 @@
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..5fa23a6 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -18,7 +18,9 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"path"
++	"strconv"
+ 	"strings"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+@@ -96,5 +98,220 @@ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.Respon
+ 		return m
+ 	}
+ 
+-	repl.Map(httpVars)
++	// Keep supporting alternate implementations of the public Replacer
++	// interface, while allowing Caddy's replacer to resolve only used values.
++	if lazy, ok := repl.(interface {
++		MapLazy(func() map[string]string, func() caddy.ReplacementLookupFunc)
++	}); ok {
++		lazy.MapLazy(httpVars, newHTTPReplacementLookup(req, w))
++	} else {
++		repl.Map(httpVars)
++	}
++}
++
++// newHTTPReplacementLookup reuses the lookup closure within a request. Header
++// and cookie snapshots are refreshed for each replacement; parsed query values
++// can be reused as long as the raw query string has not changed.
++func newHTTPReplacementLookup(req *http.Request, w http.ResponseWriter) func() caddy.ReplacementLookupFunc {
++	p := &httpReplacementLookup{req: req, w: w}
++	lookup := p.lookup
++	return func() caddy.ReplacementLookupFunc {
++		p.requestHeaders = replacementHeaders{}
++		p.responseHeaders = replacementHeaders{}
++		p.cookies = nil
++		return lookup
++	}
++}
++
++type httpReplacementLookup struct {
++	req             *http.Request
++	w               http.ResponseWriter
++	query           url.Values
++	rawQuery        string
++	querySafe       bool
++	cookies         []*http.Cookie
++	requestHeaders  replacementHeaders
++	responseHeaders replacementHeaders
++}
++
++func (p *httpReplacementLookup) lookup(key string) (string, bool, bool) {
++	req, w := p.req, p.w
++	if req != nil {
++		switch key {
++		case "http.request.host":
++			host, _, err := net.SplitHostPort(req.Host)
++			if err != nil {
++				host = req.Host
++			}
++			return host, true, true
++		case "http.request.hostport":
++			return req.Host, true, true
++		case "http.request.method":
++			return req.Method, true, true
++		case "http.request.port":
++			_, port, _ := net.SplitHostPort(req.Host)
++			return port, true, true
++		case "http.request.scheme":
++			if req.TLS != nil {
++				return "https", true, true
++			}
++			return "http", true, true
++		case "http.request.uri":
++			return req.URL.RequestURI(), true, true
++		case "http.request.uri.path":
++			return req.URL.Path, true, true
++		case "http.request.uri.path.file":
++			_, file := path.Split(req.URL.Path)
++			return file, true, true
++		case "http.request.uri.path.dir":
++			dir, _ := path.Split(req.URL.Path)
++			return dir, true, true
++		case "http.request.uri.query":
++			return req.URL.RawQuery, true, true
++		}
++		switch {
++		case strings.HasPrefix(key, "http.request.header."):
++			return p.requestHeaders.lookup(req.Header, key[len("http.request.header."):])
++		case strings.HasPrefix(key, "http.request.uri.query."):
++			if p.query == nil || p.rawQuery != req.URL.RawQuery {
++				p.rawQuery = req.URL.RawQuery
++				p.query = req.URL.Query()
++				p.querySafe = true
++				for name := range p.query {
++					if strings.ContainsAny(name, "{}") {
++						p.querySafe = false
++						break
++					}
++				}
++			}
++			if !p.querySafe {
++				return "", false, false
++			}
++			vals, ok := p.query[key[len("http.request.uri.query."):]]
++			return strings.Join(vals, ","), ok, true
++		case strings.HasPrefix(key, "http.request.cookie."):
++			if p.cookies == nil {
++				p.cookies = req.Cookies()
++				for _, cookie := range p.cookies {
++					if strings.ContainsAny(cookie.Name, "{}") {
++						return "", false, false
++					}
++				}
++			}
++			name := key[len("http.request.cookie."):]
++			// The map provider assigns the last cookie of a given name.
++			for i := len(p.cookies) - 1; i >= 0; i-- {
++				if p.cookies[i].Name == name {
++					return p.cookies[i].Value, true, true
++				}
++			}
++		case strings.HasPrefix(key, "http.request.host.labels."):
++			return indexedHTTPPart(req.Host, '.', key[len("http.request.host.labels."):], true)
++		case strings.HasPrefix(key, "http.request.uri.path."):
++			return indexedHTTPPart(req.URL.Path, '/', key[len("http.request.uri.path."):], false)
++		}
++	}
++	if w != nil && strings.HasPrefix(key, "http.response.header.") {
++		return p.responseHeaders.lookup(w.Header(), key[len("http.response.header."):])
++	}
++	return "", false, true
++}
++
++type replacementHeaders struct {
++	checked    bool
++	normalized map[string][]string
++}
++
++func (h *replacementHeaders) lookup(header http.Header, field string) (string, bool, bool) {
++	if !h.checked {
++		for name := range header {
++			canonical, safe := canonicalReplacementHeader(name)
++			if !safe {
++				return "", false, false
++			}
++			if !canonical && h.normalized == nil {
++				// Modules may assign noncanonical keys directly to the map.
++				// Normalize them exactly as the complete map provider does.
++				h.normalized = make(map[string][]string, len(header))
++			}
++		}
++		if h.normalized != nil {
++			for name, vals := range header {
++				h.normalized[strings.ToLower(name)] = vals
++			}
++		}
++		h.checked = true
++	}
++	if h.normalized != nil {
++		vals, ok := h.normalized[field]
++		return strings.Join(vals, ","), ok, true
++	}
++	// Placeholder names have always used lower-case header field names.
++	if strings.ToLower(field) != field {
++		return "", false, true
++	}
++	vals, ok := header[http.CanonicalHeaderKey(field)]
++	return strings.Join(vals, ","), ok, true
++}
++
++// canonicalReplacementHeader also validates token bytes. CanonicalHeaderKey
++// leaves invalid names untouched, even if their case needs normalization.
++func canonicalReplacementHeader(name string) (canonical, safe bool) {
++	canonical = true
++	upper := true
++	for i := 0; i < len(name); i++ {
++		c := name[i]
++		switch {
++		case c >= 'a' && c <= 'z':
++			if upper {
++				canonical = false
++			}
++		case c >= 'A' && c <= 'Z':
++			if !upper {
++				canonical = false
++			}
++		case c >= '0' && c <= '9':
++		case c == '-':
++			upper = true
++			continue
++		case c == '{' || c == '}':
++			return false, false
++		default:
++			if strings.IndexByte("!#$%&'*+.^_`|~", c) < 0 {
++				canonical = false
++			}
++		}
++		upper = false
++	}
++	return canonical, true
++}
++
++func indexedHTTPPart(value string, separator byte, index string, reverse bool) (string, bool, bool) {
++	n, err := strconv.Atoi(index)
++	if err != nil || n < 0 || strconv.Itoa(n) != index {
++		return "", false, true
++	}
++	for ; n > 0; n-- {
++		var split int
++		if reverse {
++			split = strings.LastIndexByte(value, separator)
++		} else {
++			split = strings.IndexByte(value, separator)
++		}
++		if split < 0 {
++			return "", false, true
++		}
++		if reverse {
++			value = value[:split]
++		} else {
++			value = value[split+1:]
++		}
++	}
++	if reverse {
++		return value[strings.LastIndexByte(value, separator)+1:], true, true
++	}
++	if split := strings.IndexByte(value, separator); split >= 0 {
++		value = value[:split]
++	}
++	return value, true, true
+ }
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..56ade5f 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,7 +15,7 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -73,7 +73,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 
+ 	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		io.WriteString(w, repl.ReplaceAll(s.Body, ""))
+ 	}
+ 
+ 	return nil
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..9c45cba 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -19,6 +19,7 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"sync"
+ )
+ 
+ // Replacer can replace values in strings.
+@@ -31,18 +32,11 @@ type Replacer interface {
+ 
+ // NewReplacer returns a new Replacer.
+ func NewReplacer() Replacer {
+-	rep := &replacer{
+-		static: make(map[string]string),
+-	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
+-		func() map[string]string { return rep.static },
+-	}
+-	return rep
++	return &replacer{}
+ }
+ 
+ type replacer struct {
+-	providers []ReplacementsFunc
++	providers []replacementProvider
+ 	static    map[string]string
+ }
+ 
+@@ -50,11 +44,53 @@ type replacer struct {
+ // by the given replacements function. The function is only
+ // executed at replace-time.
+ func (r *replacer) Map(replacements func() map[string]string) {
+-	r.providers = append(r.providers, replacements)
++	r.providers = append(r.providers, replacementProvider{replacements: replacements})
++}
++
++// MapLazy registers an on-demand lookup alongside a complete replacement map.
++// The complete map is used when the lookup cannot preserve sequential replacement
++// semantics. The lookup factory is invoked for each ReplaceAll call so providers can
++// refresh values as requests and response headers change.
++func (r *replacer) MapLazy(replacements func() map[string]string, lookup func() ReplacementLookupFunc) {
++	r.providers = append(r.providers, replacementProvider{
++		replacements: replacements,
++		lazy:         &lazyReplacementProvider{lookup: lookup},
++	})
+ }
+ 
++type replacementProvider struct {
++	replacements ReplacementsFunc
++	lazy         *lazyReplacementProvider
++}
++
++type lazyReplacementProvider struct {
++	mu     sync.Mutex
++	lookup func() ReplacementLookupFunc
++}
++
++func (p replacementProvider) replace(input, empty string) string {
++	if p.lazy != nil {
++		// A lookup may reuse derived values between calls. Concurrent read-only
++		// ReplaceAll calls must not reset or update that state simultaneously.
++		p.lazy.mu.Lock()
++		defer p.lazy.mu.Unlock()
++		if output, ok := replaceFromLookup(input, empty, p.lazy.lookup()); ok {
++			return output
++		}
++	}
++	return replaceSequential(input, empty, p.replacements())
++}
++
++// ReplacementLookupFunc resolves one key. If safe is false, the replacer uses
++// the complete replacement map instead. Providers must report unsafe when keys
++// in the requested namespace contain braces, since these can overlap other keys.
++type ReplacementLookupFunc func(key string) (value string, found, safe bool)
++
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
++	if r.static == nil {
++		r.static = make(map[string]string)
++	}
+ 	r.static[variable] = value
+ }
+ 
+@@ -71,17 +107,157 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ 	if !strings.Contains(input, phOpen) {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
+-			if val == "" {
+-				val = empty
+-			}
+-			input = strings.ReplaceAll(input, phOpen+key+phClose, val)
++	// Built-in keys have fixed prefixes, so most HTTP-only templates do not
++	// need to construct a system/environment provider at all.
++	if strings.Contains(input, "{system.") || strings.Contains(input, "{env.") {
++		if output, ok := replaceFromLookup(input, empty, newDefaultReplacementLookup()); ok {
++			input = output
++		} else {
++			input = replaceSequential(input, empty, defaultReplacements())
++		}
++	}
++	input = replaceSequential(input, empty, r.static)
++	for _, provider := range r.providers {
++		input = provider.replace(input, empty)
++	}
++	return input
++}
++
++func replaceSequential(input, empty string, replacements map[string]string) string {
++	for key, val := range replacements {
++		if val == "" {
++			val = empty
+ 		}
++		input = strings.ReplaceAll(input, phOpen+key+phClose, val)
+ 	}
+ 	return input
+ }
+ 
++// replaceFromLookup scans the input for keys instead of scanning it once for
++// each available replacement. Unrecognized brace pairs are left intact, and
++// their contents are still scanned for placeholders (for example in JSON).
++func replaceFromLookup(input, empty string, lookup ReplacementLookupFunc) (string, bool) {
++	type replacement struct {
++		start, end int
++		value      string
++	}
++	var local [16]replacement
++	replacements := local[:0]
++	outputLen := len(input)
++	scan := placeholderScanner{input: input}
++	for {
++		open, end, ok := scan.next()
++		if !ok {
++			break
++		}
++		val, found, safe := lookup(input[open+1 : end-1])
++		if !safe {
++			return "", false
++		}
++		if !found {
++			continue
++		}
++		if val == "" {
++			val = empty
++		}
++		// Values containing braces may introduce more replacements. Preserve
++		// the original provider's map iteration semantics in that case.
++		if strings.IndexByte(val, '{') >= 0 || strings.IndexByte(val, '}') >= 0 {
++			return "", false
++		}
++		replacements = append(replacements, replacement{open, end, val})
++		outputLen += len(val) - (end - open)
++		scan.pos = end
++	}
++	if len(replacements) == 0 {
++		return input, true
++	}
++	// Resolve first and allocate the output exactly once, including when
++	// replacement values are much longer than their placeholder names.
++	var buf strings.Builder
++	buf.Grow(outputLen)
++	last := 0
++	for _, repl := range replacements {
++		buf.WriteString(input[last:repl.start])
++		buf.WriteString(repl.value)
++		last = repl.end
++	}
++	buf.WriteString(input[last:])
++	output := buf.String()
++	// Removing an inner placeholder can join surrounding text into a new
++	// key, e.g. {a{key}b}. Its replacement depends on map iteration order.
++	scan = placeholderScanner{input: output}
++	for {
++		open, end, ok := scan.next()
++		if !ok {
++			break
++		}
++		_, found, safe := lookup(output[open+1 : end-1])
++		if found || !safe {
++			return "", false
++		}
++	}
++	return output, true
++}
++
++// placeholderScanner keeps the next closing brace while looking inside an
++// unknown pair, so deeply nested literal braces do not cause repeated scans.
++type placeholderScanner struct {
++	input      string
++	pos, close int
++}
++
++func (s *placeholderScanner) next() (start, end int, ok bool) {
++	open := strings.IndexByte(s.input[s.pos:], '{')
++	if open < 0 {
++		return 0, 0, false
++	}
++	open += s.pos
++	if s.close <= open {
++		close := strings.IndexByte(s.input[open+1:], '}')
++		if close < 0 {
++			return 0, 0, false
++		}
++		s.close = open + 1 + close
++	}
++	s.pos = open + 1
++	return open, s.close + 1, true
++}
++
++func newDefaultReplacementLookup() ReplacementLookupFunc {
++	var env map[string]string
++	return func(key string) (string, bool, bool) {
++		switch key {
++		case "system.hostname":
++			name, _ := os.Hostname()
++			return name, true, true
++		case "system.slash":
++			return string(filepath.Separator), true, true
++		case "system.os":
++			return runtime.GOOS, true, true
++		case "system.arch":
++			return runtime.GOARCH, true, true
++		}
++		if strings.HasPrefix(key, "env.") {
++			if env == nil {
++				env = make(map[string]string)
++				for _, keyval := range os.Environ() {
++					parts := strings.SplitN(keyval, "=", 2)
++					if len(parts) == 2 {
++						if strings.ContainsAny(parts[0], "{}") {
++							return "", false, false
++						}
++						env["env."+strings.ToLower(parts[0])] = parts[1]
++					}
++				}
++			}
++			val, ok := env[key]
++			return val, ok, true
++		}
++		return "", false, true
++	}
++}
++
+ // ReplacementsFunc is a function that returns replacements,
+ // which is variable names mapped to their values. The
+ // function will be evaluated only at replace-time to ensure

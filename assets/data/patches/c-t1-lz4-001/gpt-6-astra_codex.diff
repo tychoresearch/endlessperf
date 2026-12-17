@@ -1,0 +1,144 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+index ee915ca7..91900e60 100644
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -749,7 +749,9 @@ typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
+  *                   ->dictCtx->hashTable.
+  */
+ typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
+-typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
++/* dictEmpty: no dictionary, but the table may contain entries from an older
++ * stream. Clamp those entries before reading, then reject them on a match. */
++typedef enum { noDictIssue = 0, dictSmall, dictEmpty } dictIssue_directive;
+ 
+ 
+ /*-************************************
+@@ -991,6 +993,10 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+     assert(ip != NULL);
+     if (tableType == byU16) assert(inputSize<LZ4_64Klimit);  /* Size too large (not within 64K limit) */
+     if (tableType == byPtr) assert(dictDirective==noDict);   /* only supported use case with byPtr */
++    if (dictIssue == dictEmpty) {
++        assert(dictDirective == noDict);
++        assert(dictSize == 0);
++    }
+     /* If init conditions are not met, we don't have to mark stream
+      * as having dirty context, since no action was taken yet */
+     if (outputDirective == fillOutput && maxOutputSize < 1) { return 0; } /* Impossible to store anything */
+@@ -1091,6 +1097,14 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                     }
+                 } else {   /* single continuous memory segment */
+                     match = base + matchIndex;
++                    /* A fast reset leaves stale indexes in the table. Mapping
++                     * them to source keeps the read in bounds without a branch
++                     * on every miss. Still reject them if the bytes match.
++                     * Use a mask: a conditional here can make the compiler
++                     * move the validity branch back ahead of the read. */
++                    if (dictIssue == dictEmpty)
++                        match = (const BYTE*)source
++                              + ((matchIndex - startIndex) & -(U32)(matchIndex >= startIndex));
+                 }
+                 forwardH = LZ4_hashPosition(forwardIp, tableType);
+                 LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+@@ -1098,13 +1112,17 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                 DEBUGLOG(7, "candidate at pos=%u  (offset=%u \n", matchIndex, current - matchIndex);
+                 if ((dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
+                 assert(matchIndex < current);
+-                if ( ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
++                if ( dictIssue != dictEmpty
++                  && ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
+                   && (matchIndex+LZ4_DISTANCE_MAX < current)) {
+                     continue;
+                 } /* too far */
+-                assert((current - matchIndex) <= LZ4_DISTANCE_MAX);  /* match now expected within distance */
++                /* dictEmpty checks distance only after the byte comparison. */
++                assert(dictIssue == dictEmpty || (current - matchIndex) <= LZ4_DISTANCE_MAX);
+ 
+-                if (LZ4_read32(match) == LZ4_read32(ip)) {
++                if (((LZ4_read32(match) == LZ4_read32(ip))
++                  & ((dictIssue != dictEmpty) || (matchIndex >= startIndex)))
++                  && (dictIssue != dictEmpty || current - matchIndex <= LZ4_DISTANCE_MAX)) {
+                     if (maybe_extMem) offset = current - matchIndex;
+                     break;   /* match found */
+                 }
+@@ -1140,7 +1158,15 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+             else *token = (BYTE)(litLength<<ML_BITS);
+ 
+             /* Copy Literals */
+-            LZ4_wildCopy8(op, anchor, op+litLength);
++            if (dictIssue == dictEmpty) {
++                /* Most literal runs are short. Peel the first copy so they
++                 * don't pay for the general copy loop's setup. */
++                LZ4_memcpy(op, anchor, 8);
++                if (litLength > 8)
++                    LZ4_wildCopy8(op+8, anchor+8, op+litLength);
++            } else {
++                LZ4_wildCopy8(op, anchor, op+litLength);
++            }
+             op+=litLength;
+             DEBUGLOG(6, "seq.start:%i, literals=%u, match.start:%i",
+                         (int)(anchor-(const BYTE*)source), litLength, (int)(ip-(const BYTE*)source));
+@@ -1290,12 +1316,19 @@ _next_match:
+                 }
+             } else {   /* single memory segment */
+                 match = base + matchIndex;
++                if (dictIssue == dictEmpty)
++                    match = (const BYTE*)source
++                          + ((matchIndex - startIndex) & -(U32)(matchIndex >= startIndex));
+             }
+             LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+             assert(matchIndex < current);
+             if ( ((dictIssue==dictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
+-              && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
+-              && (LZ4_read32(match) == LZ4_read32(ip)) ) {
++              && (dictIssue == dictEmpty
++                  || ((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX))
++                  || (matchIndex+LZ4_DISTANCE_MAX >= current))
++              && ((LZ4_read32(match) == LZ4_read32(ip))
++                & ((dictIssue != dictEmpty) || (matchIndex >= startIndex)))
++              && (dictIssue != dictEmpty || current - matchIndex <= LZ4_DISTANCE_MAX) ) {
+                 token=op++;
+                 *token=0;
+                 if (maybe_extMem) offset = current - matchIndex;
+@@ -1715,6 +1748,22 @@ static void LZ4_renormDictT(LZ4_stream_t_internal* LZ4_dict, int nextSize)
+ }
+ 
+ 
++/* Keep this specialization separate from the dictionary variants: inlining
++ * it into their large dispatcher increases register spills in the hot loop. */
++#if defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline))
++#elif defined(_MSC_VER)
++__declspec(noinline)
++#endif
++static int
++LZ4_compress_fast_continue_noDict(LZ4_stream_t_internal* streamPtr,
++                                 const char* source, char* dest,
++                                 int inputSize, int acceleration)
++{
++    return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0,
++                notLimited, byU32, noDict, dictEmpty, acceleration);
++}
++
+ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+                                 const char* source, char* dest,
+                                 int inputSize, int maxOutputSize,
+@@ -1730,6 +1779,19 @@ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+     if (acceleration < 1) acceleration = LZ4_ACCELERATION_DEFAULT;
+     if (acceleration > LZ4_ACCELERATION_MAX) acceleration = LZ4_ACCELERATION_MAX;
+ 
++    /* A new stream has no history to search, even if its hash table is reused.
++     * Keep the streaming table format and offsets so a later call can still
++     * continue this block or save its dictionary without rebuilding the table. */
++    if (streamPtr->dictSize == 0 && streamPtr->dictCtx == NULL && inputSize > 0) {
++        streamPtr->dictionary = (const BYTE*)source;
++        if (maxOutputSize >= LZ4_compressBound(inputSize)) {
++            return LZ4_compress_fast_continue_noDict(streamPtr, source, dest,
++                                                    inputSize, acceleration);
++        }
++        return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize,
++                    limitedOutput, byU32, noDict, dictEmpty, acceleration);
++    }
++
+     /* invalidate tiny dictionaries */
+     if ( (streamPtr->dictSize < 4)     /* tiny dictionary : not enough for a hash */
+       && (dictEnd != source)           /* prefix mode */

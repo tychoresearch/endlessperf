@@ -1,0 +1,367 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..4e5a819 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -428,7 +428,7 @@ impl<'a> SliceRead<'a> {
+     /// The big optimization here over IoRead is that if the string contains no
+     /// backslash escape sequences, the returned &str is a slice of the raw JSON
+     /// data so we avoid copying into the scratch space.
+-    fn parse_str_bytes<'s, T, F>(
++    fn parse_str_bytes<'s, const CHECK_ASCII: bool, T, F>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+         validate: bool,
+@@ -436,17 +436,22 @@ impl<'a> SliceRead<'a> {
+     ) -> Result<Reference<'a, 's, T>>
+     where
+         T: ?Sized + 's,
+-        F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
+     {
+         // Index of the first byte not yet copied into the scratch space.
+         let mut start = self.index;
++        let mut ascii = scratch.is_empty();
+ 
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+-            if self.index == self.slice.len() {
+-                return error(self, ErrorCode::EofWhileParsingString);
++            let (next, segment_ascii) =
++                next_string_special::<CHECK_ASCII>(&self.slice[self.index..]);
++            ascii &= segment_ascii;
++            match next {
++                Some(offset) => self.index += offset,
++                None => {
++                    self.index = self.slice.len();
++                    return error(self, ErrorCode::EofWhileParsingString);
++                }
+             }
+             match self.slice[self.index] {
+                 b'"' => {
+@@ -455,11 +460,11 @@ impl<'a> SliceRead<'a> {
+                         // copying.
+                         let borrowed = &self.slice[start..self.index];
+                         self.index += 1;
+-                        return result(self, borrowed).map(Reference::Borrowed);
++                        return result(self, borrowed, ascii).map(Reference::Borrowed);
+                     } else {
+                         scratch.extend_from_slice(&self.slice[start..self.index]);
+                         self.index += 1;
+-                        return result(self, scratch).map(Reference::Copied);
++                        return result(self, scratch, ascii).map(Reference::Copied);
+                     }
+                 }
+                 b'\\' => {
+@@ -526,23 +531,33 @@ impl<'a> Read<'a> for SliceRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.parse_str_bytes(scratch, true, as_str)
++        self.parse_str_bytes::<true, _, _>(scratch, true, |read, bytes, ascii| {
++            if ascii {
++                // The scanner checked that every unescaped byte is ASCII, and
++                // escape decoding always produces valid UTF-8.
++                Ok(unsafe { str::from_utf8_unchecked(bytes) })
++            } else {
++                as_str(read, bytes)
++            }
++        })
+     }
+ 
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+     ) -> Result<Reference<'a, 's, [u8]>> {
+-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
++        self.parse_str_bytes::<false, _, _>(scratch, false, |_, bytes, _| Ok(bytes))
+     }
+ 
+     fn ignore_str(&mut self) -> Result<()> {
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+-            if self.index == self.slice.len() {
+-                return error(self, ErrorCode::EofWhileParsingString);
++            let (next, _) = next_string_special::<false>(&self.slice[self.index..]);
++            match next {
++                Some(offset) => self.index += offset,
++                None => {
++                    self.index = self.slice.len();
++                    return error(self, ErrorCode::EofWhileParsingString);
++                }
+             }
+             match self.slice[self.index] {
+                 b'"' => {
+@@ -653,7 +668,7 @@ impl<'a> Read<'a> for StrRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
++        self.delegate.parse_str_bytes::<false, _, _>(scratch, true, |_, bytes, _| {
+             // The deserialization input came in as &str with a UTF-8 guarantee,
+             // and the \u-escapes are checked along the way, so don't need to
+             // check here.
+@@ -807,6 +822,260 @@ static ESCAPE: [bool; 256] = {
+     ]
+ };
+ 
++#[cfg(not(any(
++    target_arch = "x86_64",
++    all(target_arch = "x86", target_feature = "sse2")
++)))]
++/// Finds the next byte which needs special handling in a JSON string: a quote,
++/// backslash, or unescaped control character. Testing a word at a time avoids a
++/// lookup and branch for every byte of ordinary string contents. When
++/// `CHECK_ASCII` is set, the returned boolean indicates whether all bytes before
++/// that position are ASCII.
++#[inline]
++fn next_string_special<const CHECK_ASCII: bool>(slice: &[u8]) -> (Option<usize>, bool) {
++    const HI: u64 = 0x8080_8080_8080_8080;
++    const CONTROL: u64 = 0x2020_2020_2020_2020;
++    const QUOTE: u64 = 0x2222_2222_2222_2222;
++    const BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
++
++    fn zero_bytes(word: u64) -> u64 {
++        word.wrapping_sub(0x0101_0101_0101_0101)
++            & !word
++            & 0x8080_8080_8080_8080
++    }
++
++    let mut chunks = slice.chunks_exact(8);
++    let mut offset = 0;
++    let mut ascii = true;
++    for chunk in &mut chunks {
++        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
++        let controls = word.wrapping_sub(CONTROL) & !word & HI;
++        let quotes = zero_bytes(word ^ QUOTE);
++        let backslashes = zero_bytes(word ^ BACKSLASH);
++
++        if controls | quotes | backslashes != 0 {
++            if let Some(i) = chunk.iter().position(|&ch| ESCAPE[ch as usize]) {
++                if CHECK_ASCII {
++                    ascii &= !chunk[..i].iter().any(|&ch| ch >= 0x80);
++                }
++                return (Some(offset + i), ascii);
++            }
++        }
++        if CHECK_ASCII {
++            ascii &= word & HI == 0;
++        }
++        offset += 8;
++    }
++
++    let tail = chunks.remainder();
++    let next = tail.iter().position(|&ch| ESCAPE[ch as usize]);
++    if CHECK_ASCII {
++        let checked = &tail[..next.unwrap_or(tail.len())];
++        ascii &= !checked.iter().any(|&ch| ch >= 0x80);
++    }
++    (next.map(|i| offset + i), ascii)
++}
++
++#[cfg(any(
++    target_arch = "x86_64",
++    all(target_arch = "x86", target_feature = "sse2")
++))]
++/// Finds the next byte which needs special handling in a JSON string: a quote,
++/// backslash, or unescaped control character. When `CHECK_ASCII` is set, the
++/// returned boolean indicates whether all bytes before that position are ASCII.
++#[inline]
++fn next_string_special<const CHECK_ASCII: bool>(slice: &[u8]) -> (Option<usize>, bool) {
++    #[cfg(feature = "std")]
++    if slice.len() >= 64 && std::is_x86_feature_detected!("avx2") {
++        // SAFETY: The AVX2 instruction set was just detected at runtime.
++        return unsafe { next_string_special_avx2::<CHECK_ASCII>(slice) };
++    }
++
++    #[cfg(target_arch = "x86")]
++    use core::arch::x86::{
++        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
++        _mm_set1_epi8, _mm_setzero_si128, _mm_subs_epu8,
++    };
++    #[cfg(target_arch = "x86_64")]
++    use core::arch::x86_64::{
++        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
++        _mm_set1_epi8, _mm_setzero_si128, _mm_subs_epu8,
++    };
++
++    let mut offset = 0;
++    let mut ascii = true;
++    // SAFETY: SSE2 is available on x86_64 and is required by the cfg on x86.
++    // Every load below is bounded by the slice length.
++    unsafe {
++        let quote = _mm_set1_epi8(b'"' as i8);
++        let backslash = _mm_set1_epi8(b'\\' as i8);
++        let control = _mm_set1_epi8(0x1f);
++        let zero = _mm_setzero_si128();
++
++        while offset + 32 <= slice.len() {
++            // Both loads stay within the slice, and unaligned loads are safe.
++            let bytes0 = _mm_loadu_si128(slice.as_ptr().add(offset) as *const __m128i);
++            let bytes1 = _mm_loadu_si128(slice.as_ptr().add(offset + 16) as *const __m128i);
++            let special0 = _mm_or_si128(
++                _mm_or_si128(
++                    _mm_cmpeq_epi8(bytes0, quote),
++                    _mm_cmpeq_epi8(bytes0, backslash),
++                ),
++                _mm_cmpeq_epi8(_mm_subs_epu8(bytes0, control), zero),
++            );
++            let special1 = _mm_or_si128(
++                _mm_or_si128(
++                    _mm_cmpeq_epi8(bytes1, quote),
++                    _mm_cmpeq_epi8(bytes1, backslash),
++                ),
++                _mm_cmpeq_epi8(_mm_subs_epu8(bytes1, control), zero),
++            );
++            let mask = _mm_movemask_epi8(special0) as u32
++                | ((_mm_movemask_epi8(special1) as u32) << 16);
++            if mask != 0 {
++                let i = mask.trailing_zeros() as usize;
++                if CHECK_ASCII {
++                    let high = _mm_movemask_epi8(bytes0) as u32
++                        | ((_mm_movemask_epi8(bytes1) as u32) << 16);
++                    ascii &= high & ((1u32 << i) - 1) == 0;
++                }
++                return (Some(offset + i), ascii);
++            }
++            if CHECK_ASCII {
++                ascii &= _mm_movemask_epi8(bytes0) == 0 && _mm_movemask_epi8(bytes1) == 0;
++            }
++            offset += 32;
++        }
++
++        if offset + 16 <= slice.len() {
++            let bytes = _mm_loadu_si128(slice.as_ptr().add(offset) as *const __m128i);
++            let special = _mm_or_si128(
++                _mm_or_si128(
++                    _mm_cmpeq_epi8(bytes, quote),
++                    _mm_cmpeq_epi8(bytes, backslash),
++                ),
++                _mm_cmpeq_epi8(_mm_subs_epu8(bytes, control), zero),
++            );
++            let mask = _mm_movemask_epi8(special) as u32;
++            if mask != 0 {
++                let i = mask.trailing_zeros() as usize;
++                if CHECK_ASCII {
++                    ascii &= _mm_movemask_epi8(bytes) as u32 & ((1u32 << i) - 1) == 0;
++                }
++                return (Some(offset + i), ascii);
++            }
++            if CHECK_ASCII {
++                ascii &= _mm_movemask_epi8(bytes) == 0;
++            }
++            offset += 16;
++        }
++    }
++
++    let tail = &slice[offset..];
++    let next = tail.iter().position(|&ch| ESCAPE[ch as usize]);
++    if CHECK_ASCII {
++        let checked = &tail[..next.unwrap_or(tail.len())];
++        ascii &= !checked.iter().any(|&ch| ch >= 0x80);
++    }
++    (next.map(|i| offset + i), ascii)
++}
++
++#[cfg(all(
++    feature = "std",
++    any(
++        target_arch = "x86_64",
++        all(target_arch = "x86", target_feature = "sse2")
++    )
++))]
++#[target_feature(enable = "avx2")]
++unsafe fn next_string_special_avx2<const CHECK_ASCII: bool>(
++    slice: &[u8],
++) -> (Option<usize>, bool) {
++    #[cfg(target_arch = "x86")]
++    use core::arch::x86::{
++        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
++        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_subs_epu8,
++    };
++    #[cfg(target_arch = "x86_64")]
++    use core::arch::x86_64::{
++        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
++        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_subs_epu8,
++    };
++
++    let mut offset = 0;
++    let mut ascii = true;
++    let quote = _mm256_set1_epi8(b'"' as i8);
++    let backslash = _mm256_set1_epi8(b'\\' as i8);
++    let control = _mm256_set1_epi8(0x1f);
++    let zero = _mm256_setzero_si256();
++
++    while offset + 64 <= slice.len() {
++        // Both loads stay within the slice, and unaligned loads are safe.
++        let bytes0 = _mm256_loadu_si256(slice.as_ptr().add(offset) as *const __m256i);
++        let bytes1 = _mm256_loadu_si256(slice.as_ptr().add(offset + 32) as *const __m256i);
++        let special0 = _mm256_or_si256(
++            _mm256_or_si256(
++                _mm256_cmpeq_epi8(bytes0, quote),
++                _mm256_cmpeq_epi8(bytes0, backslash),
++            ),
++            _mm256_cmpeq_epi8(_mm256_subs_epu8(bytes0, control), zero),
++        );
++        let special1 = _mm256_or_si256(
++            _mm256_or_si256(
++                _mm256_cmpeq_epi8(bytes1, quote),
++                _mm256_cmpeq_epi8(bytes1, backslash),
++            ),
++            _mm256_cmpeq_epi8(_mm256_subs_epu8(bytes1, control), zero),
++        );
++        let mask = _mm256_movemask_epi8(special0) as u32 as u64
++            | ((_mm256_movemask_epi8(special1) as u32 as u64) << 32);
++        if mask != 0 {
++            let i = mask.trailing_zeros() as usize;
++            if CHECK_ASCII {
++                let high = _mm256_movemask_epi8(bytes0) as u32 as u64
++                    | ((_mm256_movemask_epi8(bytes1) as u32 as u64) << 32);
++                ascii &= high & ((1u64 << i) - 1) == 0;
++            }
++            return (Some(offset + i), ascii);
++        }
++        if CHECK_ASCII {
++            ascii &= _mm256_movemask_epi8(bytes0) == 0 && _mm256_movemask_epi8(bytes1) == 0;
++        }
++        offset += 64;
++    }
++
++    if offset + 32 <= slice.len() {
++        let bytes = _mm256_loadu_si256(slice.as_ptr().add(offset) as *const __m256i);
++        let special = _mm256_or_si256(
++            _mm256_or_si256(
++                _mm256_cmpeq_epi8(bytes, quote),
++                _mm256_cmpeq_epi8(bytes, backslash),
++            ),
++            _mm256_cmpeq_epi8(_mm256_subs_epu8(bytes, control), zero),
++        );
++        let mask = _mm256_movemask_epi8(special) as u32;
++        if mask != 0 {
++            let i = mask.trailing_zeros() as usize;
++            if CHECK_ASCII {
++                ascii &= _mm256_movemask_epi8(bytes) as u32 & ((1u32 << i) - 1) == 0;
++            }
++            return (Some(offset + i), ascii);
++        }
++        if CHECK_ASCII {
++            ascii &= _mm256_movemask_epi8(bytes) == 0;
++        }
++        offset += 32;
++    }
++
++    let tail = &slice[offset..];
++    let next = tail.iter().position(|&ch| ESCAPE[ch as usize]);
++    if CHECK_ASCII {
++        let checked = &tail[..next.unwrap_or(tail.len())];
++        ascii &= !checked.iter().any(|&ch| ch >= 0x80);
++    }
++    (next.map(|i| offset + i), ascii)
++}
++
+ fn next_or_eof<'de, R>(read: &mut R) -> Result<u8>
+ where
+     R: ?Sized + Read<'de>,

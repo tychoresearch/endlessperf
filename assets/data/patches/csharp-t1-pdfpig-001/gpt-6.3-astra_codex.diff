@@ -1,0 +1,604 @@
+diff --git a/src/UglyToad.PdfPig/Filters/DecodeParameterResolver.cs b/src/UglyToad.PdfPig/Filters/DecodeParameterResolver.cs
+index 6f0e12bc..c8afb870 100644
+--- a/src/UglyToad.PdfPig/Filters/DecodeParameterResolver.cs
++++ b/src/UglyToad.PdfPig/Filters/DecodeParameterResolver.cs
+@@ -18,6 +18,11 @@
+         /// <exception cref="ArgumentNullException"></exception>
+         /// <exception cref="ArgumentOutOfRangeException"></exception>
+         public static DictionaryToken GetFilterParameters(DictionaryToken streamDictionary, int index)
++        {
++            return GetFilterParametersOrNull(streamDictionary, index) ?? new DictionaryToken(new Dictionary<NameToken, IToken>());
++        }
++
++        internal static DictionaryToken? GetFilterParametersOrNull(DictionaryToken streamDictionary, int index)
+         {
+             if (streamDictionary is null)
+             {
+@@ -56,7 +61,7 @@
+                     break;
+             }
+ 
+-            return new DictionaryToken(new Dictionary<NameToken, IToken>());
++            return null;
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+index 239c6bbc..79b8016c 100644
+--- a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
++++ b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+@@ -1,13 +1,18 @@
+ ﻿namespace UglyToad.PdfPig.Filters.Lzw
+ {
+     using System;
++    using System.Buffers.Binary;
++    using System.Runtime.CompilerServices;
+ 
+     internal ref struct BitStream
+     {
+         private readonly ReadOnlySpan<byte> data;
+ 
+-        private int currentWithinByteBitOffset;
+-        private int currentByteIndex;
++        private int index;
++        private ulong bits;
++        private int available;
++
++        public readonly int BytesRead => index - ((available + 7) >> 3);
+ 
+         public BitStream(ReadOnlySpan<byte> data)
+         {
+@@ -16,49 +21,43 @@
+ 
+         public int Get(int numberOfBits)
+         {
+-            var endWithinByteBitOffset = (numberOfBits + currentWithinByteBitOffset) % 8;
+-
+-            var numberOfBytesToRead = (numberOfBits + currentWithinByteBitOffset) / 8;
+-
+-            if (endWithinByteBitOffset != 0)
+-            {
+-                numberOfBytesToRead++;
+-            }
++            return Get(numberOfBits, (int)((1UL << numberOfBits) - 1));
++        }
+ 
+-            var result = 0;
+-            for (var i = 0; i < numberOfBytesToRead; i++)
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        public int Get(int numberOfBits, int mask)
++        {
++            if (available < numberOfBits)
+             {
+-                if (i > 0)
++                var start = BytesRead;
++                if (start <= data.Length - sizeof(ulong))
+                 {
+-                    currentByteIndex++;
++                    bits = BinaryPrimitives.ReadUInt64BigEndian(data.Slice(start, sizeof(ulong)));
++                    available += (start + sizeof(ulong) - index) * 8;
++                    index = start + sizeof(ulong);
+                 }
+-
+-                if (currentByteIndex >= data.Length)
++                else
+                 {
+-                    throw new InvalidOperationException($"Reached the end of the bit stream while trying to read {i} bits.");
++                    while (available < numberOfBits)
++                    {
++                        if (index == data.Length)
++                        {
++                            throw EndOfStream(available);
++                        }
++
++                        bits = (bits << 8) | data[index++];
++                        available += 8;
++                    }
+                 }
+-
+-                result <<= 8;
+-                result |= data[currentByteIndex];
+             }
+ 
+-            // Trim trailing bits.
+-            if (endWithinByteBitOffset > 0)
+-            {
+-                result >>= 8 - endWithinByteBitOffset;
+-            }
+-            else
+-            {
+-                currentByteIndex++;
+-            }
+-
+-            // 'And' out the leading bits.
+-            var firstBitOfDataWithinInt = sizeof(int) * 8 - numberOfBits;
+-            result &= (int)(0xffffffff >> firstBitOfDataWithinInt);
+-
+-            currentWithinByteBitOffset = endWithinByteBitOffset;
++            available -= numberOfBits;
++            return (int)(bits >> available) & mask;
++        }
+ 
+-            return result;
++        private static InvalidOperationException EndOfStream(int remainingBits)
++        {
++            return new InvalidOperationException($"Reached the end of the bit stream while trying to read {(remainingBits + 7) / 8} bits.");
+         }
+     }
+ }
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..a444c7cb 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -1,12 +1,11 @@
+-﻿#nullable disable
+-
+-namespace UglyToad.PdfPig.Filters
++﻿namespace UglyToad.PdfPig.Filters
+ {
+     using Core;
+     using System;
++    using System.Buffers;
+     using System.Collections.Generic;
+-    using Lzw;
+     using System.IO;
++    using Lzw;
+     using Tokens;
+     using Util;
+ 
+@@ -20,135 +19,186 @@ namespace UglyToad.PdfPig.Filters
+         private const int DefaultBitsPerComponent = 8;
+         private const int DefaultColumns = 1;
+ 
+-        private const int ClearTable = 256;
+-        private const int EodMarker = 257;
++        private const int LiteralCount = 256;
++        private const int ClearTable = LiteralCount;
++        private const int EodMarker = ClearTable + 1;
++        private const int TableSize = 1 << 12;
++        private const int CopySize = 16;
++        private const int MaximumCapacity = 0x7FFFFFC7;
++
++        private static readonly byte[] Literals = new byte[LiteralCount];
++        private static readonly Sequence[] InitialTable = new Sequence[EodMarker + 1];
++
++        static LzwFilter()
++        {
++            for (var literal = 0; literal < LiteralCount; literal++)
++            {
++                Literals[literal] = (byte)literal;
++                InitialTable[literal] = new Sequence(literal, 1);
++            }
++        }
+ 
+-        private const int NineBitBoundary = 511;
+-        private const int TenBitBoundary = 1023;
+-        private const int ElevenBitBoundary = 2047;
+-        
+         /// <inheritdoc />
+         public bool IsSupported { get; } = true;
+ 
+         /// <inheritdoc />
+         public Memory<byte> Decode(Memory<byte> input, DictionaryToken streamDictionary, IFilterProvider filterProvider, int filterIndex)
+         {
+-            var parameters = DecodeParameterResolver.GetFilterParameters(streamDictionary, filterIndex);
+-
+-            var predictor = parameters.GetIntOrDefault(NameToken.Predictor, -1);
++            var parameters = DecodeParameterResolver.GetFilterParametersOrNull(streamDictionary, filterIndex);
++            var predictor = parameters?.GetIntOrDefault(NameToken.Predictor, 1) ?? 1;
++            var earlyChange = parameters?.GetIntOrDefault(NameToken.EarlyChange, 1) ?? 1;
+ 
+-            var earlyChange = parameters.GetIntOrDefault(NameToken.EarlyChange, 1);
++            var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(512, Math.Min(input.Length, 1024 * 1024) * 2));
++            var table = ArrayPool<Sequence>.Shared.Rent(TableSize);
++            try
++            {
++                var length = Decompress(input.Span, earlyChange == 1 ? 1 : 0, table, ref buffer);
++                if (parameters is null || predictor <= 1)
++                {
++#if NET
++                    var decoded = GC.AllocateUninitializedArray<byte>(length);
++#else
++                    var decoded = new byte[length];
++#endif
++                    buffer.AsSpan(LiteralCount, length).CopyTo(decoded);
++                    return decoded;
++                }
+ 
+-            var colors = Math.Min(parameters.GetIntOrDefault(NameToken.Colors, DefaultColors), 32);
+-            var bitsPerComponent = parameters.GetIntOrDefault(NameToken.BitsPerComponent, DefaultBitsPerComponent);
+-            var columns = parameters.GetIntOrDefault(NameToken.Columns, DefaultColumns);
++                var colors = Math.Min(parameters.GetIntOrDefault(NameToken.Colors, DefaultColors), 32);
++                var bitsPerComponent = parameters.GetIntOrDefault(NameToken.BitsPerComponent, DefaultBitsPerComponent);
++                var columns = parameters.GetIntOrDefault(NameToken.Columns, DefaultColumns);
+ 
+-            return Decode(input.Span, earlyChange == 1, predictor, colors, bitsPerComponent, columns);
++                using var output = new MemoryStream(length);
++                using var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns);
++                result.Write(buffer, LiteralCount, length);
++                result.Flush();
++                return output.AsMemory();
++            }
++            finally
++            {
++                ArrayPool<Sequence>.Shared.Return(table);
++                ArrayPool<byte>.Shared.Return(buffer);
++            }
+         }
+ 
+-        private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
++        private static int Decompress(ReadOnlySpan<byte> input, int earlyChange, Sequence[] entries, ref byte[] buffer)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
+-            using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
++            Span<byte> output = buffer;
++            var table = entries.AsSpan(0, TableSize);
++            Literals.CopyTo(output);
++            InitialTable.CopyTo(table);
++            var data = new BitStream(input);
++            var written = LiteralCount;
++            var pendingCode = EodMarker;
++            var codeBits = 9;
++            var codeMask = (1 << codeBits) - 1;
++
++            while (true)
+             {
+-                var table = GetDefaultTable();
+-
+-                var codeBits = 9;
+-
+-                var data = new BitStream(input);
+-
+-                var codeOffset = isEarlyChange ? 0 : 1;
+-
+-                var previous = -1;
+-
+-                while (true)
++                var code = data.Get(codeBits, codeMask);
++                if (pendingCode + earlyChange == codeMask && codeBits < 12)
+                 {
+-                    var next = data.Get(codeBits);
++                    codeBits++;
++                    codeMask = (1 << codeBits) - 1;
++                }
+ 
+-                    if (next == EodMarker)
++                var sequence = table[code];
++                if (code < pendingCode && (uint)(sequence.Length - 1) < CopySize &&
++                    (ulong)(uint)written + CopySize <= (uint)output.Length)
++                {
++                    output.Slice(sequence.Offset, CopySize).CopyTo(output.Slice(written, CopySize));
++                }
++                else
++                {
++                    if (code == EodMarker)
+                     {
+-                        break;
++                        return written - LiteralCount;
+                     }
+ 
+-                    if (next == ClearTable)
++                    if (code == ClearTable)
+                     {
+-                        table = GetDefaultTable();
+-                        previous = -1;
++                        pendingCode = EodMarker;
+                         codeBits = 9;
++                        codeMask = (1 << codeBits) - 1;
+                         continue;
+                     }
+ 
+-                    if (table.TryGetValue(next, out var b))
++                    var selfReference = code >= pendingCode;
++                    if (selfReference)
+                     {
+-                        result.Write(b,0, b.Length);
+-
+-                        if (previous >= 0)
++                        if (pendingCode <= EodMarker)
+                         {
+-                            var lastSequence = table[previous];
+-
+-                            var newSequence = new byte[lastSequence.Length + 1];
+-
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
+-
+-                            newSequence[lastSequence.Length] = b[0];
+-
+-                            table[table.Count] = newSequence;
++                            throw MissingSequence(pendingCode);
+                         }
+-                    }
+-                    else
+-                    {
+-                        var lastSequence = table[previous];
+-
+-                        var newSequence = new byte[lastSequence.Length + 1];
+-
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
+-
+-                        newSequence[lastSequence.Length] = lastSequence[0];
+ 
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
++                        sequence = table[pendingCode];
+                     }
+ 
+-                    previous = next;
+-
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 12;
+-                    }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
++                    if (written > output.Length - sequence.Length)
+                     {
+-                        codeBits = 11;
++                        output = buffer = Grow(buffer, written, sequence.Length, input.Length, data.BytesRead);
+                     }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
++
++                    if (selfReference)
+                     {
+-                        codeBits = 10;
++                        output[written] = output[sequence.Offset];
+                     }
+-                    else
++
++                    output.Slice(sequence.Offset, sequence.Length).CopyTo(output.Slice(written));
++
++                    if (code > pendingCode)
+                     {
+-                        codeBits = 9;
++                        pendingCode = -code;
++                        written += sequence.Length;
++                        continue;
+                     }
+                 }
+ 
+-                result.Flush();
++                if (++pendingCode < TableSize)
++                {
++                    table[pendingCode] = new Sequence(written, sequence.Length + 1);
++                }
++                else
++                {
++                    pendingCode = TableSize;
++                }
+ 
+-                return output.AsMemory();
++                written += sequence.Length;
+             }
+         }
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        private static KeyNotFoundException MissingSequence(int pendingCode)
+         {
+-            var table = new Dictionary<int, byte[]>();
++            var missing = pendingCode == EodMarker ? -1 : -pendingCode;
++            return new KeyNotFoundException($"The given key '{missing}' was not present in the dictionary.");
++        }
+ 
+-            for (var i = 0; i < 256; i++)
++        private static byte[] Grow(byte[] buffer, int written, int length, int inputLength, int bytesRead)
++        {
++            if (written > MaximumCapacity - length)
+             {
+-                table[i] = [(byte)i];
++                throw new IOException("Stream was too long.");
+             }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++            var estimatedLength = (long)(written - LiteralCount) * inputLength / bytesRead;
++            var capacity = Math.Max((long)buffer.Length * 2, Math.Min(estimatedLength, (long)buffer.Length * 8));
++            capacity = Math.Max(capacity, written + length);
++            var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(capacity, MaximumCapacity));
++            buffer.AsSpan(0, written).CopyTo(grown);
++            ArrayPool<byte>.Shared.Return(buffer);
++            return grown;
++        }
+ 
+-            return table;
++        private readonly struct Sequence
++        {
++            public readonly int Offset;
++            public readonly int Length;
++
++            public Sequence(int offset, int length)
++            {
++                Offset = offset;
++                Length = length;
++            }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/UglyToad.PdfPig/Filters/PngPredictor.cs b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+index 52af2832..8ce73d7e 100644
+--- a/src/UglyToad.PdfPig/Filters/PngPredictor.cs
++++ b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+@@ -2,6 +2,7 @@
+ {
+     using System;
+     using System.IO;
++    using System.Numerics;
+ 
+     // https://github.com/apache/pdfbox/blob/a53a70db16ea3133994120bcf1e216b9e760c05b/pdfbox/src/main/java/org/apache/pdfbox/filter/Predictor.java#L30
+ 
+@@ -38,12 +39,7 @@
+                     if (bitsPerComponent == 8)
+                     {
+                         // for 8 bits per component it is the same algorithm as PRED SUB of PNG format
+-                        for (int p = bytesPerPixel; p < rowLength; p++)
+-                        {
+-                            int sub = actline[p] & 0xff;
+-                            int left = actline[p - bytesPerPixel] & 0xff;
+-                            actline[p] = (byte)(sub + left);
+-                        }
++                        goto case 11;
+                     }
+                     else if (bitsPerComponent == 16)
+                     {
+@@ -63,39 +59,16 @@
+                         // Samples and their components shall be packed into bytes
+                         // from high-order to low-order bits."
+ 
+-                        for (int p = 0; p < rowLength; p++)
++                        int carry = 0;
++                        for (int index = 0; index < rowLength; index++)
+                         {
+-                            for (int bit = 7; bit >= 0; --bit)
+-                            {
+-                                int sub = (actline[p] >> bit) & 1;
+-                                if (p == 0 && bit == 7)
+-                                {
+-                                    continue;
+-                                }
+-
+-                                int left;
+-                                if (bit == 7)
+-                                {
+-                                    // use bit #0 from previous byte
+-                                    left = actline[p - 1] & 1;
+-                                }
+-                                else
+-                                {
+-                                    // use "previous" bit
+-                                    left = (actline[p] >> (bit + 1)) & 1;
+-                                }
+-
+-                                if (((sub + left) & 1) == 0)
+-                                {
+-                                    // reset bit
+-                                    actline[p] &= (byte)~(1 << bit);
+-                                }
+-                                else
+-                                {
+-                                    // set bit
+-                                    actline[p] |= (byte)(1 << bit);
+-                                }
+-                            }
++                            int prefixXor = actline[index];
++                            prefixXor ^= prefixXor >> 1;
++                            prefixXor ^= prefixXor >> 2;
++                            prefixXor ^= prefixXor >> 4;
++                            prefixXor ^= carry;
++                            actline[index] = (byte)prefixXor;
++                            carry = -(prefixXor & 1);
+                         }
+                     }
+                     else
+@@ -123,21 +96,33 @@
+ 
+                 case 11:
+                     // PRED SUB
+-                    for (int p = bytesPerPixel; p < rowLength; p++)
++                    for (int channel = 0; channel < bytesPerPixel && channel < rowLength; channel++)
+                     {
+-                        int sub = actline[p];
+-                        int left = actline[p - bytesPerPixel];
+-                        actline[p] = (byte)(sub + left);
++                        int value = actline[channel];
++                        for (int index = channel + bytesPerPixel; index < rowLength; index += bytesPerPixel)
++                        {
++                            value += actline[index];
++                            actline[index] = (byte)value;
++                        }
+                     }
+                     break;
+ 
+                 case 12:
+                     // PRED UP
+-                    for (int p = 0; p < rowLength; p++)
++                    int offset = 0;
++                    if (Vector.IsHardwareAccelerated)
+                     {
+-                        int up = actline[p] & 0xff;
+-                        int prior = lastline[p] & 0xff;
+-                        actline[p] = (byte)((up + prior) & 0xff);
++                        for (; offset <= rowLength - Vector<byte>.Count; offset += Vector<byte>.Count)
++                        {
++                            var current = new Vector<byte>(actline, offset);
++                            var prior = new Vector<byte>(lastline, offset);
++                            (current + prior).CopyTo(actline, offset);
++                        }
++                    }
++
++                    for (; offset < rowLength; offset++)
++                    {
++                        actline[offset] += lastline[offset];
+                     }
+                     break;
+ 
+@@ -154,28 +139,16 @@
+ 
+                 case 14:
+                     // PRED PAETH
+-                    for (int p = 0; p < rowLength; p++)
++                    for (int channel = 0; channel < bytesPerPixel && channel < rowLength; channel++)
+                     {
+-                        int paeth = actline[p] & 0xff;
+-                        int a = p - bytesPerPixel >= 0 ? actline[p - bytesPerPixel] & 0xff : 0;
+-                        int b = lastline[p] & 0xff;
+-                        int c = p - bytesPerPixel >= 0 ? lastline[p - bytesPerPixel] & 0xff : 0;
+-                        int value = a + b - c;
+-                        int absa = Math.Abs(value - a);
+-                        int absb = Math.Abs(value - b);
+-                        int absc = Math.Abs(value - c);
+-                        
+-                        if (absa <= absb && absa <= absc)
+-                        {
+-                            actline[p] = (byte)((paeth + a) & 0xff);
+-                        }
+-                        else if (absb <= absc)
++                        int left = 0;
++                        int upperLeft = 0;
++                        for (int index = channel; index < rowLength; index += bytesPerPixel)
+                         {
+-                            actline[p] = (byte)((paeth + b) & 0xff);
+-                        }
+-                        else
+-                        {
+-                            actline[p] = (byte)((paeth + c) & 0xff);
++                            int up = lastline[index];
++                            actline[index] += (byte)Paeth(left, up, upperLeft);
++                            left = actline[index];
++                            upperLeft = up;
+                         }
+                     }
+                     break;
+@@ -185,6 +158,29 @@
+             }
+         }
+ 
++        private static int Paeth(int left, int up, int upperLeft)
++        {
++            if (up == upperLeft)
++            {
++                return left;
++            }
++
++            if (left == upperLeft)
++            {
++                return up;
++            }
++
++            int distanceToLeft = Math.Abs(up - upperLeft);
++            int distanceToUp = Math.Abs(left - upperLeft);
++            int distanceToCorner = Math.Abs(left + up - 2 * upperLeft);
++            if (distanceToLeft <= distanceToUp && distanceToLeft <= distanceToCorner)
++            {
++                return left;
++            }
++
++            return distanceToUp <= distanceToCorner ? up : upperLeft;
++        }
++
+         public static int CalculateRowLength(int colors, int bitsPerComponent, int columns)
+         {
+             int bitsPerPixel = colors * bitsPerComponent;

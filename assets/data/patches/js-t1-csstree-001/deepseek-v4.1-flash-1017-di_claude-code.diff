@@ -1,0 +1,329 @@
+diff --git a/lib/generator/create.js b/lib/generator/create.js
+index 952428e..41d1028 100644
+--- a/lib/generator/create.js
++++ b/lib/generator/create.js
+@@ -1,7 +1,6 @@
+ 'use strict';
+ 
+ var sourceMapGenerator = require('./sourceMap');
+-var hasOwnProperty = Object.prototype.hasOwnProperty;
+ var noop = function() {};
+ 
+ function each(processChunk, node) {
+@@ -31,8 +30,10 @@ function eachComma(processChunk, node) {
+ function createGenerator(types) {
+     var context = {
+         generate: function(processChunk, node, item, list) {
+-            if (hasOwnProperty.call(types, node.type)) {
+-                types[node.type].call(this, processChunk, node, item, list);
++            var generate = types[node.type];
++
++            if (generate !== undefined) {
++                generate.call(this, processChunk, node, item, list);
+             } else {
+                 throw new Error('Unknown node type: ' + node.type);
+             }
+@@ -57,9 +58,11 @@ function createGenerator(types) {
+ function createMarkupGenerator(types) {
+     var context = {
+         generate: function(processChunk, node, item, list) {
+-            if (hasOwnProperty.call(types, node.type)) {
++            var generate = types[node.type];
++
++            if (generate !== undefined) {
+                 var nodeBuffer = [];
+-                types[node.type].call(this, function(chunk) {
++                generate.call(this, function(chunk) {
+                     nodeBuffer.push(chunk);
+                 }, node, item, list);
+                 processChunk({
+@@ -112,8 +115,74 @@ function createMarkupGenerator(types) {
+     };
+ }
+ 
++function createMarkupStreamGenerator(types, trackTypes) {
++    // Generates markup as a flat sequence of chunks and reports the character
++    // offset of the generated output at the start and at the end of tracked
++    // nodes. Unlike createMarkupGenerator, it never re-scans or re-concatenates
++    // previously generated output, so traversal stays linear in the result size.
++    // Chunks are joined in fixed-size batches: this keeps the number of
++    // intermediate strings low and is considerably cheaper than either a
++    // single join of all chunks or one very long string concatenation.
++    var CHUNK_BATCH_SIZE = 4096;
++    var chunks;
++    var parts;
++    var offset;
++    var enter;
++    var leave;
++
++    function appendChunk(chunk) {
++        if (typeof chunk !== 'string') {
++            chunk = String(chunk);
++        }
++
++        offset += chunk.length;
++        chunks.push(chunk);
++
++        if (chunks.length === CHUNK_BATCH_SIZE) {
++            parts.push(chunks.join(''));
++            chunks.length = 0;
++        }
++    }
++
++    var context = {
++        generate: function(processChunk, node, item, list) {
++            var generate = types[node.type];
++
++            if (generate !== undefined) {
++                if (trackTypes !== null && trackTypes[node.type] === true) {
++                    enter(node, offset);
++                    generate.call(this, appendChunk, node, item, list);
++                    leave(node, offset);
++                } else {
++                    generate.call(this, appendChunk, node, item, list);
++                }
++            } else {
++                throw new Error('Unknown node type: ' + node.type);
++            }
++        },
++        each: each,
++        eachComma: eachComma
++    };
++
++    return function(node, enterFn, leaveFn) {
++        chunks = [];
++        parts = [];
++        offset = 0;
++        enter = typeof enterFn === 'function' ? enterFn : noop;
++        leave = typeof leaveFn === 'function' ? leaveFn : noop;
++
++        context.generate(appendChunk, node);
++
++        if (chunks.length !== 0) {
++            parts.push(chunks.join(''));
++        }
++
++        return parts.length === 1 ? parts[0] : parts.join('');
++    };
++}
++
+ function getTypesFromConfig(config) {
+-    var types = {};
++    var types = Object.create(null);
+ 
+     if (config.node) {
+         for (var name in config.node) {
+@@ -129,11 +198,12 @@ function getTypesFromConfig(config) {
+ module.exports = function(config) {
+     var types = getTypesFromConfig(config);
+     var markupGenerator = createMarkupGenerator(types);
++    var markupStreamGenerator = createMarkupStreamGenerator(types, sourceMapGenerator.trackNodes);
+ 
+     return {
+         translate: createGenerator(types),
+         translateWithSourceMap: function(node) {
+-            return sourceMapGenerator(markupGenerator, node);
++            return sourceMapGenerator(markupStreamGenerator, node);
+         },
+         translateMarkup: markupGenerator
+     };
+diff --git a/lib/generator/sourceMap.js b/lib/generator/sourceMap.js
+index 9ea21eb..6ca0abb 100644
+--- a/lib/generator/sourceMap.js
++++ b/lib/generator/sourceMap.js
+@@ -7,80 +7,141 @@ var trackNodes = {
+     Declaration: true
+ };
+ 
+-module.exports = function generateSourceMap(generator, ast) {
+-    function updateGeneratedPos(buffer) {
+-        for (; bufferPos < buffer.length; bufferPos++) {
+-            if (buffer.charCodeAt(bufferPos) === 10) { // \n
+-                generated.line++;
+-                generated.column = 0;
+-            } else {
+-                generated.column++;
+-            }
++// Resolve a character offset into a { line, column } position using the list
++// of line start offsets (1-based line, 0-based column).
++function getPosition(lineStarts, offset, position) {
++    var lo = 0;
++    var hi = lineStarts.length - 1;
++
++    while (lo < hi) {
++        var mid = (lo + hi + 1) >> 1;
++
++        if (lineStarts[mid] <= offset) {
++            lo = mid;
++        } else {
++            hi = mid - 1;
+         }
+     }
+ 
++    position.line = lo + 1;
++    position.column = offset - lineStarts[lo];
++}
++
++module.exports = function generateSourceMap(generator, ast) {
+     var map = new SourceMapGenerator();
+-    var bufferPos = 0;
+-    var generated = {
+-        line: 1,
+-        column: 0
+-    };
+     var original = {
+         line: 0,
+         column: 0
+     };
+     var sourceMappingActive = false;
+-    var activatedGenerated = {
+-        line: 1,
+-        column: 0
+-    };
+-    var activatedMapping = {
+-        generated: activatedGenerated
+-    };
++    var activatedOffset = 0;
+ 
+-    var css = generator(ast, function(node, buffer) {
+-        if (!node.loc ||
+-            !node.loc.start ||
+-            !trackNodes.hasOwnProperty(node.type)) {
++    // Mappings are collected as generated character offsets during traversal
++    // and resolved to line/column afterwards in a single pass over the output.
++    // An original line of 0 marks an end-of-mapping record.
++    var mappingOffsets = [];
++    var mappingOriginalLines = [];
++    var mappingOriginalColumns = [];
++    var mappingSources = [];
++
++    var css = generator(ast, function(node, offset) {
++        if (!node.loc || !node.loc.start) {
+             return;
+         }
+ 
+-        var line = node.loc.start.line;
+-        var column = node.loc.start.column - 1;
+-
+-        if (original.line !== line ||
+-            original.column !== column) {
+-            original.line = line;
+-            original.column = column;
++        var originalLine = node.loc.start.line;
++        var originalColumn = node.loc.start.column - 1;
+ 
+-            updateGeneratedPos(buffer);
++        if (original.line !== originalLine ||
++            original.column !== originalColumn) {
++            original.line = originalLine;
++            original.column = originalColumn;
+ 
+             if (sourceMappingActive) {
+                 sourceMappingActive = false;
+-                if (generated.line !== activatedGenerated.line ||
+-                    generated.column !== activatedGenerated.column) {
+-                    map.addMapping(activatedMapping);
++                if (offset !== activatedOffset) {
++                    mappingOffsets.push(activatedOffset);
++                    mappingOriginalLines.push(0);
++                    mappingOriginalColumns.push(0);
++                    mappingSources.push(null);
+                 }
+             }
+ 
+             sourceMappingActive = true;
+-            map.addMapping({
+-                source: node.loc.source,
+-                original: original,
+-                generated: generated
+-            });
++            mappingOffsets.push(offset);
++            mappingOriginalLines.push(originalLine);
++            mappingOriginalColumns.push(originalColumn);
++            mappingSources.push(node.loc.source);
+         }
+-
+-    }, function(node, buffer) {
+-        if (sourceMappingActive && trackNodes.hasOwnProperty(node.type)) {
+-            updateGeneratedPos(buffer);
+-            activatedGenerated.line = generated.line;
+-            activatedGenerated.column = generated.column;
++    }, function(node, offset) {
++        if (sourceMappingActive) {
++            activatedOffset = offset;
+         }
+     });
+ 
+     if (sourceMappingActive) {
+-        map.addMapping(activatedMapping);
++        mappingOffsets.push(activatedOffset);
++        mappingOriginalLines.push(0);
++        mappingOriginalColumns.push(0);
++        mappingSources.push(null);
++    }
++
++    // Collect offsets of line starts (the character after each \n).
++    var lineStarts = [0];
++    var newlinePos = -1;
++
++    while ((newlinePos = css.indexOf('\n', newlinePos + 1)) !== -1) {
++        lineStarts.push(newlinePos + 1);
++    }
++
++    // Adding a mapping through SourceMapGenerator#addMapping performs argument
++    // extraction and validation for every mapping. Our mappings are already
++    // valid, so feed them directly to the internal storage when available.
++    var mappingList = map._mappings;
++    var sources = map._sources;
++    var useDirectAdd = mappingList !== undefined && sources !== undefined;
++    var generated = {
++        line: 1,
++        column: 0
++    };
++
++    for (var i = 0; i < mappingOffsets.length; i++) {
++        var originalLine = mappingOriginalLines[i];
++        var originalColumn = mappingOriginalColumns[i];
++        var source = mappingSources[i];
++
++        getPosition(lineStarts, mappingOffsets[i], generated);
++
++        if (useDirectAdd) {
++            if (source != null) {
++                source = String(source);
++                if (!sources.has(source)) {
++                    sources.add(source);
++                }
++            }
++
++            mappingList.add({
++                generatedLine: generated.line,
++                generatedColumn: generated.column,
++                originalLine: originalLine === 0 ? false : originalLine,
++                originalColumn: originalLine === 0 ? false : originalColumn,
++                source: source,
++                name: null
++            });
++        } else if (originalLine === 0) {
++            map.addMapping({
++                generated: generated
++            });
++        } else {
++            map.addMapping({
++                source: source,
++                original: {
++                    line: originalLine,
++                    column: originalColumn
++                },
++                generated: generated
++            });
++        }
+     }
+ 
+     return {
+@@ -88,3 +149,5 @@ module.exports = function generateSourceMap(generator, ast) {
+         map: map
+     };
+ };
++
++module.exports.trackNodes = trackNodes;

@@ -1,0 +1,992 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..fb9d0ce 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -23,11 +23,103 @@ func castagnoliSSE42(crc uint32, p []byte) uint32
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
++// castagnoliCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
++// instruction as well as SSE 4.1.
++//go:noescape
++func castagnoliCLMUL(crc uint32, p []byte) uint32
++
++// castagnoliSSE42Triple is defined in crc_amd64.s. It computes the CRC of
++// three consecutive chunks of p in parallel with three independent CRC32Q
++// dependency chains and combines the results with PCLMULQDQ. n0 and n1 are
++// the lengths of the first two chunks; len(p) must be a multiple of 8 and
++// n0, n1 must be multiples of 8 with n0 <= n1 <= len(p)-n0-n1.
++func castagnoliSSE42Triple(crc uint32, p []byte, n0, n1 int) uint32
++
++// castagnoliSSE42Hybrid is defined in crc_amd64.s. It interleaves four
++// independent CRC32Q streams with the PCLMULQDQ folding algorithm so that the
++// CRC unit and the CLMUL unit are both kept busy. a is the length of each of
++// the four CRC32Q chunks and b is the length of the folded region; both are
++// multiples of 32 and 16 respectively and len(p) == 4*a+b.
++//go:noescape
++func castagnoliSSE42Hybrid(crc uint32, p []byte, a, b int) uint32
++
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
++var useFastCastagnoli = haveCLMUL() && haveSSE41()
++
++// Use the three-way CRC32Q path for payloads at least this large.
++const castagnoliTripleCutoff = 384
++
++// Use the hybrid CRC32Q+PCLMUL path for payloads at least this large.
++const castagnoliHybridCutoff = 1024
++
++// castagnoliShiftTable[j][b] is the value by which a CRC register must be
++// multiplied (carry-less, modulo the CRC-32C polynomial) to account for
++// b*256^j zero bytes. The tables are filled in by init below.
++var castagnoliShiftTable [4][256]uint32
++
++// castagnoliGFMul multiplies a and b carry-lessly modulo the reflected
++// CRC-32C polynomial 0x105ec76f1. It is only used to build the shift tables.
++func castagnoliGFMul(a, b uint32) uint32 {
++	var r uint64
++	x := uint64(a)
++	for i := uint(0); i < 32; i++ {
++		if b&1 != 0 {
++			r ^= x << i
++		}
++		b >>= 1
++	}
++	for i := 62; i >= 32; i-- {
++		if r>>uint(i)&1 != 0 {
++			r ^= uint64(0x105ec76f1) << uint(i-32)
++		}
++	}
++	return uint32(r)
++}
++
++func init() {
++	// Shifting a register by one zero byte multiplies it by 0xf26b8303.
++	k := uint32(0xf26b8303)
++	kt := k
++	for j := 0; j < 4; j++ {
++		t := &castagnoliShiftTable[j]
++		t[0] = 1
++		cur := uint32(1)
++		for b := 1; b < 256; b++ {
++			cur = castagnoliGFMul(cur, kt)
++			t[b] = cur
++		}
++		kt = castagnoliGFMul(t[255], kt)
++	}
++}
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
++		if useFastCastagnoli && len(p) >= castagnoliTripleCutoff && len(p) <= 0xffffffff {
++			if len(p) >= castagnoliHybridCutoff {
++				// Give two thirds of the input to four CRC32Q streams
++				// and one third to PCLMUL folding, matching the
++				// relative throughput of the two engines.
++				t := (len(p) - 64) / 192
++				a := t * 32
++				b := 64*(t+1) + (len(p)-192*t-64)&^15
++				used := 4*a + b
++				crc = castagnoliSSE42Hybrid(crc, p[:used], a, b)
++				if used < len(p) {
++					crc = castagnoliSSE42(crc, p[used:])
++				}
++				return crc
++			}
++			bulk := len(p) &^ 7
++			l0 := (bulk / 3) &^ 7
++			if l0 > 0 {
++				crc = castagnoliSSE42Triple(crc, p[:bulk], l0, l0)
++				if len(p) > bulk {
++					crc = castagnoliSSE42(crc, p[bulk:])
++				}
++				return crc
++			}
++		}
+ 		return castagnoliSSE42(crc, p)
+ 	}
+ 	// Use slicing-by-8 on larger inputs.
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..d684ff2 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -268,3 +268,832 @@ finish:
+ 	MOVL        AX, ret+32(FP)
+ 
+ 	RET
++
++// CRC32-C (Castagnoli) polynomial data for the PCLMULQDQ folding algorithm.
++//
++// These are the Castagnoli analogues of r2r1/r4r3/rupoly/r5 above: each is
++// x^n mod P(x) (or floor(x^64/P(x))) expressed in the reflected representation
++// used by the folding code.
++DATA cast_r2r1<>+0(SB)/8, $0x740eef02
++DATA cast_r2r1<>+8(SB)/8, $0x9e4addf8
++DATA cast_r4r3<>+0(SB)/8, $0xf20c0dfe
++DATA cast_r4r3<>+8(SB)/8, $0x14cd00bd6
++DATA cast_rupoly<>+0(SB)/8, $0x105ec76f1
++DATA cast_rupoly<>+8(SB)/8, $0xdea713f1
++DATA cast_r5<>+0(SB)/8, $0xdd45aab8
++
++GLOBL cast_r2r1<>(SB),RODATA,$16
++GLOBL cast_r4r3<>(SB),RODATA,$16
++GLOBL cast_rupoly<>(SB),RODATA,$16
++GLOBL cast_r5<>(SB),RODATA,$8
++
++// func castagnoliCLMUL(crc uint32, p []byte) uint32
++// len(p) must be at least 64, and must be a multiple of 16.
++TEXT ·castagnoliCLMUL(SB),NOSPLIT,$0
++	MOVL   crc+0(FP), X0             // Initial CRC value
++	MOVQ   p+8(FP), SI               // data pointer
++	MOVQ   p_len+16(FP), CX          // len(p)
++
++	MOVOU  (SI), X1
++	MOVOU  16(SI), X2
++	MOVOU  32(SI), X3
++	MOVOU  48(SI), X4
++	PXOR   X0, X1
++	ADDQ   $64, SI                   // buf+=64
++	SUBQ   $64, CX                   // len-=64
++	CMPQ   CX, $64                   // Less than 64 bytes left
++	JB     cast_remain64
++
++	MOVOA  cast_r2r1<>+0(SB), X0
++cast_loopback64:
++	MOVOA  X1, X5
++	MOVOA  X2, X6
++	MOVOA  X3, X7
++	MOVOA  X4, X8
++
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0, X0, X2
++	PCLMULQDQ $0, X0, X3
++	PCLMULQDQ $0, X0, X4
++
++	/* Load next early */
++	MOVOU    (SI), X11
++	MOVOU    16(SI), X12
++	MOVOU    32(SI), X13
++	MOVOU    48(SI), X14
++
++	PCLMULQDQ $0x11, X0, X5
++	PCLMULQDQ $0x11, X0, X6
++	PCLMULQDQ $0x11, X0, X7
++	PCLMULQDQ $0x11, X0, X8
++
++	PXOR     X5, X1
++	PXOR     X6, X2
++	PXOR     X7, X3
++	PXOR     X8, X4
++
++	PXOR     X11, X1
++	PXOR     X12, X2
++	PXOR     X13, X3
++	PXOR     X14, X4
++
++	ADDQ    $64, SI                  // buf+=64
++	SUBQ    $64, CX                  // len-=64
++	CMPQ    CX, $64                  // Less than 64 bytes left?
++	JGE     cast_loopback64
++
++	/* Fold result into a single register (X1) */
++cast_remain64:
++	MOVOA       cast_r4r3<>+0(SB), X0
++
++	MOVOA       X1, X5
++	PCLMULQDQ   $0, X0, X1
++	PCLMULQDQ   $0x11, X0, X5
++	PXOR        X5, X1
++	PXOR        X2, X1
++
++	MOVOA       X1, X5
++	PCLMULQDQ   $0, X0, X1
++	PCLMULQDQ   $0x11, X0, X5
++	PXOR        X5, X1
++	PXOR        X3, X1
++
++	MOVOA       X1, X5
++	PCLMULQDQ   $0, X0, X1
++	PCLMULQDQ   $0x11, X0, X5
++	PXOR        X5, X1
++	PXOR        X4, X1
++
++	/* If there is less than 16 bytes left we are done */
++	CMPQ        CX, $16
++	JB          cast_finish
++
++	/* Encode 16 bytes */
++cast_remain16:
++	MOVOU       (SI), X10
++	MOVOA       X1, X5
++	PCLMULQDQ   $0, X0, X1
++	PCLMULQDQ   $0x11, X0, X5
++	PXOR        X5, X1
++	PXOR        X10, X1
++	SUBQ        $16, CX
++	ADDQ        $16, SI
++	CMPQ        CX, $16
++	JGE         cast_remain16
++
++cast_finish:
++	/* Fold final result into 32 bits and return it */
++	PCMPEQB     X3, X3
++	PCLMULQDQ   $1, X1, X0
++	PSRLDQ      $8, X1
++	PXOR        X0, X1
++
++	MOVOA       X1, X2
++	MOVQ        cast_r5<>+0(SB), X0
++
++	/* Creates 32 bit mask. Note that we don't care about upper half. */
++	PSRLQ       $32, X3
++
++	PSRLDQ      $4, X2
++	PAND        X3, X1
++	PCLMULQDQ   $0, X0, X1
++	PXOR        X2, X1
++
++	MOVOA       cast_rupoly<>+0(SB), X0
++
++	MOVOA       X1, X2
++	PAND        X3, X1
++	PCLMULQDQ   $0x10, X0, X1
++	PAND        X3, X1
++	PCLMULQDQ   $0, X0, X1
++	PXOR        X2, X1
++
++	PEXTRD	$1, X1, AX
++	MOVL        AX, ret+32(FP)
++
++	RET
++
++// Barrett reduction constants for the reflected CRC-32C polynomial
++// 0x105ec76f1: mu = floor(x^64 / P), P itself.
++DATA cast_bar_mu<>+0(SB)/8, $0x105fd79bd
++DATA cast_bar_poly<>+0(SB)/8, $0x105ec76f1
++GLOBL cast_bar_mu<>(SB),RODATA,$8
++GLOBL cast_bar_poly<>(SB),RODATA,$8
++
++// MULMOD(dst, a, b) computes dst = a*b mod P (carry-less) in the reflected
++// CRC representation. a and b are 32-bit GPRs, dst is an XMM register.
++// Clobbers X12 and X13. X14 must hold mu and X15 must hold P.
++#define MULMOD(dst, a, b) \
++	MOVD a, dst; \
++	MOVD b, X13; \
++	PCLMULQDQ $0, X13, dst; \
++	MOVOA dst, X12; \
++	PSRLQ $32, dst; \
++	MOVOA X14, X13; \
++	PCLMULQDQ $0, X13, dst; \
++	PSRLQ $32, dst; \
++	MOVOA X15, X13; \
++	PCLMULQDQ $0, X13, dst; \
++	PXOR X12, dst
++
++// LOADK(dst, n) loads K_n (the shift-by-n-bytes multiplier) into GPR dst.
++// Clobbers R12, R13, R14 and X0, X12, X13.
++#define LOADK(dst, n) \
++	LEAQ ·castagnoliShiftTable(SB), R13; \
++	MOVL n, R14; \
++	ANDL $0xff, R14; \
++	MOVL 0(R13)(R14*4), R12; \
++	MOVL n, R14; \
++	SHRL $8, R14; \
++	ANDL $0xff, R14; \
++	MOVL 1024(R13)(R14*4), R14; \
++	MULMOD(X0, R12, R14); \
++	MOVD X0, R12; \
++	MOVL n, R14; \
++	SHRL $16, R14; \
++	ANDL $0xff, R14; \
++	MOVL 2048(R13)(R14*4), R14; \
++	MULMOD(X0, R12, R14); \
++	MOVD X0, R12; \
++	MOVL n, R14; \
++	SHRL $24, R14; \
++	ANDL $0xff, R14; \
++	MOVL 3072(R13)(R14*4), R14; \
++	MULMOD(X0, R12, R14); \
++	MOVD X0, dst
++
++// func castagnoliSSE42Triple(crc uint32, p []byte, n0, n1 int) uint32
++// len(p) must be a multiple of 8; n0 and n1 must be multiples of 8 with
++// n0 <= n1 <= len(p)-n0-n1.
++TEXT ·castagnoliSSE42Triple(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9       // R9 = n1+n2
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10      // R10 = n2
++
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ   triple_drain1
++
++triple_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ  triple_loop
++
++triple_drain1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ   triple_drain2
++triple_d1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ  triple_d1
++
++triple_drain2:
++	MOVQ R10, CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ   triple_combine
++triple_d2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ  triple_d2
++
++triple_combine:
++	LOADK(R11, R9)
++	LOADK(R15, R10)
++	MULMOD(X0, AX, R11)
++	MULMOD(X1, BX, R15)
++	MOVD X0, R12
++	MOVD X1, R13
++	XORL R13, R12
++	XORL DX, R12
++	NOTL R12
++	MOVL R12, ret+48(FP)
++	RET
++
++// func castagnoliSSE42Hybrid(crc uint32, p []byte, a, b int) uint32
++//
++// Processes p[:4*a+b] using four CRC32Q streams over the first 4*a bytes and
++// the PCLMULQDQ folding algorithm over the last b bytes. The two engines are
++// interleaved in a single loop, which lets the CRC unit (1 op/cycle) and the
++// CLMUL unit (1 op/2 cycles) run concurrently.
++//
++// Requirements: a is a multiple of 32, b is a multiple of 16 and b >= 64,
++// and len(p) == 4*a+b.
++TEXT ·castagnoliSSE42Hybrid(SB),NOSPLIT,$0
++	MOVQ p+8(FP), SI              // chunk 0
++	MOVQ a+32(FP), R14
++	MOVQ SI, DI
++	ADDQ R14, DI                  // chunk 1
++	MOVQ DI, R8
++	ADDQ R14, R8                  // chunk 2
++	MOVQ R8, R10
++	ADDQ R14, R10                 // chunk 3
++	MOVQ R10, R15
++	ADDQ R14, R15                 // PCLMUL region
++
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	XORL R9, R9
++
++	MOVOU (R15), X1
++	MOVOU 16(R15), X2
++	MOVOU 32(R15), X3
++	MOVOU 48(R15), X4
++	MOVOA cast_r2r1<>+0(SB), X0
++	ADDQ $64, R15
++
++	MOVQ R14, CX
++	SHRQ $5, CX                   // t = a/32 iterations
++	XORQ R11, R11                 // shared byte index
++
++cast_hyb_loop:
++	MOVOA X1, X5
++	MOVOA X2, X6
++	MOVOA X3, X7
++	MOVOA X4, X8
++	CRC32Q (SI)(R11*1), AX
++	CRC32Q (DI)(R11*1), BX
++	CRC32Q (R8)(R11*1), DX
++	CRC32Q (R10)(R11*1), R9
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0, X0, X2
++	PCLMULQDQ $0, X0, X3
++	PCLMULQDQ $0, X0, X4
++	CRC32Q 8(SI)(R11*1), AX
++	CRC32Q 8(DI)(R11*1), BX
++	CRC32Q 8(R8)(R11*1), DX
++	CRC32Q 8(R10)(R11*1), R9
++	MOVOU (R15), X11
++	MOVOU 16(R15), X12
++	MOVOU 32(R15), X13
++	MOVOU 48(R15), X14
++	PCLMULQDQ $0x11, X0, X5
++	PCLMULQDQ $0x11, X0, X6
++	PCLMULQDQ $0x11, X0, X7
++	PCLMULQDQ $0x11, X0, X8
++	CRC32Q 16(SI)(R11*1), AX
++	CRC32Q 16(DI)(R11*1), BX
++	CRC32Q 16(R8)(R11*1), DX
++	CRC32Q 16(R10)(R11*1), R9
++	PXOR X5, X1
++	PXOR X6, X2
++	PXOR X7, X3
++	PXOR X8, X4
++	PXOR X11, X1
++	PXOR X12, X2
++	PXOR X13, X3
++	PXOR X14, X4
++	CRC32Q 24(SI)(R11*1), AX
++	CRC32Q 24(DI)(R11*1), BX
++	CRC32Q 24(R8)(R11*1), DX
++	CRC32Q 24(R10)(R11*1), R9
++	ADDQ $32, R11
++	ADDQ $64, R15
++	DECQ CX
++	JNZ cast_hyb_loop
++
++	// Fold the four CRC stream states together: each chunk is a bytes long,
++	// so the combined state is
++	//   inner = (((c0*K_a)^c1)*K_a ^ c2)*K_a ^ c3
++	// (Horner's rule with the shift-by-a multiplier).
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVQ a+32(FP), R10
++	LOADK(R11, R10)
++	MULMOD(X0, AX, R11)
++	MOVD X0, AX
++	XORL BX, AX
++	MULMOD(X0, AX, R11)
++	MOVD X0, AX
++	XORL DX, AX
++	MULMOD(X0, AX, R11)
++	MOVD X0, AX
++	XORL R9, AX
++	MOVL AX, R9                   // R9 = inner
++
++	// Fold the four PCLMUL lanes into X1 and absorb the remaining
++	// (b - 2a) bytes, which is a multiple of 16.
++	MOVOA cast_r4r3<>+0(SB), X0
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X2, X1
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X3, X1
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X4, X1
++
++	MOVQ b+40(FP), CX
++	MOVQ a+32(FP), R10
++	SHLQ $1, R10                  // 2a = 64t
++	SUBQ R10, CX
++	SUBQ $64, CX                  // remaining PCLMUL bytes = b-64t-64
++	SHRQ $4, CX                   // 16-byte blocks
++	JZ cast_hyb_finish
++cast_hyb_remain16:
++	MOVOU (R15), X10
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X10, X1
++	ADDQ $16, R15
++	DECQ CX
++	JNZ cast_hyb_remain16
++
++cast_hyb_finish:
++	// Reduce the 128-bit PCLMUL state to a 32-bit CRC (in AX).
++	PCMPEQB X3, X3
++	PCLMULQDQ $1, X1, X0
++	PSRLDQ $8, X1
++	PXOR X0, X1
++
++	MOVOA X1, X2
++	MOVQ cast_r5<>+0(SB), X0
++	PSRLQ $32, X3
++	PSRLDQ $4, X2
++	PAND X3, X1
++	PCLMULQDQ $0, X0, X1
++	PXOR X2, X1
++
++	MOVOA cast_rupoly<>+0(SB), X0
++	MOVOA X1, X2
++	PAND X3, X1
++	PCLMULQDQ $0x10, X0, X1
++	PAND X3, X1
++	PCLMULQDQ $0, X0, X1
++	PXOR X2, X1
++
++	PEXTRD $1, X1, AX
++
++	// Shift inner by b bytes, add the PCLMUL region's CRC, invert.
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVQ b+40(FP), R10
++	LOADK(R11, R10)
++	MULMOD(X0, R9, R11)
++	MOVD X0, R10
++	XORL AX, R10
++	NOTL R10
++	MOVL R10, ret+48(FP)
++	RET
++
++TEXT ·DebugMul(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL a+0(FP), AX
++	MOVL b+4(FP), BX
++	MULMOD(X0, AX, BX)
++	MOVD X0, AX
++	MOVL AX, ret+8(FP)
++	RET
++
++TEXT ·DebugLoadK(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL n+0(FP), R9
++	LOADK(R11, R9)
++	MOVL R11, ret+8(FP)
++	RET
++
++TEXT ·DebugStream(SB),NOSPLIT,$0
++	MOVL init+48(FP), AX
++	MOVQ p+8(FP), SI
++	ADDQ start+32(FP), SI
++	MOVQ n+40(FP), CX
++	SHRQ $3, CX
++	JZ done
++loop:
++	CRC32Q (SI), AX
++	ADDQ $8, SI
++	DECQ CX
++	JNZ loop
++done:
++	MOVL AX, ret+56(FP)
++	RET
++
++TEXT ·DebugTripleStates(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dts_d1
++dts_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dts_loop
++dts_d1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dts_d2
++dts_l1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ dts_l1
++dts_d2:
++	MOVQ p_len+16(FP), CX
++	SUBQ n0+32(FP), CX
++	SUBQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dts_out
++dts_l2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dts_l2
++dts_out:
++	XORL BX, AX
++	XORL DX, AX
++	MOVL AX, ret+48(FP)
++	RET
++
++TEXT ·DebugTripleArgs(SB),NOSPLIT,$0
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10
++	SHLQ $20, R10
++	XORQ R10, R9
++	MOVL R9, ret+48(FP)
++	RET
++
++TEXT ·DebugCombine(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL c0+0(FP), AX
++	MOVL c1+4(FP), BX
++	MOVL c2+8(FP), DX
++	MOVQ n1p2+16(FP), R9
++	MOVQ n2+24(FP), R10
++	LOADK(R11, R9)
++	LOADK(R15, R10)
++	MULMOD(X0, AX, R11)
++	MULMOD(X1, BX, R15)
++	MOVD X0, R12
++	MOVD X1, R13
++	XORL R13, R12
++	XORL DX, R12
++	MOVL R12, ret+32(FP)
++	RET
++
++TEXT ·DebugTripleArgs2(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ ta2_d1
++ta2_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ ta2_loop
++ta2_d1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ ta2_d2
++ta2_l1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ ta2_l1
++ta2_d2:
++	MOVQ R10, CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ ta2_out
++ta2_l2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ ta2_l2
++ta2_out:
++	SHLQ $20, R10
++	XORQ R10, R9
++	MOVL R9, ret+48(FP)
++	RET
++
++TEXT ·DebugTripleSel(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dsel_d1
++dsel_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dsel_loop
++dsel_d1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dsel_d2
++dsel_l1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ dsel_l1
++dsel_d2:
++	MOVQ R10, CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dsel_out
++dsel_l2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dsel_l2
++dsel_out:
++	CMPQ which+48(FP), $1
++	JE dsel_bx
++	CMPQ which+48(FP), $2
++	JE dsel_dx
++	MOVL AX, ret+56(FP)
++	RET
++dsel_bx:
++	MOVL BX, ret+56(FP)
++	RET
++dsel_dx:
++	MOVL DX, ret+56(FP)
++	RET
++
++TEXT ·DebugTripleCopy(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc_d1
++dtc_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dtc_loop
++dtc_d1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc_d2
++dtc_l1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ dtc_l1
++dtc_d2:
++	MOVQ R10, CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc_combine
++dtc_l2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dtc_l2
++dtc_combine:
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	LOADK(R11, R9)
++	LOADK(R15, R10)
++	MULMOD(X0, AX, R11)
++	MULMOD(X1, BX, R15)
++	MOVD X0, R12
++	MOVD X1, R13
++	XORL R13, R12
++	XORL DX, R12
++	NOTL R12
++	MOVL R12, ret+48(FP)
++	RET
++
++TEXT ·DebugX15After(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ x14_out
++x14_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ x14_loop
++x14_out:
++	MOVD X15, R12
++	MOVL R12, ret+48(FP)
++	RET
++
++TEXT ·DebugTripleCopy0(SB),NOSPLIT,$0
++	MOVQ cast_bar_mu<>+0(SB), X14
++	MOVQ cast_bar_poly<>+0(SB), X15
++	MOVL crc+0(FP), AX
++	NOTL AX
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ p+8(FP), SI
++	MOVQ SI, DI
++	ADDQ n0+32(FP), DI
++	MOVQ DI, R8
++	ADDQ n1+40(FP), R8
++	MOVQ p_len+16(FP), R9
++	SUBQ n0+32(FP), R9
++	MOVQ R9, R10
++	SUBQ n1+40(FP), R10
++	MOVQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc0_d1
++dtc0_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dtc0_loop
++dtc0_d1:
++	MOVQ n1+40(FP), CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc0_d2
++dtc0_l1:
++	CRC32Q (DI), BX
++	ADDQ $8, DI
++	DECQ CX
++	JNZ dtc0_l1
++dtc0_d2:
++	MOVQ R10, CX
++	SUBQ n0+32(FP), CX
++	SHRQ $3, CX
++	JZ dtc0_combine
++dtc0_l2:
++	CRC32Q (R8), DX
++	ADDQ $8, R8
++	DECQ CX
++	JNZ dtc0_l2
++dtc0_combine:
++	LOADK(R11, R9)
++	LOADK(R15, R10)
++	MULMOD(X0, AX, R11)
++	MULMOD(X1, BX, R15)
++	MOVD X0, R12
++	MOVD X1, R13
++	XORL R13, R12
++	XORL DX, R12
++	NOTL R12
++	MOVL R12, ret+48(FP)
++	RET
++
++TEXT ·DebugR15(SB),NOSPLIT,$0
++	MOVQ p+0(FP), R15
++	MOVOU (R15), X1
++	MOVOU 16(R15), X2
++	PXOR X2, X1
++	PEXTRD $0, X1, AX
++	MOVL AX, ret+24(FP)
++	RET
+diff --git a/debug_tmp.go b/debug_tmp.go
+new file mode 100644
+index 0000000..4e62066
+--- /dev/null
++++ b/debug_tmp.go
+@@ -0,0 +1,41 @@
++package crc32
++
++// Temporary debugging helpers; removed before submission.
++func DebugK(n uint32) uint32 {
++	return castagnoliGFMul(castagnoliGFMul(castagnoliShiftTable[0][n&0xff], castagnoliShiftTable[1][(n>>8)&0xff]),
++		castagnoliGFMul(castagnoliShiftTable[2][(n>>16)&0xff], castagnoliShiftTable[3][(n>>24)&0xff]))
++}
++func DebugK1() uint32 { return 0xf26b8303 }
++func DebugTriple(crc uint32, p []byte, n0, n1 int) uint32 {
++	return castagnoliSSE42Triple(crc, p, n0, n1)
++}
++
++func DebugMul(a, b uint32) uint32
++func DebugLoadK(n uint32) uint32
++
++func DebugStream(crc uint32, p []byte, start, n int, init uint32) uint32
++
++func DebugTripleStates(crc uint32, p []byte, n0, n1 int) uint32
++func DebugTripleArgs(p []byte, n0, n1 int) uint32
++
++func DebugCombine(c0, c1, c2 uint32, n1p2, n2 int) uint32
++
++func DebugTripleArgs2(crc uint32, p []byte, n0, n1 int) uint32
++
++func DebugTripleSel(crc uint32, p []byte, n0, n1, which int) uint32
++
++func DebugTripleCopy(crc uint32, p []byte, n0, n1 int) uint32
++
++func DebugX14After(crc uint32, p []byte, n0, n1 int) uint32
++
++func DebugX15After(crc uint32, p []byte, n0, n1 int) uint32
++
++func DebugTripleCopy0(crc uint32, p []byte, n0, n1 int) uint32
++
++func DebugHybrid(crc uint32, p []byte, a, b int) uint32 {
++	return castagnoliSSE42Hybrid(crc, p, a, b)
++}
++
++func DebugCLMUL(crc uint32, p []byte) uint32 { return castagnoliCLMUL(crc, p) }
++
++func DebugR15(p []byte) uint32

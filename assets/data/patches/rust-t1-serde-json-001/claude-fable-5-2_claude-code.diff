@@ -1,0 +1,795 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..3f6674e 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -1,6 +1,5 @@
+ use crate::error::{Error, ErrorCode, Result};
+ use alloc::vec::Vec;
+-use core::char;
+ use core::cmp;
+ use core::ops::Deref;
+ use core::str;
+@@ -428,53 +427,127 @@ impl<'a> SliceRead<'a> {
+     /// The big optimization here over IoRead is that if the string contains no
+     /// backslash escape sequences, the returned &str is a slice of the raw JSON
+     /// data so we avoid copying into the scratch space.
++    ///
++    /// If `check_ascii`, the `result` callback is told whether the bytes of the
++    /// string that were taken verbatim from the input are all ASCII, which
++    /// comes for free when searching for the end of the string.
++    #[inline]
+     fn parse_str_bytes<'s, T, F>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+         validate: bool,
++        check_ascii: bool,
+         result: F,
+     ) -> Result<Reference<'a, 's, T>>
+     where
+         T: ?Sized + 's,
+-        F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
+     {
+-        // Index of the first byte not yet copied into the scratch space.
+-        let mut start = self.index;
++        let start = self.index;
++        self.index = skip_to_escape(self.slice, self.index, validate, check_ascii);
++        if self.index < self.slice.len() && self.slice[self.index] == b'"' {
++            // Fast path: return a slice of the raw JSON without any copying.
++            let borrowed = &self.slice[start..self.index];
++            self.index += 1;
++            return result(self, borrowed, check_ascii).map(Reference::Borrowed);
++        }
++        self.parse_str_bytes_slow(scratch, validate, check_ascii, start, result)
++    }
+ 
+-        loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+-            if self.index == self.slice.len() {
++    /// Continues `parse_str_bytes` after its fast path has stopped at something
++    /// other than the closing quote of the string beginning at `start`.
++    #[inline(never)]
++    fn parse_str_bytes_slow<'s, T, F>(
++        &'s mut self,
++        scratch: &'s mut Vec<u8>,
++        validate: bool,
++        // Whether the bytes of the string seen so far are known to be ASCII.
++        mut ascii: bool,
++        // Index of the first byte not yet copied into the scratch space.
++        mut start: usize,
++        result: F,
++    ) -> Result<Reference<'a, 's, T>>
++    where
++        T: ?Sized + 's,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
++    {
++        let slice = self.slice;
++        let mut index = self.index;
++
++        // Look at the rest of the string one chunk at a time. All that needs
++        // special handling in a chunk is dealt with before moving on to the
++        // next one, so that escape sequences close together don't need a new
++        // search after each one.
++        'chunks: loop {
++            let (chunk_start, mut mask) = if ascii {
++                find_escapes(slice, index, validate, true)
++            } else {
++                find_escapes(slice, index, validate, false)
++            };
++            if mask == 0 {
++                self.index = slice.len();
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+-            match self.slice[self.index] {
+-                b'"' => {
+-                    if scratch.is_empty() {
+-                        // Fast path: return a slice of the raw JSON without any
+-                        // copying.
+-                        let borrowed = &self.slice[start..self.index];
+-                        self.index += 1;
+-                        return result(self, borrowed).map(Reference::Borrowed);
+-                    } else {
+-                        scratch.extend_from_slice(&self.slice[start..self.index]);
+-                        self.index += 1;
+-                        return result(self, scratch).map(Reference::Copied);
++            index = chunk_start;
++            while mask != 0 {
++                let bit = mask.trailing_zeros();
++                let i = index + bit as usize / chunk::BITS_PER_BYTE;
++                match slice[i] {
++                    b'"' => {
++                        self.index = i + 1;
++                        return if scratch.is_empty() {
++                            result(self, &slice[start..i], ascii).map(Reference::Borrowed)
++                        } else {
++                            scratch.extend_from_slice(&slice[start..i]);
++                            result(self, scratch, ascii).map(Reference::Copied)
++                        };
+                     }
+-                }
+-                b'\\' => {
+-                    scratch.extend_from_slice(&self.slice[start..self.index]);
+-                    self.index += 1;
+-                    tri!(parse_escape(self, validate, scratch));
+-                    start = self.index;
+-                }
+-                _ => {
+-                    self.index += 1;
+-                    if validate {
++                    b'\\' => {
++                        scratch.extend_from_slice(&slice[start..i]);
++                        let unescaped = if i + 1 < slice.len() {
++                            UNESCAPE[slice[i + 1] as usize]
++                        } else {
++                            0
++                        };
++                        if unescaped != 0 && i + 1 < index + chunk::SIZE {
++                            // Single-character escape sequence, the most
++                            // common kind. Its second byte is part of this
++                            // chunk too, and may be a `"` or `\` that is not
++                            // to be mistaken for an unescaped one.
++                            scratch.push(unescaped);
++                            start = i + 2;
++                            mask &= !((1 << chunk::BITS_PER_BYTE | 1) << bit);
++                        } else {
++                            self.index = i + 1;
++                            tri!(parse_escape(self, validate, scratch));
++                            // Escapes commonly come in runs, such as text
++                            // written out as \u escapes. Don't go looking for
++                            // the next escape when it is right here.
++                            while self.index < slice.len() && slice[self.index] == b'\\' {
++                                self.index += 1;
++                                tri!(parse_escape(self, validate, scratch));
++                            }
++                            start = self.index;
++                            index = start;
++                            continue 'chunks;
++                        }
++                    }
++                    0x80..=0xFF if ascii => {
++                        // Not an escape. Carry on from this same byte, without
++                        // looking for non-ASCII bytes any longer.
++                        ascii = false;
++                        index = i;
++                        continue 'chunks;
++                    }
++                    _ => {
++                        // Control character, which are only searched for if
++                        // `validate`.
++                        self.index = i + 1;
+                         return error(self, ErrorCode::ControlCharacterWhileParsingString);
+                     }
+                 }
+             }
++            index += chunk::SIZE;
+         }
+     }
+ }
+@@ -526,58 +599,95 @@ impl<'a> Read<'a> for SliceRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.parse_str_bytes(scratch, true, as_str)
++        self.parse_str_bytes(scratch, true, true, |read, bytes, ascii| {
++            if ascii {
++                // The bytes taken from the input are all ASCII, and the
++                // \u-escapes are checked along the way, so don't need to check
++                // here.
++                Ok(unsafe { str::from_utf8_unchecked(bytes) })
++            } else {
++                as_str(read, bytes)
++            }
++        })
+     }
+ 
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+     ) -> Result<Reference<'a, 's, [u8]>> {
+-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
++        self.parse_str_bytes(scratch, false, false, |_, bytes, _| Ok(bytes))
+     }
+ 
+     fn ignore_str(&mut self) -> Result<()> {
+-        loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+-            if self.index == self.slice.len() {
++        let slice = self.slice;
++        let mut index = self.index;
++
++        // Same approach as in `parse_str_bytes_slow`.
++        'chunks: loop {
++            let (chunk_start, mut mask) = find_escapes(slice, index, true, false);
++            if mask == 0 {
++                self.index = slice.len();
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+-            match self.slice[self.index] {
+-                b'"' => {
+-                    self.index += 1;
+-                    return Ok(());
+-                }
+-                b'\\' => {
+-                    self.index += 1;
+-                    tri!(ignore_escape(self));
+-                }
+-                _ => {
+-                    return error(self, ErrorCode::ControlCharacterWhileParsingString);
++            index = chunk_start;
++            while mask != 0 {
++                let bit = mask.trailing_zeros();
++                let i = index + bit as usize / chunk::BITS_PER_BYTE;
++                match slice[i] {
++                    b'"' => {
++                        self.index = i + 1;
++                        return Ok(());
++                    }
++                    b'\\' => {
++                        if i + 1 < cmp::min(slice.len(), index + chunk::SIZE)
++                            && UNESCAPE[slice[i + 1] as usize] != 0
++                        {
++                            // Single-character escape sequence with both of
++                            // its bytes in this chunk.
++                            mask &= !((1 << chunk::BITS_PER_BYTE | 1) << bit);
++                        } else {
++                            self.index = i + 1;
++                            tri!(ignore_escape(self));
++                            index = self.index;
++                            continue 'chunks;
++                        }
++                    }
++                    _ => {
++                        self.index = i;
++                        return error(self, ErrorCode::ControlCharacterWhileParsingString);
++                    }
+                 }
+             }
++            index += chunk::SIZE;
+         }
+     }
+ 
++    #[inline]
+     fn decode_hex_escape(&mut self) -> Result<u16> {
+-        if self.index + 4 > self.slice.len() {
++        if self.slice.len() - self.index < 4 {
+             self.index = self.slice.len();
+             return error(self, ErrorCode::EofWhileParsingString);
+         }
+ 
+-        let mut n = 0;
+-        for _ in 0..4 {
+-            let ch = decode_hex_val(self.slice[self.index]);
+-            self.index += 1;
+-            match ch {
+-                None => return error(self, ErrorCode::InvalidEscape),
+-                Some(val) => {
+-                    n = (n << 4) + val;
++        // Look up all four digits before checking any of them. A value of 255
++        // means not a hex digit, and is the only one above 15.
++        let a = HEX[self.slice[self.index] as usize];
++        let b = HEX[self.slice[self.index + 1] as usize];
++        let c = HEX[self.slice[self.index + 2] as usize];
++        let d = HEX[self.slice[self.index + 3] as usize];
++        if a | b | c | d > 15 {
++            // Report the error as being at the first invalid digit.
++            for digit in [a, b, c, d] {
++                self.index += 1;
++                if digit > 15 {
++                    break;
+                 }
+             }
++            return error(self, ErrorCode::InvalidEscape);
+         }
+-        Ok(n)
++
++        self.index += 4;
++        Ok((a as u16) << 12 | (b as u16) << 8 | (c as u16) << 4 | d as u16)
+     }
+ 
+     #[cfg(feature = "raw_value")]
+@@ -653,7 +763,7 @@ impl<'a> Read<'a> for StrRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
++        self.delegate.parse_str_bytes(scratch, true, false, |_, bytes, _| {
+             // The deserialization input came in as &str with a UTF-8 guarantee,
+             // and the \u-escapes are checked along the way, so don't need to
+             // check here.
+@@ -781,6 +891,7 @@ impl<'a> Fused for StrRead<'a> {}
+ 
+ // Lookup table of bytes that must be escaped. A value of true at index i means
+ // that byte i requires an escape sequence in the input.
++#[cfg(feature = "std")]
+ static ESCAPE: [bool; 256] = {
+     const CT: bool = true; // control character \x00..=\x1F
+     const QU: bool = true; // quote \x22
+@@ -807,6 +918,202 @@ static ESCAPE: [bool; 256] = {
+     ]
+ };
+ 
++/// Returns the index of the first byte at or after `index` in `slice` that
++/// needs special handling within a string, or `slice.len()` if there is none.
++/// Those bytes are `"` and `\`, as well as the control characters if
++/// `forbid_control_characters`, as well as all non-ASCII bytes if
++/// `stop_at_non_ascii`.
++#[inline(always)]
++fn skip_to_escape(
++    slice: &[u8],
++    index: usize,
++    forbid_control_characters: bool,
++    stop_at_non_ascii: bool,
++) -> usize {
++    let (index, mask) = find_escapes(slice, index, forbid_control_characters, stop_at_non_ascii);
++    if mask != 0 {
++        index + mask.trailing_zeros() as usize / chunk::BITS_PER_BYTE
++    } else {
++        slice.len()
++    }
++}
++
++/// Starting from `index`, skips over chunks of `slice` until reaching one
++/// containing bytes that need special handling within a string. Returns the
++/// index that chunk begins at, together with which of its bytes these are in
++/// the same form as `chunk::escapes` does. Returns zero in place of the latter
++/// if no such byte is left in the slice.
++///
++/// The chunk that is returned may be cut short by the end of the slice, in
++/// which case none of the missing bytes are reported.
++#[inline(always)]
++fn find_escapes(
++    slice: &[u8],
++    mut index: usize,
++    forbid_control_characters: bool,
++    stop_at_non_ascii: bool,
++) -> (usize, chunk::Mask) {
++    if slice.len() >= chunk::SIZE {
++        let last = slice.len() - chunk::SIZE;
++        while index <= last {
++            let mask = chunk::escapes(slice, index, forbid_control_characters, stop_at_non_ascii);
++            if mask != 0 {
++                return (index, mask);
++            }
++            index += chunk::SIZE;
++        }
++
++        if index < slice.len() {
++            // Less than a whole chunk remains. Look at the final whole chunk
++            // of the slice instead, and drop the bytes in front of `index`
++            // from the result.
++            let mask = chunk::escapes(slice, last, forbid_control_characters, stop_at_non_ascii)
++                >> ((index - last) * chunk::BITS_PER_BYTE);
++            if mask != 0 {
++                return (index, mask);
++            }
++        }
++    } else if index < slice.len() {
++        // The whole slice is smaller than a chunk. Go one byte at a time.
++        let mut mask = 0;
++        for (i, &ch) in slice[index..].iter().enumerate() {
++            if ch == b'"'
++                || ch == b'\\'
++                || (forbid_control_characters && ch < 0x20)
++                || (stop_at_non_ascii && ch >= 0x80)
++            {
++                mask |= 1 << ((i + 1) * chunk::BITS_PER_BYTE - 1);
++            }
++        }
++        if mask != 0 {
++            return (index, mask);
++        }
++    }
++
++    (slice.len(), 0)
++}
++
++/// Looking at string contents 16 bytes at a time using SSE2, which is part of
++/// the baseline feature set of x86_64.
++#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
++mod chunk {
++    use core::arch::x86_64::{
++        __m128i, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
++        _mm_or_si128, _mm_set1_epi8, _mm_xor_si128,
++    };
++
++    /// Number of bytes in a chunk.
++    pub const SIZE: usize = 16;
++
++    /// Has `BITS_PER_BYTE` bits for each byte of a chunk, beginning with the
++    /// least significant bits for the first byte.
++    pub type Mask = u32;
++    pub const BITS_PER_BYTE: usize = 1;
++
++    /// Returns which of the `SIZE` bytes beginning at `index` in `slice` need
++    /// special handling within a string, by having the highest bit set of the
++    /// bits standing for those bytes, and all others zero. See
++    /// `skip_to_escape` for which bytes those are.
++    #[inline(always)]
++    pub fn escapes(
++        slice: &[u8],
++        index: usize,
++        forbid_control_characters: bool,
++        stop_at_non_ascii: bool,
++    ) -> Mask {
++        let chunk = &slice[index..index + SIZE];
++
++        // Flipping bit 1 of every byte swaps `"` (0x22) with the space (0x20)
++        // and keeps the control characters among themselves, so that the
++        // control characters and `"` are exactly the bytes for which the result
++        // is less than 0x21. A signed comparison additionally catches the bytes
++        // with the high bit set, and flipping that bit as well exempts them
++        // instead.
++        let (flip, limit): (u8, u8) = if stop_at_non_ascii {
++            (0x02, 0x21)
++        } else {
++            (0x82, 0xA1)
++        };
++
++        // SAFETY: `chunk` is 16 bytes long, and the load is an unaligned one.
++        // SSE2 is statically known to be available.
++        unsafe {
++            let chunk = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
++            let backslash = _mm_cmpeq_epi8(chunk, _mm_set1_epi8(b'\\' as i8));
++            let other = if forbid_control_characters {
++                _mm_cmplt_epi8(
++                    _mm_xor_si128(chunk, _mm_set1_epi8(flip as i8)),
++                    _mm_set1_epi8(limit as i8),
++                )
++            } else {
++                let quote = _mm_cmpeq_epi8(chunk, _mm_set1_epi8(b'"' as i8));
++                if stop_at_non_ascii {
++                    // Only the high bit of every byte ends up in the mask,
++                    // which the non-ASCII bytes come with.
++                    _mm_or_si128(quote, chunk)
++                } else {
++                    quote
++                }
++            };
++            _mm_movemask_epi8(_mm_or_si128(backslash, other)) as Mask
++        }
++    }
++}
++
++/// Portable version of the above that looks at one machine word at a time,
++/// operating on all of its bytes at once using ordinary arithmetic.
++#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
++mod chunk {
++    /// Number of bytes in a chunk.
++    pub const SIZE: usize = core::mem::size_of::<Mask>();
++
++    /// Has `BITS_PER_BYTE` bits for each byte of a chunk, beginning with the
++    /// least significant bits for the first byte.
++    pub type Mask = usize;
++    pub const BITS_PER_BYTE: usize = 8;
++
++    const ONE_BYTES: Mask = Mask::MAX / 255; // 0x0101...01
++
++    /// Returns which of the `SIZE` bytes beginning at `index` in `slice` need
++    /// special handling within a string, by having the highest bit set of the
++    /// bits standing for those bytes, and all others zero. See
++    /// `skip_to_escape` for which bytes those are.
++    #[inline(always)]
++    pub fn escapes(
++        slice: &[u8],
++        index: usize,
++        forbid_control_characters: bool,
++        stop_at_non_ascii: bool,
++    ) -> Mask {
++        let mut bytes = [0; SIZE];
++        bytes.copy_from_slice(&slice[index..index + SIZE]);
++        // Regardless of the target endianness, the least significant byte of
++        // the chunk is the first one in the input.
++        let chunk = Mask::from_le_bytes(bytes);
++
++        // Adding 0x7F to the low 7 bits of a byte sets its high bit unless
++        // those 7 bits are all zero, and never carries into the next byte. So
++        // `ordinary` ends up with the high bit set in every byte whose low 7
++        // bits are not those of a byte needing special handling.
++        let low = chunk & (ONE_BYTES * 0x7F);
++        let mut ordinary = ((low ^ (ONE_BYTES * b'"' as Mask)) + ONE_BYTES * 0x7F)
++            & ((low ^ (ONE_BYTES * b'\\' as Mask)) + ONE_BYTES * 0x7F);
++        if forbid_control_characters {
++            // Likewise, adding 0x60 sets the high bit unless below 0x20.
++            ordinary &= low + ONE_BYTES * 0x60;
++        }
++
++        // The above is only relevant to the ASCII bytes, the ones without the
++        // high bit set in the input.
++        let escapes = if stop_at_non_ascii {
++            !ordinary | chunk
++        } else {
++            !(ordinary | chunk)
++        };
++        escapes & (ONE_BYTES * 0x80)
++    }
++}
++
+ fn next_or_eof<'de, R>(read: &mut R) -> Result<u8>
+ where
+     R: ?Sized + Read<'de>,
+@@ -839,8 +1146,43 @@ fn as_str<'de, 's, R: Read<'de>>(read: &R, slice: &'s [u8]) -> Result<&'s str> {
+     str::from_utf8(slice).or_else(|_| error(read, ErrorCode::InvalidUnicodeCodePoint))
+ }
+ 
++// Lookup table of the bytes that the single-character escape sequences stand
++// for. A value of 0 at index i means that `\` followed by byte i is not such an
++// escape sequence.
++static UNESCAPE: [u8; 256] = {
++    const __: u8 = 0; // not a single-character escape
++    const QU: u8 = b'"';
++    const BS: u8 = b'\\';
++    const SL: u8 = b'/';
++    const BB: u8 = b'\x08'; // \b
++    const FF: u8 = b'\x0c'; // \f
++    const NN: u8 = b'\n';
++    const RR: u8 = b'\r';
++    const TT: u8 = b'\t';
++    [
++        //   1   2   3   4   5   6   7   8   9   A   B   C   D   E   F
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 0
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 1
++        __, __, QU, __, __, __, __, __, __, __, __, __, __, __, __, SL, // 2
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 3
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 4
++        __, __, __, __, __, __, __, __, __, __, __, __, BS, __, __, __, // 5
++        __, __, BB, __, __, __, FF, __, __, __, __, __, __, __, NN, __, // 6
++        __, __, RR, __, TT, __, __, __, __, __, __, __, __, __, __, __, // 7
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 8
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // 9
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // A
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // B
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // C
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // D
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // E
++        __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // F
++    ]
++};
++
+ /// Parses a JSON escape sequence and appends it into the scratch space. Assumes
+ /// the previous byte read was a backslash.
++#[inline]
+ fn parse_escape<'de, R: Read<'de>>(
+     read: &mut R,
+     validate: bool,
+@@ -848,97 +1190,116 @@ fn parse_escape<'de, R: Read<'de>>(
+ ) -> Result<()> {
+     let ch = tri!(next_or_eof(read));
+ 
+-    match ch {
+-        b'"' => scratch.push(b'"'),
+-        b'\\' => scratch.push(b'\\'),
+-        b'/' => scratch.push(b'/'),
+-        b'b' => scratch.push(b'\x08'),
+-        b'f' => scratch.push(b'\x0c'),
+-        b'n' => scratch.push(b'\n'),
+-        b'r' => scratch.push(b'\r'),
+-        b't' => scratch.push(b'\t'),
+-        b'u' => {
+-            fn encode_surrogate(scratch: &mut Vec<u8>, n: u16) {
+-                scratch.extend_from_slice(&[
+-                    (n >> 12 & 0b0000_1111) as u8 | 0b1110_0000,
+-                    (n >> 6 & 0b0011_1111) as u8 | 0b1000_0000,
+-                    (n & 0b0011_1111) as u8 | 0b1000_0000,
+-                ]);
+-            }
++    // Looking up the single-character escapes in a table rather than matching
++    // on them avoids a hard to predict branch on the kind of escape.
++    let unescaped = UNESCAPE[ch as usize];
++    if unescaped != 0 {
++        scratch.push(unescaped);
++        Ok(())
++    } else if ch == b'u' {
++        parse_unicode_escape(read, validate, scratch)
++    } else {
++        error(read, ErrorCode::InvalidEscape)
++    }
++}
+ 
+-            let c = match tri!(read.decode_hex_escape()) {
+-                n @ 0xDC00..=0xDFFF => {
+-                    return if validate {
+-                        error(read, ErrorCode::LoneLeadingSurrogateInHexEscape)
+-                    } else {
+-                        encode_surrogate(scratch, n);
+-                        Ok(())
+-                    };
+-                }
++/// Parses a JSON \u escape and appends it into the scratch space. Assumes `\u`
++/// has just been read.
++fn parse_unicode_escape<'de, R: Read<'de>>(
++    read: &mut R,
++    validate: bool,
++    scratch: &mut Vec<u8>,
++) -> Result<()> {
++    let n = match tri!(read.decode_hex_escape()) {
++        n @ 0xDC00..=0xDFFF => {
++            return if validate {
++                error(read, ErrorCode::LoneLeadingSurrogateInHexEscape)
++            } else {
++                push_code_point(scratch, n as u32);
++                Ok(())
++            };
++        }
+ 
+-                // Non-BMP characters are encoded as a sequence of two hex
+-                // escapes, representing UTF-16 surrogates. If deserializing a
+-                // utf-8 string the surrogates are required to be paired,
+-                // whereas deserializing a byte string accepts lone surrogates.
+-                n1 @ 0xD800..=0xDBFF => {
+-                    if tri!(peek_or_eof(read)) == b'\\' {
+-                        read.discard();
+-                    } else {
+-                        return if validate {
+-                            read.discard();
+-                            error(read, ErrorCode::UnexpectedEndOfHexEscape)
+-                        } else {
+-                            encode_surrogate(scratch, n1);
+-                            Ok(())
+-                        };
+-                    }
++        // Non-BMP characters are encoded as a sequence of two hex
++        // escapes, representing UTF-16 surrogates. If deserializing a
++        // utf-8 string the surrogates are required to be paired,
++        // whereas deserializing a byte string accepts lone surrogates.
++        n1 @ 0xD800..=0xDBFF => {
++            if tri!(peek_or_eof(read)) == b'\\' {
++                read.discard();
++            } else {
++                return if validate {
++                    read.discard();
++                    error(read, ErrorCode::UnexpectedEndOfHexEscape)
++                } else {
++                    push_code_point(scratch, n1 as u32);
++                    Ok(())
++                };
++            }
+ 
+-                    if tri!(peek_or_eof(read)) == b'u' {
+-                        read.discard();
+-                    } else {
+-                        return if validate {
+-                            read.discard();
+-                            error(read, ErrorCode::UnexpectedEndOfHexEscape)
+-                        } else {
+-                            encode_surrogate(scratch, n1);
+-                            // The \ prior to this byte started an escape sequence,
+-                            // so we need to parse that now. This recursive call
+-                            // does not blow the stack on malicious input because
+-                            // the escape is not \u, so it will be handled by one
+-                            // of the easy nonrecursive cases.
+-                            parse_escape(read, validate, scratch)
+-                        };
+-                    }
++            if tri!(peek_or_eof(read)) == b'u' {
++                read.discard();
++            } else {
++                return if validate {
++                    read.discard();
++                    error(read, ErrorCode::UnexpectedEndOfHexEscape)
++                } else {
++                    push_code_point(scratch, n1 as u32);
++                    // The \ prior to this byte started an escape sequence,
++                    // so we need to parse that now. This recursive call
++                    // does not blow the stack on malicious input because
++                    // the escape is not \u, so it will be handled by one
++                    // of the easy nonrecursive cases.
++                    parse_escape(read, validate, scratch)
++                };
++            }
+ 
+-                    let n2 = tri!(read.decode_hex_escape());
++            let n2 = tri!(read.decode_hex_escape());
+ 
+-                    if n2 < 0xDC00 || n2 > 0xDFFF {
+-                        return error(read, ErrorCode::LoneLeadingSurrogateInHexEscape);
+-                    }
++            if n2 < 0xDC00 || n2 > 0xDFFF {
++                return error(read, ErrorCode::LoneLeadingSurrogateInHexEscape);
++            }
+ 
+-                    let n = (((n1 - 0xD800) as u32) << 10 | (n2 - 0xDC00) as u32) + 0x1_0000;
++            // This is in the range 0x1_0000..=0x10_FFFF which are all legal
++            // chars.
++            (((n1 - 0xD800) as u32) << 10 | (n2 - 0xDC00) as u32) + 0x1_0000
++        }
+ 
+-                    match char::from_u32(n) {
+-                        Some(c) => c,
+-                        None => {
+-                            return error(read, ErrorCode::InvalidUnicodeCodePoint);
+-                        }
+-                    }
+-                }
++        // Every u16 outside of the surrogate ranges above is guaranteed
++        // to be a legal char.
++        n => n as u32,
++    };
+ 
+-                // Every u16 outside of the surrogate ranges above is guaranteed
+-                // to be a legal char.
+-                n => char::from_u32(n as u32).unwrap(),
+-            };
++    push_code_point(scratch, n);
++    Ok(())
++}
+ 
+-            scratch.extend_from_slice(c.encode_utf8(&mut [0_u8; 4]).as_bytes());
+-        }
+-        _ => {
+-            return error(read, ErrorCode::InvalidEscape);
+-        }
++/// Appends the UTF-8 encoding of a code point to the scratch space. Unlike for
++/// `char::encode_utf8` the code point may be a surrogate, which is encoded the
++/// same way as any other code point of that size.
++#[inline]
++fn push_code_point(scratch: &mut Vec<u8>, n: u32) {
++    if n < 0x80 {
++        scratch.push(n as u8);
++    } else if n < 0x800 {
++        scratch.extend_from_slice(&[
++            (n >> 6 & 0b0001_1111) as u8 | 0b1100_0000,
++            (n & 0b0011_1111) as u8 | 0b1000_0000,
++        ]);
++    } else if n < 0x1_0000 {
++        scratch.extend_from_slice(&[
++            (n >> 12 & 0b0000_1111) as u8 | 0b1110_0000,
++            (n >> 6 & 0b0011_1111) as u8 | 0b1000_0000,
++            (n & 0b0011_1111) as u8 | 0b1000_0000,
++        ]);
++    } else {
++        scratch.extend_from_slice(&[
++            (n >> 18 & 0b0000_0111) as u8 | 0b1111_0000,
++            (n >> 12 & 0b0011_1111) as u8 | 0b1000_0000,
++            (n >> 6 & 0b0011_1111) as u8 | 0b1000_0000,
++            (n & 0b0011_1111) as u8 | 0b1000_0000,
++        ]);
+     }
+-
+-    Ok(())
+ }
+ 
+ /// Parses a JSON escape sequence and discards the value. Assumes the previous
+@@ -949,20 +1310,18 @@ where
+ {
+     let ch = tri!(next_or_eof(read));
+ 
+-    match ch {
+-        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+-        b'u' => {
+-            // At this point we don't care if the codepoint is valid. We just
+-            // want to consume it. We don't actually know what is valid or not
+-            // at this point, because that depends on if this string will
+-            // ultimately be parsed into a string or a byte buffer in the "real"
+-            // parse.
++    if UNESCAPE[ch as usize] != 0 {
++        // Single-character escape sequence.
++    } else if ch == b'u' {
++        // At this point we don't care if the codepoint is valid. We just
++        // want to consume it. We don't actually know what is valid or not
++        // at this point, because that depends on if this string will
++        // ultimately be parsed into a string or a byte buffer in the "real"
++        // parse.
+ 
+-            tri!(read.decode_hex_escape());
+-        }
+-        _ => {
+-            return error(read, ErrorCode::InvalidEscape);
+-        }
++        tri!(read.decode_hex_escape());
++    } else {
++        return error(read, ErrorCode::InvalidEscape);
+     }
+ 
+     Ok(())
+@@ -991,6 +1350,7 @@ static HEX: [u8; 256] = {
+     ]
+ };
+ 
++#[cfg(feature = "std")]
+ fn decode_hex_val(val: u8) -> Option<u16> {
+     let n = HEX[val as usize] as u16;
+     if n == 255 {

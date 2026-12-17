@@ -1,0 +1,244 @@
+diff --git a/include/fmt/core.h b/include/fmt/core.h
+index 1c9a4965..7886a6c2 100644
+--- a/include/fmt/core.h
++++ b/include/fmt/core.h
+@@ -1845,9 +1845,15 @@ template <typename T> class buffer {
+         free_cap = capacity_ - size;
+         count = count < free_cap ? count : free_cap;
+       }
+-      // A loop is faster than memcpy on small sizes.
+       T* out = ptr_ + size;
+-      for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      if (is_constant_evaluated() || count < 16) {
++        // A loop is faster than memcpy on small sizes.
++        for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      } else if FMT_CONSTEXPR20 (sizeof(T) == 1 && sizeof(U) == 1) {
++        memcpy(out, begin, count);
++      } else {
++        for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      }
+       size_ += count;
+       begin += count;
+     }
+diff --git a/include/fmt/format.h b/include/fmt/format.h
+index 922b16c2..eba23776 100644
+--- a/include/fmt/format.h
++++ b/include/fmt/format.h
+@@ -545,6 +545,43 @@ FMT_CONSTEXPR20 auto fill_n(T* out, Size count, char value) -> T* {
+   return out + count;
+ }
+ 
++// A faster version of fill_n for buffer appenders that grows the buffer at
++// most once and writes directly to the reserved storage instead of going
++// through per-character capacity checks.
++template <typename Char, typename Size>
++FMT_CONSTEXPR20 auto fill_n(basic_appender<Char> it, Size count, Char value)
++    -> basic_appender<Char> {
++  size_t n = count > 0 ? to_unsigned(count) : 0;
++  if (n == 0) return it;
++  auto& buf = get_container(it);
++  size_t size = buf.size();
++  buf.try_reserve(size + n);
++  // Fall back to appending characters one by one if the buffer cannot
++  // accommodate all of them, e.g. when it is fixed-size or flushes on growth.
++  if (n > buf.capacity() - size) {
++    for (size_t i = 0; i < n; ++i) *it = value;
++    return it;
++  }
++  buf.try_resize(size + n);
++  Char* out = buf.data() + size;
++  if (is_constant_evaluated()) {
++    for (size_t i = 0; i < n; ++i) out[i] = value;
++    return it;
++  }
++  if FMT_CONSTEXPR20 (sizeof(Char) == 1) {
++    memset(out, static_cast<unsigned char>(value), n);
++    return it;
++  }
++  // Replicate the fill unit in exponentially growing chunks.
++  *out = value;
++  for (size_t filled = 1; filled < n;) {
++    size_t chunk = min_of(n - filled, filled);
++    memcpy(out + filled, out, to_unsigned(chunk) * sizeof(Char));
++    filled += chunk;
++  }
++  return it;
++}
++
+ template <typename T, typename V, typename OutputIt>
+ FMT_CONSTEXPR auto copy(basic_string_view<V> s, OutputIt out) -> OutputIt {
+   return copy<T>(s.begin(), s.end(), out);
+@@ -833,6 +870,26 @@ FMT_CONSTEXPR inline auto display_width_of(uint32_t cp) noexcept -> size_t {
+   return 1;
+ }
+ 
++// Returns true iff s contains only ASCII characters, in which case the display
++// width is equal to the size.
++FMT_CONSTEXPR auto is_all_ascii(string_view s) -> bool {
++  if (is_constant_evaluated()) {
++    for (size_t i = 0; i < s.size(); ++i)
++      if (static_cast<unsigned char>(s[i]) >= 0x80) return false;
++    return true;
++  }
++  constexpr size_t block = 8;
++  size_t i = 0;
++  for (; i + block <= s.size(); i += block) {
++    uint64_t chunk;
++    memcpy(&chunk, s.data() + i, sizeof(chunk));
++    if (chunk & 0x8080808080808080ull) return false;
++  }
++  for (; i < s.size(); ++i)
++    if (static_cast<unsigned char>(s[i]) >= 0x80) return false;
++  return true;
++}
++
+ template <typename T> struct is_integral : std::is_integral<T> {};
+ template <> struct is_integral<native_int128> : std::true_type {};
+ template <> struct is_integral<uint128_t> : std::true_type {};
+@@ -1882,12 +1939,98 @@ auto select(T, F false_value) -> F {
+   return false_value;
+ }
+ 
++// Writes n copies of a multi-code-unit fill to the buffer of a buffer appender
++// in bulk, growing the buffer at most once.
++template <typename Char>
++FMT_CONSTEXPR auto fill_multi_buffer(basic_appender<Char> it, size_t n,
++                                     const Char* data, size_t fill_size)
++    -> basic_appender<Char> {
++  auto& buf = get_container(it);
++  size_t size = buf.size();
++  size_t count = n * fill_size;
++  buf.try_reserve(size + count);
++  // Fall back to appending one fill unit at a time if the buffer cannot
++  // accommodate all of them.
++  if (count > buf.capacity() - size) {
++    for (size_t i = 0; i < n; ++i) {
++      for (size_t j = 0; j < fill_size; ++j) *it = data[j];
++    }
++    return it;
++  }
++  buf.try_resize(size + count);
++  Char* out = buf.data() + size;
++  // Replicate the fill unit in exponentially growing chunks.
++  copy<Char>(data, data + fill_size, out);
++  for (size_t filled = fill_size; filled < count;) {
++    size_t chunk = min_of(count - filled, filled);
++    if (is_constant_evaluated()) {
++      for (size_t i = 0; i < chunk; ++i) out[filled + i] = out[i];
++    } else {
++      memcpy(out + filled, out, to_unsigned(chunk) * sizeof(Char));
++    }
++    filled += chunk;
++  }
++  return it;
++}
++
++// Writes n copies of the fill unit to a raw output pointer.
++template <typename Char>
++FMT_CONSTEXPR auto fill_multi_units(Char* out, size_t n,
++                                    const basic_specs& specs, size_t fill_size)
++    -> Char* {
++  if (fill_size == 1) {
++    Char value = specs.fill_unit<Char>();
++    if (is_constant_evaluated()) {
++      for (size_t i = 0; i < n; ++i) out[i] = value;
++      return out + n;
++    }
++    if FMT_CONSTEXPR20 (sizeof(Char) == 1) {
++      memset(out, static_cast<unsigned char>(value), n);
++      return out + n;
++    }
++    out[0] = value;
++    for (size_t filled = 1; filled < n;) {
++      size_t chunk = min_of(n - filled, filled);
++      memcpy(out + filled, out, to_unsigned(chunk) * sizeof(Char));
++      filled += chunk;
++    }
++    return out + n;
++  }
++  const Char* data = specs.fill<Char>();
++  if (!data) return out;
++  copy<Char>(data, data + fill_size, out);
++  for (size_t filled = fill_size; filled < n * fill_size;) {
++    size_t chunk = min_of(n * fill_size - filled, filled);
++    if (is_constant_evaluated()) {
++      for (size_t i = 0; i < chunk; ++i) out[filled + i] = out[i];
++    } else {
++      memcpy(out + filled, out, to_unsigned(chunk) * sizeof(Char));
++    }
++    filled += chunk;
++  }
++  return out + n * fill_size;
++}
++
++// Copies a range of code units to a raw output pointer.
++template <typename Char>
++FMT_CONSTEXPR auto copy_units(Char* out, const Char* begin, size_t count)
++    -> Char* {
++  if (is_constant_evaluated()) {
++    for (size_t i = 0; i < count; ++i) out[i] = begin[i];
++    return out + count;
++  }
++  memcpy(out, begin, to_unsigned(count) * sizeof(Char));
++  return out + count;
++}
++
+ template <typename Char, typename OutputIt>
+ FMT_CONSTEXPR FMT_NOINLINE auto fill(OutputIt it, size_t n,
+                                      const basic_specs& specs) -> OutputIt {
+   auto fill_size = specs.fill_size();
+   if (fill_size == 1) return detail::fill_n(it, n, specs.fill_unit<Char>());
+   if (const Char* data = specs.fill<Char>()) {
++    if FMT_CONSTEXPR20 (std::is_same<OutputIt, basic_appender<Char>>::value)
++      return fill_multi_buffer<Char>(it, n, data, fill_size);
+     for (size_t i = 0; i < n; ++i) it = copy<Char>(data, data + fill_size, it);
+   }
+   return it;
+@@ -2400,11 +2543,46 @@ FMT_CONSTEXPR auto write(OutputIt out, basic_string_view<Char> s,
+     return is_debug ? write_escaped_string(it, s) : copy<char>(s, it);
+   }
+ 
++  size_t size = s.size();
++  // Fast path: for non-debug strings of ASCII characters the display width
++  // is equal to the size and both are computed trivially.
++  if (!is_debug && specs.precision < 0 && is_all_ascii(s)) {
++    if FMT_CONSTEXPR20 (std::is_same<OutputIt, basic_appender<char>>::value) {
++      auto& buf = get_container(out);
++      size_t buf_size = buf.size();
++      unsigned spec_width = to_unsigned(specs.width);
++      size_t padding = spec_width > size ? spec_width - size : 0;
++      size_t total = size + padding * specs.fill_size();
++      buf.try_reserve(buf_size + total);
++      if (total <= buf.capacity() - buf_size) {
++        buf.try_resize(buf_size + total);
++        char* p = buf.data() + buf_size;
++        // The shifts encode how padding is split between the two sides:
++        // left-aligned writes all padding on the right and vice versa.
++        auto* shifts = "\x1f\x1f\x00\x01";
++        size_t left_padding = padding >> shifts[static_cast<int>(specs.align())];
++        size_t right_padding = padding - left_padding;
++        auto fill_size = specs.fill_size();
++        if (left_padding != 0)
++          p = fill_multi_units(p, left_padding, specs, fill_size);
++        p = copy_units(p, s.data(), size);
++        if (right_padding != 0)
++          fill_multi_units(p, right_padding, specs, fill_size);
++        return out;
++      }
++    }
++    return write_padded<char>(out, specs, size, size,
++                              [s](reserve_iterator<OutputIt> it) {
++                                return copy<char>(s.data(), s.data() + s.size(),
++                                                  it);
++                              });
++  }
++
+   size_t display_width_limit =
+       specs.precision < 0 ? SIZE_MAX : to_unsigned(specs.precision);
+   size_t display_width =
+       !is_debug || specs.precision == 0 ? 0 : 1;  // Account for opening '"'.
+-  size_t size = !is_debug || specs.precision == 0 ? 0 : 1;
++  size = !is_debug || specs.precision == 0 ? 0 : 1;
+   for_each_codepoint(s, [&](uint32_t cp, string_view sv) {
+     if (is_debug && needs_escape(cp)) {
+       counting_buffer<char> buf;

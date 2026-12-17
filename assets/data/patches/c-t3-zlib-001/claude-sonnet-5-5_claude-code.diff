@@ -1,0 +1,169 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..d8908ae 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -7,6 +7,12 @@
+ 
+ #include "zutil.h"
+ 
++#if defined(__AVX2__)
++#  include <stdint.h>
++#  include <immintrin.h>
++#  define ADLER_AVX2 1
++#endif
++
+ #define BASE 65521U     /* largest prime smaller than 65536 */
+ #define NMAX 5552
+ /* NMAX is the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1 */
+@@ -57,6 +63,107 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++
++#ifdef ADLER_AVX2
++/* Per-lane 32-bit counters gain at most 32130 per 32-byte block, so a stream
++   of up to VBLK_MAX blocks stays far below 2^32. */
++#define VBLK_MAX 2048
++/* Blocks per stream in the multi-stream kernel (NSTREAM streams) */
++#define NSTREAM 4
++#define SBLK_MAX 256
++#define PFD 512
++
++#define ADLER_WTS _mm256_setr_epi8(32, 31, 30, 29, 28, 27, 26, 25, \
++                                   24, 23, 22, 21, 20, 19, 18, 17, \
++                                   16, 15, 14, 13, 12, 11, 10, 9, \
++                                   8, 7, 6, 5, 4, 3, 2, 1)
++
++/* Reduce the vector accumulators of one stream: *a gets the byte sum and *b
++   the weighted sum relative to the end of the stream (incoming-adler term
++   excluded), both unreduced. */
++local void adler32_hsum(__m256i s1, __m256i s1sum, __m256i s2,
++                        unsigned long long *a, unsigned long long *b) {
++    unsigned long long t1[4], t2[4], t3[4], r1 = 0, r2 = 0, r3 = 0;
++    int k;
++    _mm256_storeu_si256((__m256i *)t1, s1);
++    _mm256_storeu_si256((__m256i *)t2, s1sum);
++    _mm256_storeu_si256((__m256i *)t3, s2);
++    for (k = 0; k < 4; k++) {
++        r1 += t1[k];
++        r2 += t2[k];
++        r3 += (t3[k] & 0xffffffffULL) + (t3[k] >> 32);
++    }
++    *a = r1;
++    *b = r3 + 32 * r2;
++}
++
++#define ADLER_STEP(s1, s1sum, s2, d) \
++    do { \
++        s1sum = _mm256_add_epi64(s1sum, s1); \
++        s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(d, zero)); \
++        s2 = _mm256_add_epi32(s2, _mm256_madd_epi16( \
++                                  _mm256_maddubs_epi16(d, wts), ones)); \
++    } while (0)
++
++/* Process nblk (<= VBLK_MAX) 32-byte blocks.  Adds the byte sum to *a and the
++   weighted sum (excluding the incoming-adler term) to *b, unreduced. */
++local void adler32_avx2(unsigned long *a, unsigned long *b, const Bytef *buf,
++                        unsigned long nblk) {
++    const __m256i zero = _mm256_setzero_si256();
++    const __m256i ones = _mm256_set1_epi16(1);
++    const __m256i wts = ADLER_WTS;
++    __m256i s1 = zero, s1sum = zero, s2 = zero;
++    unsigned long long ra, rb;
++    unsigned long i;
++    for (i = 0; i < nblk; i++) {
++        __m256i d = _mm256_loadu_si256((const __m256i *)(buf + 32 * i));
++        ADLER_STEP(s1, s1sum, s2, d);
++    }
++    adler32_hsum(s1, s1sum, s2, &ra, &rb);
++    *a += ra;
++    *b += rb;
++}
++
++/* Same result as adler32_avx2() over 4*m blocks (m <= SBLK_MAX), but reads
++   four equal sub-streams at once to keep more memory requests in flight; the
++   partial sums are then merged. */
++local void adler32_avx2_x4(unsigned long *a, unsigned long *b,
++                           const Bytef *buf, unsigned long m) {
++    const __m256i zero = _mm256_setzero_si256();
++    const __m256i ones = _mm256_set1_epi16(1);
++    const __m256i wts = ADLER_WTS;
++    __m256i s1_0 = zero, s1_1 = zero, s1_2 = zero, s1_3 = zero;
++    __m256i q_0 = zero, q_1 = zero, q_2 = zero, q_3 = zero;
++    __m256i w_0 = zero, w_1 = zero, w_2 = zero, w_3 = zero;
++    const Bytef *p0 = buf, *p1 = buf + 32 * m, *p2 = buf + 64 * m,
++                *p3 = buf + 96 * m;
++    unsigned long long a_[4], b_[4];
++    unsigned long i;
++    for (i = 0; i < m; i++) {
++        __m256i d0 = _mm256_loadu_si256((const __m256i *)(p0 + 32 * i));
++        __m256i d1 = _mm256_loadu_si256((const __m256i *)(p1 + 32 * i));
++        __m256i d2 = _mm256_loadu_si256((const __m256i *)(p2 + 32 * i));
++        __m256i d3 = _mm256_loadu_si256((const __m256i *)(p3 + 32 * i));
++        _mm_prefetch((const char *)(p0 + 32 * i + PFD), _MM_HINT_T0);
++        _mm_prefetch((const char *)(p1 + 32 * i + PFD), _MM_HINT_T0);
++        _mm_prefetch((const char *)(p2 + 32 * i + PFD), _MM_HINT_T0);
++        _mm_prefetch((const char *)(p3 + 32 * i + PFD), _MM_HINT_T0);
++        ADLER_STEP(s1_0, q_0, w_0, d0);
++        ADLER_STEP(s1_1, q_1, w_1, d1);
++        ADLER_STEP(s1_2, q_2, w_2, d2);
++        ADLER_STEP(s1_3, q_3, w_3, d3);
++    }
++    adler32_hsum(s1_0, q_0, w_0, &a_[0], &b_[0]);
++    adler32_hsum(s1_1, q_1, w_1, &a_[1], &b_[1]);
++    adler32_hsum(s1_2, q_2, w_2, &a_[2], &b_[2]);
++    adler32_hsum(s1_3, q_3, w_3, &a_[3], &b_[3]);
++    /* bytes of stream j are followed by (3 - j) * 32 * m further bytes */
++    *a += a_[0] + a_[1] + a_[2] + a_[3];
++    *b += b_[0] + b_[1] + b_[2] + b_[3] +
++          32 * m * (3 * a_[0] + 2 * a_[1] + a_[2]);
++}
++#endif
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -93,6 +200,43 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+         return adler | (sum2 << 16);
+     }
+ 
++#ifdef ADLER_AVX2
++    if (len >= 128) {
++        /* align to 32 bytes with scalar steps */
++        while ((uintptr_t)buf & 31) {
++            adler += *buf++;
++            sum2 += adler;
++            len--;
++        }
++        MOD(adler);
++        MOD(sum2);
++        while (len >= 32) {
++            unsigned long nblk = len >> 5;
++            unsigned long m = nblk / NSTREAM;
++            if (m > SBLK_MAX)
++                m = SBLK_MAX;
++            if (m >= 8)
++                nblk = NSTREAM * m;
++            else if (nblk > VBLK_MAX)
++                nblk = VBLK_MAX;
++            {
++                unsigned long a0 = adler, b0 = sum2;
++                unsigned long a1 = 0, b1 = 0;
++                if (m >= 8)
++                    adler32_avx2_x4(&a1, &b1, buf, m);
++                else
++                    adler32_avx2(&a1, &b1, buf, nblk);
++                b0 += b1 + 32 * nblk * a0;
++                a0 += a1;
++                adler = a0 % BASE;
++                sum2 = b0 % BASE;
++            }
++            buf += 32 * nblk;
++            len -= 32 * nblk;
++        }
++    }
++#endif
++
+     /* do length NMAX blocks -- requires just one modulo operation */
+     while (len >= NMAX) {
+         len -= NMAX;

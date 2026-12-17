@@ -1,0 +1,569 @@
+diff --git a/zapcore/entry.go b/zapcore/entry.go
+index 459a5d7..1cc12b8 100644
+--- a/zapcore/entry.go
++++ b/zapcore/entry.go
+@@ -39,6 +39,11 @@ var _cePool = pool.New(func() *CheckedEntry {
+ 	}
+ })
+ 
++var _fieldsPool = pool.New(func() *[]Field {
++	s := make([]Field, 0, 8)
++	return &s
++})
++
+ func getCheckedEntry() *CheckedEntry {
+ 	ce := _cePool.Get()
+ 	ce.reset()
+@@ -248,9 +253,20 @@ func (ce *CheckedEntry) Write(fields ...Field) {
+ 	}
+ 	ce.dirty = true
+ 
++	// Calls through the Core and CheckWriteHook interfaces force their
++	// arguments to escape, which would make the caller's variadic fields
++	// slice heap-allocated on every log call. Hand them a pooled copy
++	// instead, keeping the caller's slice on the stack.
++	var fs []Field
++	var fp *[]Field
++	if len(fields) > 0 {
++		fp = _fieldsPool.Get()
++		fs = append((*fp)[:0], fields...)
++	}
++
+ 	var err error
+ 	for i := range ce.cores {
+-		err = multierr.Append(err, ce.cores[i].Write(ce.Entry, fields))
++		err = multierr.Append(err, ce.cores[i].Write(ce.Entry, fs))
+ 	}
+ 	if err != nil && ce.ErrorOutput != nil {
+ 		fmt.Fprintf(ce.ErrorOutput, "%v write error: %v\n", ce.Time, err)
+@@ -259,7 +275,12 @@ func (ce *CheckedEntry) Write(fields ...Field) {
+ 
+ 	hook := ce.after
+ 	if hook != nil {
+-		hook.OnWrite(ce, fields)
++		hook.OnWrite(ce, fs)
++	}
++
++	if fp != nil && cap(fs) <= 64 {
++		*fp = fs[:0]
++		_fieldsPool.Put(fp)
+ 	}
+ 	putCheckedEntry(ce)
+ }
+diff --git a/zapcore/json_encoder.go b/zapcore/json_encoder.go
+index ce6838d..f8a48a3 100644
+--- a/zapcore/json_encoder.go
++++ b/zapcore/json_encoder.go
+@@ -22,9 +22,11 @@ package zapcore
+ 
+ import (
+ 	"encoding/base64"
++	"encoding/binary"
+ 	"math"
+ 	"time"
+ 	"unicode/utf8"
++	"unsafe"
+ 
+ 	"go.uber.org/zap/buffer"
+ 	"go.uber.org/zap/internal/bufferpool"
+@@ -482,77 +484,189 @@ func (enc *jsonEncoder) appendFloat(val float64, bitSize int) {
+ 	}
+ }
+ 
++const (
++	_jsonLSB = 0x0101010101010101
++	_jsonMSB = 0x8080808080808080
++)
++
++// jsonSpecialMask returns a non-zero value if any of the eight bytes packed in
++// x is outside the ASCII range, is a control character, or is a quote or
++// backslash. Bytes that pass this test may be copied verbatim.
++func jsonSpecialMask(x uint64) uint64 {
++	// Bytes with the high bit set (non-ASCII).
++	m := x & _jsonMSB
++	// Bytes less than 0x20 (control characters).
++	m |= (x - 0x2020202020202020) & ^x & _jsonMSB
++	// Bytes equal to '"' or '\\'.
++	m |= hasZeroByte(x ^ 0x2222222222222222)
++	m |= hasZeroByte(x ^ 0x5c5c5c5c5c5c5c5c)
++	return m
++}
++
++func hasZeroByte(x uint64) uint64 {
++	return (x - _jsonLSB) & ^x & _jsonMSB
++}
++
++// stringBytes returns a read-only view of s's bytes without copying.
++func stringBytes(s string) []byte {
++	type stringHeader struct {
++		data unsafe.Pointer
++		len  int
++	}
++	h := (*stringHeader)(unsafe.Pointer(&s))
++	return unsafe.Slice((*byte)(h.data), h.len)
++}
++
+ // safeAddString JSON-escapes a string and appends it to the internal buffer.
+ // Unlike the standard library's encoder, it doesn't attempt to protect the
+ // user from browser vulnerabilities or JSONP-related problems.
+ func (enc *jsonEncoder) safeAddString(s string) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
++	if len(s) < 16 {
++		for i := 0; i < len(s); i++ {
++			b := s[i]
++			if b >= utf8.RuneSelf || b < 0x20 || b == '\\' || b == '"' {
++				enc.safeAddStringSlow(s)
++				return
++			}
++		}
++		enc.buf.AppendString(s)
++		return
++	}
++	if jsonNeedsEscape(s) {
++		enc.safeAddStringSlow(s)
++		return
++	}
++	enc.buf.AppendString(s)
++}
++
++func (enc *jsonEncoder) safeAddStringSlow(s string) {
++	// Read the string's bytes without copying. They are only ever read.
++	bs := stringBytes(s)
++	start, i, n := 0, 0, len(bs)
++	for i < n {
++		// Skip over chunks of eight bytes that need no special handling.
++		for i+8 <= n {
++			if jsonSpecialMask(binary.LittleEndian.Uint64(bs[i:i+8])) != 0 {
++				break
++			}
++			i += 8
++		}
++		if i >= n {
++			break
++		}
++		b := bs[i]
++		if b < utf8.RuneSelf {
++			if b >= 0x20 && b != '\\' && b != '"' {
++				i++
++				continue
++			}
++			// Copy the run of safe bytes preceding this one in a single
++			// write, then emit the escape sequence.
++			if start < i {
++				enc.buf.AppendString(s[start:i])
++			}
++			enc.addEscapedByte(b)
+ 			i++
++			start = i
+ 			continue
+ 		}
+ 		r, size := utf8.DecodeRuneInString(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++		if r == utf8.RuneError && size == 1 {
++			if start < i {
++				enc.buf.AppendString(s[start:i])
++			}
++			enc.buf.AppendString(`\ufffd`)
+ 			i++
++			start = i
+ 			continue
+ 		}
+-		enc.buf.AppendString(s[i : i+size])
+ 		i += size
+ 	}
++	if start < n {
++		enc.buf.AppendString(s[start:])
++	}
+ }
+ 
+ // safeAddByteString is no-alloc equivalent of safeAddString(string(s)) for s []byte.
+ func (enc *jsonEncoder) safeAddByteString(s []byte) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
++	if len(s) < 16 {
++		for i := 0; i < len(s); i++ {
++			b := s[i]
++			if b >= utf8.RuneSelf || b < 0x20 || b == '\\' || b == '"' {
++				enc.safeAddByteStringSlow(s)
++				return
++			}
++		}
++		enc.buf.Write(s)
++		return
++	}
++	if jsonNeedsEscapeBytes(s) {
++		enc.safeAddByteStringSlow(s)
++		return
++	}
++	enc.buf.Write(s)
++}
++
++func (enc *jsonEncoder) safeAddByteStringSlow(s []byte) {
++	start, i, n := 0, 0, len(s)
++	for i < n {
++		for i+8 <= n {
++			if jsonSpecialMask(binary.LittleEndian.Uint64(s[i:i+8])) != 0 {
++				break
++			}
++			i += 8
++		}
++		if i >= n {
++			break
++		}
++		b := s[i]
++		if b < utf8.RuneSelf {
++			if b >= 0x20 && b != '\\' && b != '"' {
++				i++
++				continue
++			}
++			if start < i {
++				enc.buf.Write(s[start:i])
++			}
++			enc.addEscapedByte(b)
+ 			i++
++			start = i
+ 			continue
+ 		}
+ 		r, size := utf8.DecodeRune(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++		if r == utf8.RuneError && size == 1 {
++			if start < i {
++				enc.buf.Write(s[start:i])
++			}
++			enc.buf.AppendString(`\ufffd`)
+ 			i++
++			start = i
+ 			continue
+ 		}
+-		enc.buf.Write(s[i : i+size])
+ 		i += size
+ 	}
++	if start < n {
++		enc.buf.Write(s[start:])
++	}
+ }
+ 
+-// tryAddRuneSelf appends b if it is valid UTF-8 character represented in a single byte.
+-func (enc *jsonEncoder) tryAddRuneSelf(b byte) bool {
+-	if b >= utf8.RuneSelf {
+-		return false
+-	}
+-	if b >= 0x20 && b != '\\' && b != '"' {
+-		enc.buf.AppendByte(b)
+-		return true
+-	}
++// addEscapedByte writes the JSON escape sequence for an ASCII byte that is not
++// part of the safe set.
++func (enc *jsonEncoder) addEscapedByte(b byte) {
+ 	switch b {
+ 	case '\\', '"':
+ 		enc.buf.AppendByte('\\')
+ 		enc.buf.AppendByte(b)
+ 	case '\n':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('n')
++		enc.buf.AppendString(`\n`)
+ 	case '\r':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('r')
++		enc.buf.AppendString(`\r`)
+ 	case '\t':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('t')
++		enc.buf.AppendString(`\t`)
+ 	default:
+ 		// Encode bytes < 0x20, except for the escape sequences above.
+ 		enc.buf.AppendString(`\u00`)
+ 		enc.buf.AppendByte(_hex[b>>4])
+ 		enc.buf.AppendByte(_hex[b&0xF])
+ 	}
+-	return true
+-}
+-
+-func (enc *jsonEncoder) tryAddRuneError(r rune, size int) bool {
+-	if r == utf8.RuneError && size == 1 {
+-		enc.buf.AppendString(`\ufffd`)
+-		return true
+-	}
+-	return false
+ }
+diff --git a/zapcore/json_encoder_amd64.go b/zapcore/json_encoder_amd64.go
+new file mode 100644
+index 0000000..289e3e4
+--- /dev/null
++++ b/zapcore/json_encoder_amd64.go
+@@ -0,0 +1,74 @@
++// Copyright (c) 2024 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++//go:build amd64
++
++package zapcore
++
++// jsonSpecialIndex16 returns the index of the first byte among the first
++// len(s)&^15 bytes of s that is a control character, a quote, a backslash, or
++// a non-ASCII byte. It returns -1 if there is no such byte.
++//
++//go:noescape
++func jsonSpecialIndex16(s string) int
++
++// jsonSpecialIndex16Bytes is the []byte version of jsonSpecialIndex16.
++//
++//go:noescape
++func jsonSpecialIndex16Bytes(b []byte) int
++
++// jsonNeedsEscape reports whether s contains a byte that requires escaping or
++// UTF-8 validation.
++func jsonNeedsEscape(s string) bool {
++	n := len(s)
++	i := 0
++	if n >= 16 {
++		if jsonSpecialIndex16(s) >= 0 {
++			return true
++		}
++		i = n &^ 15
++	}
++	for ; i < n; i++ {
++		b := s[i]
++		if b >= 0x80 || b < 0x20 || b == '\\' || b == '"' {
++			return true
++		}
++	}
++	return false
++}
++
++// jsonNeedsEscapeBytes is the []byte version of jsonNeedsEscape.
++func jsonNeedsEscapeBytes(bs []byte) bool {
++	n := len(bs)
++	i := 0
++	if n >= 16 {
++		if jsonSpecialIndex16Bytes(bs) >= 0 {
++			return true
++		}
++		i = n &^ 15
++	}
++	for ; i < n; i++ {
++		b := bs[i]
++		if b >= 0x80 || b < 0x20 || b == '\\' || b == '"' {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/zapcore/json_encoder_amd64.s b/zapcore/json_encoder_amd64.s
+new file mode 100644
+index 0000000..edd6cf2
+--- /dev/null
++++ b/zapcore/json_encoder_amd64.s
+@@ -0,0 +1,115 @@
++// Copyright (c) 2024 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#include "textflag.h"
++
++// func jsonSpecialIndex16(s string) int
++//
++// Scans the first len(s)&^15 bytes of s in 16-byte chunks and returns the
++// index of the first byte that is a control character, a quote, a backslash,
++// or a non-ASCII byte. Returns -1 if there is no such byte.
++TEXT ·jsonSpecialIndex16(SB), NOSPLIT, $0-24
++	MOVQ s_base+0(FP), SI
++	MOVQ s_len+8(FP), CX
++	SHRQ $4, CX            // number of 16-byte blocks
++	JZ   none
++	MOVQ $0x1f1f1f1f1f1f1f1f, AX
++	MOVQ AX, X5
++	PUNPCKLQDQ X5, X5      // broadcast 0x1f
++	MOVQ $0x2222222222222222, AX
++	MOVQ AX, X6
++	PUNPCKLQDQ X6, X6      // broadcast '"'
++	MOVQ $0x5c5c5c5c5c5c5c5c, AX
++	MOVQ AX, X7
++	PUNPCKLQDQ X7, X7      // broadcast '\'
++	MOVQ $-1, AX
++	MOVQ AX, X8
++	PUNPCKLQDQ X8, X8      // all ones
++	XORQ DX, DX            // i = 0
++loop:
++	MOVOU (SI)(DX*1), X0
++	MOVO  X0, X1
++	PCMPGTB X5, X1         // X1 = x > 0x1f (signed; high bytes are negative)
++	PXOR  X8, X1           // X1 = control or non-ASCII bytes
++	MOVO  X0, X2
++	PCMPEQB X6, X2         // X2 = x == '"'
++	POR   X2, X1
++	MOVO  X0, X3
++	PCMPEQB X7, X3         // X3 = x == '\'
++	POR   X3, X1
++	PMOVMSKB X1, R8
++	TESTL R8, R8
++	JNE   found
++	ADDQ  $16, DX
++	DECQ  CX
++	JNZ   loop
++none:
++	MOVQ $-1, ret+16(FP)
++	RET
++found:
++	BSFL R8, R8
++	ADDQ R8, DX
++	MOVQ DX, ret+16(FP)
++	RET
++
++// func jsonSpecialIndex16Bytes(b []byte) int
++TEXT ·jsonSpecialIndex16Bytes(SB), NOSPLIT, $0-32
++	MOVQ b_base+0(FP), SI
++	MOVQ b_len+8(FP), CX
++	SHRQ $4, CX
++	JZ   bnone
++	MOVQ $0x1f1f1f1f1f1f1f1f, AX
++	MOVQ AX, X5
++	PUNPCKLQDQ X5, X5
++	MOVQ $0x2222222222222222, AX
++	MOVQ AX, X6
++	PUNPCKLQDQ X6, X6
++	MOVQ $0x5c5c5c5c5c5c5c5c, AX
++	MOVQ AX, X7
++	PUNPCKLQDQ X7, X7
++	MOVQ $-1, AX
++	MOVQ AX, X8
++	PUNPCKLQDQ X8, X8
++	XORQ DX, DX
++bloop:
++	MOVOU (SI)(DX*1), X0
++	MOVO  X0, X1
++	PCMPGTB X5, X1
++	PXOR  X8, X1
++	MOVO  X0, X2
++	PCMPEQB X6, X2
++	POR   X2, X1
++	MOVO  X0, X3
++	PCMPEQB X7, X3
++	POR   X3, X1
++	PMOVMSKB X1, R8
++	TESTL R8, R8
++	JNE   bfound
++	ADDQ  $16, DX
++	DECQ  CX
++	JNZ   bloop
++bnone:
++	MOVQ $-1, ret+24(FP)
++	RET
++bfound:
++	BSFL R8, R8
++	ADDQ R8, DX
++	MOVQ DX, ret+24(FP)
++	RET
+diff --git a/zapcore/json_encoder_generic.go b/zapcore/json_encoder_generic.go
+new file mode 100644
+index 0000000..f98eca8
+--- /dev/null
++++ b/zapcore/json_encoder_generic.go
+@@ -0,0 +1,72 @@
++// Copyright (c) 2024 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++//go:build !amd64
++
++package zapcore
++
++import (
++	"encoding/binary"
++	"unicode/utf8"
++)
++
++// jsonNeedsEscape reports whether s contains a byte that requires escaping or
++// UTF-8 validation.
++func jsonNeedsEscape(s string) bool {
++	bs := stringBytes(s)
++	n := len(bs)
++	i := 0
++	for i < n {
++		for i+8 <= n {
++			if jsonSpecialMask(binary.LittleEndian.Uint64(bs[i:i+8])) != 0 {
++				return true
++			}
++			i += 8
++		}
++		for ; i < n; i++ {
++			b := bs[i]
++			if b >= utf8.RuneSelf || b < 0x20 || b == '\\' || b == '"' {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// jsonNeedsEscapeBytes is the []byte version of jsonNeedsEscape.
++func jsonNeedsEscapeBytes(bs []byte) bool {
++	n := len(bs)
++	i := 0
++	for i < n {
++		for i+8 <= n {
++			if jsonSpecialMask(binary.LittleEndian.Uint64(bs[i:i+8])) != 0 {
++				return true
++			}
++			i += 8
++		}
++		for ; i < n; i++ {
++			b := bs[i]
++			if b >= utf8.RuneSelf || b < 0x20 || b == '\\' || b == '"' {
++				return true
++			}
++		}
++	}
++	return false
++}

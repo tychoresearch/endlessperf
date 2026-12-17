@@ -1,0 +1,268 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..98de85f 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -5,6 +5,7 @@
+ package kotlinx.serialization.json.io.internal
+ 
+ import kotlinx.io.*
++import kotlinx.io.unsafe.UnsafeBufferOperations
+ import kotlinx.serialization.json.internal.*
+ 
+ private const val QUOTE_CODE = '"'.code
+@@ -34,7 +35,118 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++@OptIn(UnsafeIoApi::class, InternalIoApi::class)
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++    private var leftoverChar = 0.toChar()
++    private var hasLeftoverChar = false
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        if (count == 0) return 0
++
++        var charsRead = 0
++        if (hasLeftoverChar) {
++            buffer[bufferOffset] = leftoverChar
++            hasLeftoverChar = false
++            charsRead = 1
++        }
++
++        while (charsRead < count && source.request(1)) {
++            var needsCrossSegmentCodePoint = false
++            UnsafeBufferOperations.readFromHead(source.buffer) { data, start, end ->
++                var position = start
++                while (charsRead < count && position < end) {
++                    val asciiEnd = minOf(end, position + count - charsRead)
++                    while (position < asciiEnd) {
++                        val b = data[position].toInt()
++                        if (b < 0) break
++                        buffer[bufferOffset + charsRead++] = b.toChar()
++                        position++
++                    }
++                    if (charsRead == count || position == end) break
++                    val b0 = data[position].toInt()
++                    if (end - position < 4) {
++                        needsCrossSegmentCodePoint = true
++                        break
++                    }
++
++                    val byteCount: Int
++                    var codePoint: Int
++                    var minCodePoint: Int
++                    when {
++                        b0 and 0xe0 == 0xc0 -> {
++                            byteCount = 2
++                            codePoint = b0 and 0x1f
++                            minCodePoint = 0x80
++                        }
++                        b0 and 0xf0 == 0xe0 -> {
++                            byteCount = 3
++                            codePoint = b0 and 0x0f
++                            minCodePoint = 0x800
++                        }
++                        b0 and 0xf8 == 0xf0 -> {
++                            byteCount = 4
++                            codePoint = b0 and 0x07
++                            minCodePoint = 0x10000
++                        }
++                        else -> {
++                            buffer[bufferOffset + charsRead++] = 0xfffd.toChar()
++                            position++
++                            continue
++                        }
++                    }
++
++                    var valid = true
++                    for (i in 1 until byteCount) {
++                        val b = data[position + i].toInt()
++                        if (b and 0xc0 == 0x80) {
++                            codePoint = codePoint shl 6 or (b and 0x3f)
++                        } else {
++                            // Match kotlinx-io: consume only the valid prefix, leaving the offending byte.
++                            position += i
++                            buffer[bufferOffset + charsRead++] = 0xfffd.toChar()
++                            valid = false
++                            break
++                        }
++                    }
++                    if (!valid) continue
++                    position += byteCount
++                    if (codePoint > 0x10ffff || codePoint in 0xd800 until 0xe000 || codePoint < minCodePoint) {
++                        codePoint = 0xfffd
++                    }
++                    charsRead = appendCodePoint(buffer, bufferOffset, count, charsRead, codePoint)
++                }
++                position - start
++            }
++
++            if (needsCrossSegmentCodePoint) {
++                // Let kotlinx-io refill the buffer and handle truncated sequences exactly as before.
++                val codePoint = source.readCodePointValue()
++                charsRead = appendCodePoint(buffer, bufferOffset, count, charsRead, codePoint)
++            }
++        }
++        return if (charsRead == 0) -1 else charsRead
++    }
++
++    private fun appendCodePoint(
++        buffer: CharArray,
++        bufferOffset: Int,
++        count: Int,
++        charsRead: Int,
++        codePoint: Int
++    ): Int {
++        if (codePoint <= Char.MAX_VALUE.code) {
++            buffer[bufferOffset + charsRead] = codePoint.toChar()
++            return charsRead + 1
++        }
++
++        buffer[bufferOffset + charsRead] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++        val low = ((codePoint and 0x03ff) + 0xdc00).toChar()
++        if (charsRead + 1 < count) {
++            buffer[bufferOffset + charsRead + 1] = low
++        } else {
++            leftoverChar = low
++            hasLeftoverChar = true
++        }
++        return charsRead + if (charsRead + 1 < count) 2 else 1
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..9e191d3 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,8 +33,125 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
+-internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readUtf8CodePoint()
+-}
++internal class OkioSerialReader(private val source: BufferedSource) : InternalJsonReader {
++    private val cursor = Buffer.UnsafeCursor()
++    private var leftoverChar = 0.toChar()
++    private var hasLeftoverChar = false
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        if (count == 0) return 0
++
++        var charsRead = 0
++        if (hasLeftoverChar) {
++            buffer[bufferOffset] = leftoverChar
++            hasLeftoverChar = false
++            charsRead = 1
++        }
++
++        while (charsRead < count && source.request(1)) {
++            var needsCrossSegmentCodePoint = false
++            var consumed = 0
++            source.buffer.readUnsafe(cursor).use {
++                cursor.seek(0)
++                val data = cursor.data!!
++                var position = cursor.start
++                val end = cursor.end
++                val start = position
++
++                while (charsRead < count && position < end) {
++                    val asciiEnd = minOf(end, position + count - charsRead)
++                    while (position < asciiEnd) {
++                        val b = data[position].toInt()
++                        if (b < 0) break
++                        buffer[bufferOffset + charsRead++] = b.toChar()
++                        position++
++                    }
++                    if (charsRead == count || position == end) break
++                    val b0 = data[position].toInt()
++                    if (end - position < 4) {
++                        needsCrossSegmentCodePoint = true
++                        break
++                    }
++
++                    val byteCount: Int
++                    var codePoint: Int
++                    var minCodePoint: Int
++                    when {
++                        b0 and 0xe0 == 0xc0 -> {
++                            byteCount = 2
++                            codePoint = b0 and 0x1f
++                            minCodePoint = 0x80
++                        }
++                        b0 and 0xf0 == 0xe0 -> {
++                            byteCount = 3
++                            codePoint = b0 and 0x0f
++                            minCodePoint = 0x800
++                        }
++                        b0 and 0xf8 == 0xf0 -> {
++                            byteCount = 4
++                            codePoint = b0 and 0x07
++                            minCodePoint = 0x10000
++                        }
++                        else -> {
++                            buffer[bufferOffset + charsRead++] = 0xfffd.toChar()
++                            position++
++                            continue
++                        }
++                    }
+ 
++                    var valid = true
++                    for (i in 1 until byteCount) {
++                        val b = data[position + i].toInt()
++                        if (b and 0xc0 == 0x80) {
++                            codePoint = codePoint shl 6 or (b and 0x3f)
++                        } else {
++                            // Match okio: consume only the valid prefix, leaving the offending byte.
++                            position += i
++                            buffer[bufferOffset + charsRead++] = 0xfffd.toChar()
++                            valid = false
++                            break
++                        }
++                    }
++                    if (!valid) continue
++                    position += byteCount
++                    if (codePoint > 0x10ffff || codePoint in 0xd800 until 0xe000 || codePoint < minCodePoint) {
++                        codePoint = 0xfffd
++                    }
++                    charsRead = appendCodePoint(buffer, bufferOffset, count, charsRead, codePoint)
++                }
++                consumed = position - start
++            }
++            source.skip(consumed.toLong())
++
++            if (needsCrossSegmentCodePoint) {
++                // Let okio refill the buffer and handle truncated sequences exactly as before.
++                val codePoint = source.readUtf8CodePoint()
++                charsRead = appendCodePoint(buffer, bufferOffset, count, charsRead, codePoint)
++            }
++        }
++        return if (charsRead == 0) -1 else charsRead
++    }
++
++    private fun appendCodePoint(
++        buffer: CharArray,
++        bufferOffset: Int,
++        count: Int,
++        charsRead: Int,
++        codePoint: Int
++    ): Int {
++        if (codePoint <= Char.MAX_VALUE.code) {
++            buffer[bufferOffset + charsRead] = codePoint.toChar()
++            return charsRead + 1
++        }
++
++        buffer[bufferOffset + charsRead] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++        val low = ((codePoint and 0x03ff) + 0xdc00).toChar()
++        if (charsRead + 1 < count) {
++            buffer[bufferOffset + charsRead + 1] = low
++        } else {
++            leftoverChar = low
++            hasLeftoverChar = true
++        }
++        return charsRead + if (charsRead + 1 < count) 2 else 1
++    }
++}

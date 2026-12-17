@@ -1,0 +1,244 @@
+diff --git a/src/jv.c b/src/jv.c
+index 76d2bf8..69db8cd 100644
+--- a/src/jv.c
++++ b/src/jv.c
+@@ -1561,6 +1561,10 @@ jv jv_string_append_codepoint(jv a, uint32_t c) {
+   return a;
+ }
+ 
++jv jvp_string_append_buf(jv a, const char* buf, int len) {
++  return jvp_string_append(a, buf, len);
++}
++
+ jv jv_string_append_str(jv a, const char* str) {
+   return jv_string_append_buf(a, str, strlen(str));
+ }
+diff --git a/src/jv_file.c b/src/jv_file.c
+index b43d44a..d38762e 100644
+--- a/src/jv_file.c
++++ b/src/jv_file.c
+@@ -42,7 +42,7 @@ jv jv_load_file(const char* filename, int raw) {
+   // To avoid mangling UTF-8 multi-byte sequences that cross the end of our read
+   // buffer, we need to be able to read the remainder of a sequence and add that
+   // before appending.
+-  char buf[4096 + 4];
++  char buf[64 * 1024 + 4];
+   int at_file_start = 1;
+   while (!feof(file) && !ferror(file)) {
+     size_t n = fread(buf, 1, sizeof(buf) - 4, file);
+diff --git a/src/jv_parse.c b/src/jv_parse.c
+index fe78054..b178e22 100644
+--- a/src/jv_parse.c
++++ b/src/jv_parse.c
+@@ -431,6 +431,35 @@ static pfunc tokenadd(struct jv_parser* p, char c) {
+   return 0;
+ }
+ 
++/* Add a run of ordinary string bytes in one operation.  The parser normally
++ * sees one byte at a time, but long UTF-8 and ASCII runs cannot affect the
++ * string state until a quote, escape, or control byte is encountered. */
++static pfunc tokenadd_buf(struct jv_parser* p, const char *buf, int len) {
++  if (len <= 0)
++    return 0;
++  if (len > INT_MAX - p->tokenpos)
++    return "Token too long";
++  while (p->tokenpos + len >= p->tokenlen - 1) {
++    if (p->tokenlen > INT_MAX / 2)
++      return "Token too long";
++    p->tokenlen *= 2;
++    p->tokenbuf = jv_mem_realloc(p->tokenbuf, p->tokenlen);
++  }
++  memcpy(p->tokenbuf + p->tokenpos, buf, len);
++  p->tokenpos += len;
++  return 0;
++}
++
++static inline int parser_string_word_has_special(size_t word) {
++  const size_t ones = ~(size_t)0 / 255;
++  const size_t highs = ones * 128;
++  return ((word - ones * 0x20) & ~word & highs) != 0 ||
++         (((word ^ (ones * '"')) - ones) &
++          ~(word ^ (ones * '"')) & highs) != 0 ||
++         (((word ^ (ones * '\\')) - ones) &
++          ~(word ^ (ones * '\\')) & highs) != 0;
++}
++
+ static int unhex4(char* hex) {
+   int r = 0;
+   for (int i=0; i<4; i++) {
+@@ -762,9 +791,35 @@ jv jv_parser_next(struct jv_parser* p) {
+   jv value = jv_invalid();
+   if ((p->flags & JV_PARSE_STREAMING) && stream_check_done(p, &value))
+     return value;
+-  char ch;
++  char ch = 0;
+   presult msg = 0;
+   while (!msg && p->curr_buf_pos < p->curr_buf_length) {
++    if (p->st == JV_PARSER_STRING) {
++      int start = p->curr_buf_pos;
++      int pos = start;
++      while (p->curr_buf_length - pos >= (int)sizeof(size_t)) {
++        size_t word;
++        memcpy(&word, p->curr_buf + pos, sizeof(word));
++        if (parser_string_word_has_special(word))
++          break;
++        pos += sizeof(word);
++      }
++      while (pos < p->curr_buf_length) {
++        unsigned char c = (unsigned char)p->curr_buf[pos];
++        if (c < 0x20 || c == '"' || c == '\\')
++          break;
++        pos++;
++      }
++      if (pos != start) {
++        msg = tokenadd_buf(p, p->curr_buf + start, pos - start);
++        if (!msg) {
++          p->curr_buf_pos = pos;
++          p->column += pos - start;
++          p->last_ch_was_ws = 0;
++        }
++        continue;
++      }
++    }
+     ch = p->curr_buf[p->curr_buf_pos++];
+     if (p->st == JV_PARSER_WAITING_FOR_RS) {
+       if (ch == '\n') {
+diff --git a/src/jv_print.c b/src/jv_print.c
+index 9492420..53eb687 100644
+--- a/src/jv_print.c
++++ b/src/jv_print.c
+@@ -91,7 +91,7 @@ int jq_set_colors(const char *code_str) {
+ 
+ static void put_buf(const char *s, int len, FILE *fout, jv *strout, int is_tty) {
+   if (strout) {
+-    *strout = jv_string_append_buf(*strout, s, len);
++    *strout = jvp_string_append_buf(*strout, s, len);
+   } else {
+     if (len == -1)
+       len = strlen(s);
+@@ -107,6 +107,25 @@ static void put_str(const char* s, FILE* fout, jv* strout, int T) {
+   put_buf(s, strlen(s), fout, strout, T);
+ }
+ 
++/* Return nonzero if a machine word contains a byte which cannot be copied
++ * directly into a JSON string.  jv strings are always valid UTF-8, so bytes
++ * with the high bit set are safe unless ASCII-only output was requested. */
++static inline int jvp_dump_word_has_unsafe(size_t word, int ascii_only) {
++  const size_t ones = ~(size_t)0 / 255;
++  const size_t highs = ones * 128;
++
++  /* hasless(word, 0x20), and haszero() for the other special bytes. */
++  if (((word - ones * 0x20) & ~word & highs) != 0 ||
++      ((word ^ (ones * '"')) - ones) &
++        ~(word ^ (ones * '"')) & highs ||
++      ((word ^ (ones * '\\')) - ones) &
++        ~(word ^ (ones * '\\')) & highs ||
++      ((word ^ (ones * 0x7f)) - ones) &
++        ~(word ^ (ones * 0x7f)) & highs)
++    return 1;
++  return ascii_only && (word & highs) != 0;
++}
++
+ static void put_indent(int n, int flags, FILE* fout, jv* strout, int T) {
+   if (flags & JV_PRINT_TAB) {
+     while (n--)
+@@ -126,7 +145,33 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+   int c = 0;
+   char buf[32];
+   put_char('"', F, S, T);
+-  while ((i = jvp_utf8_next((cstart = i), end, &c))) {
++  while (i < end) {
++    /* Most strings contain long runs of printable ASCII.  Copy such a run
++     * at once; aside from avoiding a call per byte this also avoids decoding
++     * each ASCII character as a separate UTF-8 code point. */
++    cstart = i;
++    while ((size_t)(end - i) >= sizeof(size_t)) {
++      size_t word;
++      memcpy(&word, i, sizeof(word));
++      if (jvp_dump_word_has_unsafe(word, ascii_only))
++        break;
++      i += sizeof(word);
++    }
++    while (i < end) {
++      unsigned char ch = (unsigned char)*i;
++      if (ch < 0x20 || ch == '"' || ch == '\\' || ch == 0x7f ||
++          (ascii_only && ch >= 0x80))
++        break;
++      i++;
++    }
++    if (i != cstart) {
++      put_buf(cstart, i - cstart, F, S, T);
++      if (i == end)
++        break;
++    }
++
++    cstart = i;
++    i = jvp_utf8_next(cstart, end, &c);
+     assert(c != -1);
+     int unicode_escape = 0;
+     if (0x20 <= c && c <= 0x7E) {
+diff --git a/src/jv_private.h b/src/jv_private.h
+index 066520f..823329f 100644
+--- a/src/jv_private.h
++++ b/src/jv_private.h
+@@ -4,4 +4,7 @@
+ int jvp_number_cmp(jv, jv);
+ int jvp_number_is_nan(jv);
+ 
++/* The caller must provide valid UTF-8. */
++jv jvp_string_append_buf(jv, const char *, int);
++
+ #endif //JV_PRIVATE
+diff --git a/src/jv_unicode.c b/src/jv_unicode.c
+index 89d90ea..8134fe2 100644
+--- a/src/jv_unicode.c
++++ b/src/jv_unicode.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <assert.h>
++#include <string.h>
+ #include "jv_unicode.h"
+ #include "jv_utf8_tables.h"
+ 
+@@ -77,7 +78,21 @@ const char* jvp_utf8_next(const char* in, const char* end, int* codepoint_ret) {
+ 
+ int jvp_utf8_is_valid(const char* in, const char* end) {
+   int codepoint;
+-  while ((in = jvp_utf8_next(in, end, &codepoint))) {
++  const size_t high_bytes = (~(size_t)0 / 255) * 128;
++  while (in < end) {
++    if ((size_t)(end - in) >= sizeof(size_t)) {
++      size_t word;
++      memcpy(&word, in, sizeof(word));
++      if ((word & high_bytes) == 0) {
++        in += sizeof(word);
++        continue;
++      }
++    }
++    if (((unsigned char)*in & 0x80) == 0) {
++      in++;
++      continue;
++    }
++    in = jvp_utf8_next(in, end, &codepoint);
+     if (codepoint == -1) return 0;
+   }
+   return 1;
+diff --git a/src/main.c b/src/main.c
+index 3d78607..ffb9dd0 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -328,6 +328,14 @@ int main(int argc, char* argv[]) {
+   _setmode(fileno(stderr), _O_TEXT | _O_U8TEXT);
+ #endif
+ 
++#ifdef USE_ISATTY
++  /* A redirected jq output is commonly much larger than stdio's default
++   * buffer.  Keep tty behavior unchanged, while reducing write overhead for
++   * pipelines and files. */
++  if (!isatty(STDOUT_FILENO))
++    setvbuf(stdout, NULL, _IOFBF, 64 * 1024);
++#endif
++
+   jv ARGS = jv_array(); /* positional arguments */
+   jv program_arguments = jv_object(); /* named arguments */
+ 

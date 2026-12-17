@@ -1,0 +1,756 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..2437d63 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -14,22 +14,32 @@ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
+ // castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
++// instruction, several independent CRC32 streams at a time, and PCLMULQDQ to
++// combine them. It requires SSE 4.2 and CLMUL.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
++// castagnoliSSE42Serial is defined in crc_amd64.s and uses the SSE4.2 CRC32
++// instruction on a single dependency chain. It is used when CLMUL is missing.
++//go:noescape
++func castagnoliSSE42Serial(crc uint32, p []byte) uint32
++
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
++var useFastCastagnoli = sse42 && haveCLMUL()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+-	if sse42 {
++	if useFastCastagnoli {
+ 		return castagnoliSSE42(crc, p)
+ 	}
++	if sse42 {
++		return castagnoliSSE42Serial(crc, p)
++	}
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+ 		return updateSlicingBy8(crc, castagnoliTable8, p)
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..b207b47 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -4,8 +4,9 @@
+ 
+ #include "textflag.h"
+ 
+-// func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
++// func castagnoliSSE42Serial(crc uint32, p []byte) uint32
++// Serial CRC32 kernel for CPUs without PCLMULQDQ: one dependency chain.
++TEXT ·castagnoliSSE42Serial(SB),NOSPLIT,$0
+ 	MOVL crc+0(FP), AX  // CRC value
+ 	MOVQ p+8(FP), SI  // data pointer
+ 	MOVQ p_len+16(FP), CX  // len(p)
+@@ -91,6 +92,700 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++// Constants for PCLMULQDQ. mu and p are the Barrett pair of the reflected CRC-32C polynomial.
++// kNNlo and kNNhi are x^(8*NN+31) and x^(8*NN-33) mod P, the fold over NN bytes (for the
++// fold accumulators, the tree combine and the fold feed). Other entries are x^(8*n-1) mod P
++// for the map that appends n bytes; the names say which map.
++DATA castagnoliK<>+0(SB)/8, $0xdea713f1
++DATA castagnoliK<>+8(SB)/8, $0x105ec76f1
++DATA castagnoliK<>+16(SB)/8, $0x6992cea2
++DATA castagnoliK<>+24(SB)/8, $0xd3b6092
++DATA castagnoliK<>+32(SB)/8, $0xf20c0dfe
++DATA castagnoliK<>+40(SB)/8, $0x493c7d27
++DATA castagnoliK<>+48(SB)/8, $0x3da6d0cb
++DATA castagnoliK<>+56(SB)/8, $0xba4fc28e
++DATA castagnoliK<>+64(SB)/8, $0x740eef02
++DATA castagnoliK<>+72(SB)/8, $0x9e4addf8
++DATA castagnoliK<>+80(SB)/8, $0x508c2ac8
++DATA castagnoliK<>+88(SB)/8, $0xda72e863
++DATA castagnoliK<>+96(SB)/8, $0x9037dc10
++DATA castagnoliK<>+104(SB)/8, $0x18398af9
++DATA castagnoliK<>+112(SB)/8, $0x6bae74c4
++DATA castagnoliK<>+120(SB)/8, $0x1acaec54
++DATA castagnoliK<>+128(SB)/8, $0x32d63d5c
++DATA castagnoliK<>+136(SB)/8, $0x34a7d63
++DATA castagnoliK<>+144(SB)/8, $0xe3125636
++DATA castagnoliK<>+152(SB)/8, $0xcdc220dd
++DATA castagnoliK<>+160(SB)/8, $0xe986c148
++DATA castagnoliK<>+168(SB)/8, $0xcfb65894
++DATA castagnoliK<>+176(SB)/8, $0x1426a815
++DATA castagnoliK<>+184(SB)/8, $0x7417153f
++GLOBL castagnoliK<>(SB),RODATA,$192
++
++// func castagnoliSSE42(crc uint32, p []byte) uint32
++// Requires SSE4.2 and PCLMULQDQ. Long inputs are processed in rounds of four
++// interleaved CRC32 streams; see the comments at each round.
++TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++
++	NOTL AX
++
++	// If there are fewer than 8 bytes to process, skip alignment.
++	CMPQ CX, $8
++	JL less_than_8
++
++	MOVQ SI, BX
++	ANDQ $7, BX
++	JZ aligned
++
++	// Process the first few bytes to 8-byte align the input.
++	SUBQ $1, BX
++	XORQ $7, BX
++
++	BTQ $0, BX
++	JNC align_2
++
++	CRC32B (SI), AX
++	DECQ CX
++	INCQ SI
++
++align_2:
++	BTQ $1, BX
++	JNC align_4
++
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++
++	SUBQ $2, CX
++	ADDQ $2, SI
++
++align_4:
++	BTQ $2, BX
++	JNC aligned
++
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++
++	SUBQ $4, CX
++	ADDQ $4, SI
++
++aligned:
++	// The input is now 8-byte aligned. Use the largest round that fits.
++	CMPQ CX, $512
++	JL tail8
++	CMPQ CX, $8192
++	JGE h32round
++	CMPQ CX, $2048
++	JGE h8round
++	CMPQ CX, $512
++	JGE c128round
++
++tail8:
++	// Fewer bytes are left than the smallest round: 8-byte chunks, one CRC32 chain.
++	CMPQ CX, $8
++	JL less_than_8
++
++	CRC32Q (SI), AX
++	ADDQ $8, SI
++	SUBQ $8, CX
++	JMP tail8
++
++// Hybrid round H32: 4 CRC32 streams of 1024 bytes at offsets 0, 1024, 2048, 3072, and a fold of 4096
++// bytes at offset 4096. Each iteration does 16 CRC32Q and 8 folds of 16 bytes (two PCLMULQDQ
++// each). Accumulator i reads block i of each 128-byte group. The streams start from zero.
++// The round result is
++//   crc' = Z^R(crc) ^ Z^(3b+F)(A) ^ Z^(2b+F)(B) ^ Z^(b+F)(C) ^ Z^F(D) ^ crc(fold),
++// with b = bytes per stream, F = fold bytes, R = 4b+F, A..D the stream CRCs from zero,
++// and crc(fold) the CRC of the fold region from zero. Z^n appends n zero bytes.
++h32round:
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	XORL R12, R12
++	XORQ DI, DI
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVOU castagnoliK<>+16(SB), X8
++h32stream:
++	MOVOU 4096(SI)(DI*4), X9
++	MOVOA X0, X10
++	PCLMULQDQ $0x00, X8, X0
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X0
++	PXOR X9, X0
++	CRC32Q (SI)(DI*1), R9
++	CRC32Q 1024(SI)(DI*1), R10
++	MOVOU 4112(SI)(DI*4), X9
++	MOVOA X1, X10
++	PCLMULQDQ $0x00, X8, X1
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X1
++	PXOR X9, X1
++	CRC32Q 2048(SI)(DI*1), R11
++	CRC32Q 3072(SI)(DI*1), R12
++	MOVOU 4128(SI)(DI*4), X9
++	MOVOA X2, X10
++	PCLMULQDQ $0x00, X8, X2
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X2
++	PXOR X9, X2
++	CRC32Q 8(SI)(DI*1), R9
++	CRC32Q 1032(SI)(DI*1), R10
++	MOVOU 4144(SI)(DI*4), X9
++	MOVOA X3, X10
++	PCLMULQDQ $0x00, X8, X3
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X3
++	PXOR X9, X3
++	CRC32Q 2056(SI)(DI*1), R11
++	CRC32Q 3080(SI)(DI*1), R12
++	MOVOU 4160(SI)(DI*4), X9
++	MOVOA X4, X10
++	PCLMULQDQ $0x00, X8, X4
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X4
++	PXOR X9, X4
++	CRC32Q 16(SI)(DI*1), R9
++	CRC32Q 1040(SI)(DI*1), R10
++	MOVOU 4176(SI)(DI*4), X9
++	MOVOA X5, X10
++	PCLMULQDQ $0x00, X8, X5
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X5
++	PXOR X9, X5
++	CRC32Q 2064(SI)(DI*1), R11
++	CRC32Q 3088(SI)(DI*1), R12
++	MOVOU 4192(SI)(DI*4), X9
++	MOVOA X6, X10
++	PCLMULQDQ $0x00, X8, X6
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X6
++	PXOR X9, X6
++	CRC32Q 24(SI)(DI*1), R9
++	CRC32Q 1048(SI)(DI*1), R10
++	MOVOU 4208(SI)(DI*4), X9
++	MOVOA X7, X10
++	PCLMULQDQ $0x00, X8, X7
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X7
++	PXOR X9, X7
++	CRC32Q 2072(SI)(DI*1), R11
++	CRC32Q 3096(SI)(DI*1), R12
++	ADDQ $32, DI
++	CMPQ DI, $1024
++	JL h32stream
++
++	// Tree-combine the accumulators: acc[i] is 16*(7-i) bytes before the end.
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X12, X0
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X0
++	PXOR X1, X0
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X2, X13
++	PCLMULQDQ $0x00, X12, X2
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X2
++	PXOR X3, X2
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X4, X13
++	PCLMULQDQ $0x00, X12, X4
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X4
++	PXOR X5, X4
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X6, X13
++	PCLMULQDQ $0x00, X12, X6
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X6
++	PXOR X7, X6
++	MOVOU castagnoliK<>+48(SB), X14
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X14, X0
++	PCLMULQDQ $0x11, X14, X13
++	PXOR X13, X0
++	PXOR X2, X0
++	MOVOU castagnoliK<>+48(SB), X14
++	MOVOA X4, X13
++	PCLMULQDQ $0x00, X14, X4
++	PCLMULQDQ $0x11, X14, X13
++	PXOR X13, X4
++	PXOR X6, X4
++	MOVOU castagnoliK<>+64(SB), X15
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X15, X0
++	PCLMULQDQ $0x11, X15, X13
++	PXOR X13, X0
++	PXOR X4, X0
++	// CRC of the fold region from zero: feed the 16 bytes of X0 to CRC32Q.
++	MOVQ X0, R13
++	MOVOA X0, X13
++	PSRLDQ $8, X13
++	MOVQ X13, R8
++	XORQ BX, BX
++	CRC32Q R13, BX
++	CRC32Q R8, BX
++	// Shift maps: Z^n(x) = Red(clmul(x, K)) with K = x^(8n-1) mod P; Red reduces the 64-bit
++	// product with mu and p, as at the end of ieeeCLMUL.
++	MOVQ AX, X13
++	MOVQ castagnoliK<>+80(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R9, X13
++	MOVQ castagnoliK<>+88(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R10, X13
++	MOVQ castagnoliK<>+96(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R11, X13
++	MOVQ castagnoliK<>+104(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R12, X13
++	MOVQ castagnoliK<>+112(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVL BX, AX
++
++	ADDQ $8192, SI
++	SUBQ $8192, CX
++	CMPQ CX, $8192
++	JGE h32round
++	JMP aligned
++
++// Hybrid round H8: 4 CRC32 streams of 256 bytes at offsets 0, 256, 512, 768, and a fold of 1024
++// bytes at offset 1024. Each iteration does 16 CRC32Q and 8 folds of 16 bytes (two PCLMULQDQ
++// each). Accumulator i reads block i of each 128-byte group. The streams start from zero.
++// The round result is
++//   crc' = Z^R(crc) ^ Z^(3b+F)(A) ^ Z^(2b+F)(B) ^ Z^(b+F)(C) ^ Z^F(D) ^ crc(fold),
++// with b = bytes per stream, F = fold bytes, R = 4b+F, A..D the stream CRCs from zero,
++// and crc(fold) the CRC of the fold region from zero. Z^n appends n zero bytes.
++h8round:
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	XORL R12, R12
++	XORQ DI, DI
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVOU castagnoliK<>+16(SB), X8
++h8stream:
++	MOVOU 1024(SI)(DI*4), X9
++	MOVOA X0, X10
++	PCLMULQDQ $0x00, X8, X0
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X0
++	PXOR X9, X0
++	CRC32Q (SI)(DI*1), R9
++	CRC32Q 256(SI)(DI*1), R10
++	MOVOU 1040(SI)(DI*4), X9
++	MOVOA X1, X10
++	PCLMULQDQ $0x00, X8, X1
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X1
++	PXOR X9, X1
++	CRC32Q 512(SI)(DI*1), R11
++	CRC32Q 768(SI)(DI*1), R12
++	MOVOU 1056(SI)(DI*4), X9
++	MOVOA X2, X10
++	PCLMULQDQ $0x00, X8, X2
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X2
++	PXOR X9, X2
++	CRC32Q 8(SI)(DI*1), R9
++	CRC32Q 264(SI)(DI*1), R10
++	MOVOU 1072(SI)(DI*4), X9
++	MOVOA X3, X10
++	PCLMULQDQ $0x00, X8, X3
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X3
++	PXOR X9, X3
++	CRC32Q 520(SI)(DI*1), R11
++	CRC32Q 776(SI)(DI*1), R12
++	MOVOU 1088(SI)(DI*4), X9
++	MOVOA X4, X10
++	PCLMULQDQ $0x00, X8, X4
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X4
++	PXOR X9, X4
++	CRC32Q 16(SI)(DI*1), R9
++	CRC32Q 272(SI)(DI*1), R10
++	MOVOU 1104(SI)(DI*4), X9
++	MOVOA X5, X10
++	PCLMULQDQ $0x00, X8, X5
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X5
++	PXOR X9, X5
++	CRC32Q 528(SI)(DI*1), R11
++	CRC32Q 784(SI)(DI*1), R12
++	MOVOU 1120(SI)(DI*4), X9
++	MOVOA X6, X10
++	PCLMULQDQ $0x00, X8, X6
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X6
++	PXOR X9, X6
++	CRC32Q 24(SI)(DI*1), R9
++	CRC32Q 280(SI)(DI*1), R10
++	MOVOU 1136(SI)(DI*4), X9
++	MOVOA X7, X10
++	PCLMULQDQ $0x00, X8, X7
++	PCLMULQDQ $0x11, X8, X10
++	PXOR X10, X7
++	PXOR X9, X7
++	CRC32Q 536(SI)(DI*1), R11
++	CRC32Q 792(SI)(DI*1), R12
++	ADDQ $32, DI
++	CMPQ DI, $256
++	JL h8stream
++
++	// Tree-combine the accumulators: acc[i] is 16*(7-i) bytes before the end.
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X12, X0
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X0
++	PXOR X1, X0
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X2, X13
++	PCLMULQDQ $0x00, X12, X2
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X2
++	PXOR X3, X2
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X4, X13
++	PCLMULQDQ $0x00, X12, X4
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X4
++	PXOR X5, X4
++	MOVOU castagnoliK<>+32(SB), X12
++	MOVOA X6, X13
++	PCLMULQDQ $0x00, X12, X6
++	PCLMULQDQ $0x11, X12, X13
++	PXOR X13, X6
++	PXOR X7, X6
++	MOVOU castagnoliK<>+48(SB), X14
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X14, X0
++	PCLMULQDQ $0x11, X14, X13
++	PXOR X13, X0
++	PXOR X2, X0
++	MOVOU castagnoliK<>+48(SB), X14
++	MOVOA X4, X13
++	PCLMULQDQ $0x00, X14, X4
++	PCLMULQDQ $0x11, X14, X13
++	PXOR X13, X4
++	PXOR X6, X4
++	MOVOU castagnoliK<>+64(SB), X15
++	MOVOA X0, X13
++	PCLMULQDQ $0x00, X15, X0
++	PCLMULQDQ $0x11, X15, X13
++	PXOR X13, X0
++	PXOR X4, X0
++	// CRC of the fold region from zero: feed the 16 bytes of X0 to CRC32Q.
++	MOVQ X0, R13
++	MOVOA X0, X13
++	PSRLDQ $8, X13
++	MOVQ X13, R8
++	XORQ BX, BX
++	CRC32Q R13, BX
++	CRC32Q R8, BX
++	// Shift maps: Z^n(x) = Red(clmul(x, K)) with K = x^(8n-1) mod P; Red reduces the 64-bit
++	// product with mu and p, as at the end of ieeeCLMUL.
++	MOVQ AX, X13
++	MOVQ castagnoliK<>+120(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R9, X13
++	MOVQ castagnoliK<>+128(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R10, X13
++	MOVQ castagnoliK<>+136(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R11, X13
++	MOVQ castagnoliK<>+144(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R12, X13
++	MOVQ castagnoliK<>+152(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVL BX, AX
++
++	ADDQ $2048, SI
++	SUBQ $2048, CX
++	CMPQ CX, $2048
++	JGE h8round
++	JMP aligned
++
++// CRC-only round C128: 4 CRC32 streams of 128 bytes. The streams start from zero.
++c128round:
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	XORL R12, R12
++	XORQ DI, DI
++c128stream:
++	CRC32Q (SI)(DI*1), R9
++	CRC32Q 128(SI)(DI*1), R10
++	CRC32Q 256(SI)(DI*1), R11
++	CRC32Q 384(SI)(DI*1), R12
++	CRC32Q 8(SI)(DI*1), R9
++	CRC32Q 136(SI)(DI*1), R10
++	CRC32Q 264(SI)(DI*1), R11
++	CRC32Q 392(SI)(DI*1), R12
++	CRC32Q 16(SI)(DI*1), R9
++	CRC32Q 144(SI)(DI*1), R10
++	CRC32Q 272(SI)(DI*1), R11
++	CRC32Q 400(SI)(DI*1), R12
++	CRC32Q 24(SI)(DI*1), R9
++	CRC32Q 152(SI)(DI*1), R10
++	CRC32Q 280(SI)(DI*1), R11
++	CRC32Q 408(SI)(DI*1), R12
++	ADDQ $32, DI
++	CMPQ DI, $128
++	JL c128stream
++	XORQ BX, BX
++	MOVQ AX, X13
++	MOVQ castagnoliK<>+160(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R9, X13
++	MOVQ castagnoliK<>+168(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R10, X13
++	MOVQ castagnoliK<>+176(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	MOVQ R11, X13
++	MOVQ castagnoliK<>+184(SB), X14
++	PCLMULQDQ $0, X14, X13
++	MOVOA X13, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+0(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PSLLQ $32, X14
++	PSRLQ $32, X14
++	MOVQ castagnoliK<>+8(SB), X15
++	PCLMULQDQ $0, X15, X14
++	PXOR X13, X14
++	PSRLQ $32, X14
++	MOVQ X14, R13
++	XORQ R13, BX
++	XORQ R12, BX
++	MOVL BX, AX
++
++	ADDQ $512, SI
++	SUBQ $512, CX
++	CMPQ CX, $512
++	JGE c128round
++	JMP aligned
++
++less_than_8:
++	// We may have some bytes left over; process 4 bytes, then 2, then 1.
++	BTQ $2, CX
++	JNC less_than_4
++
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $4, SI
++
++less_than_4:
++	BTQ $1, CX
++	JNC less_than_2
++
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $2, SI
++
++less_than_2:
++	BTQ $0, CX
++	JNC done
++
++	CRC32B (SI), AX
++
++done:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
++
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX

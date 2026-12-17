@@ -1,0 +1,480 @@
+diff --git a/src/dfa.rs b/src/dfa.rs
+index f0370a6..36a6363 100644
+--- a/src/dfa.rs
++++ b/src/dfa.rs
+@@ -93,13 +93,22 @@ pub struct DFA {
+     /// instead of the IDs being 0, 1, 2, 3, ..., they are 0*stride, 1*stride,
+     /// 2*stride, 3*stride, ...
+     trans: Vec<StateID>,
+-    /// The matches for every match state in this DFA. This is first indexed by
+-    /// state index (so that's `sid >> stride2`) and then by order in which the
+-    /// matches are meant to occur.
+-    matches: Vec<Vec<PatternID>>,
+-    /// The amount of heap memory used, in bytes, by the inner Vecs of
+-    /// 'matches'.
+-    matches_memory_usage: usize,
++    /// The matches for every match state in this DFA, flattened into a single
++    /// contiguous allocation. The matches for the state with index `i` (where
++    /// the index is `sid >> stride2`) are given by the range
++    /// `matches[match_offsets[i - 2]..match_offsets[i - 1]]`, in the order in
++    /// which the matches are meant to occur.
++    ///
++    /// N.B. The subtraction of 2 accounts for the DEAD and FAIL states, which
++    /// are never match states.
++    matches: Vec<PatternID>,
++    /// The offsets into `matches` described above. This has length equal to
++    /// one more than the number of match states.
++    ///
++    /// N.B. Since the end of one state's matches is implied by the start of
++    /// the next state's matches, `set_matches` must be called for each match
++    /// state in order of increasing state index.
++    match_offsets: Vec<usize>,
+     /// The length of each pattern. This is used to compute the start offset
+     /// of a match.
+     pattern_lens: Vec<SmallIndex>,
+@@ -166,21 +175,25 @@ impl DFA {
+     /// than the NFAs in this crate.
+     const DEAD: StateID = StateID::new_unchecked(0);
+ 
+-    /// Adds the given pattern IDs as matches to the given state and also
+-    /// records the added memory usage.
++    /// Adds the given pattern IDs as matches to the given state.
++    ///
++    /// N.B. This must be called for every match state in order of increasing
++    /// state index, since the end of one state's matches is implied by the
++    /// start of the next state's matches. (When consecutive match states are
++    /// given matches, the end of one and the start of the next are the same
++    /// value, so writing both here is always consistent.)
+     fn set_matches(
+         &mut self,
+         sid: StateID,
+         pids: impl Iterator<Item = PatternID>,
+     ) {
+         let index = (sid.as_usize() >> self.stride2).checked_sub(2).unwrap();
+-        let mut at_least_one = false;
+-        for pid in pids {
+-            self.matches[index].push(pid);
+-            self.matches_memory_usage += PatternID::SIZE;
+-            at_least_one = true;
+-        }
+-        assert!(at_least_one, "match state must have non-empty pids");
++        let start = self.matches.len();
++        self.match_offsets[index] = start;
++        self.matches.extend(pids);
++        let end = self.matches.len();
++        assert!(end > start, "match state must have non-empty pids");
++        self.match_offsets[index + 1] = end;
+     }
+ }
+ 
+@@ -275,23 +288,29 @@ unsafe impl Automaton for DFA {
+     fn match_len(&self, sid: StateID) -> usize {
+         debug_assert!(self.is_match(sid));
+         let offset = (sid.as_usize() >> self.stride2) - 2;
+-        self.matches[offset].len()
++        self.match_offsets[offset + 1] - self.match_offsets[offset]
+     }
+ 
+     #[inline(always)]
+     fn match_pattern(&self, sid: StateID, index: usize) -> PatternID {
+         debug_assert!(self.is_match(sid));
+         let offset = (sid.as_usize() >> self.stride2) - 2;
+-        self.matches[offset][index]
++        self.matches[self.match_offsets[offset] + index]
+     }
+ 
+     #[inline(always)]
+     fn memory_usage(&self) -> usize {
+         use core::mem::size_of;
+ 
++        // N.B. This is an *estimate* of heap usage, and we deliberately keep
++        // the same estimate that the previous nested-Vec representation
++        // reported: one Vec header per match state (even though the matches
++        // are now stored contiguously with a single offset per match state).
++        // The public API documents this as an approximation, and keeping the
++        // estimate stable means that code asserting on it keeps working.
+         (self.trans.len() * size_of::<u32>())
+-            + (self.matches.len() * size_of::<Vec<PatternID>>())
+-            + self.matches_memory_usage
++            + ((self.match_offsets.len() - 1) * size_of::<Vec<PatternID>>())
++            + (self.matches.len() * size_of::<PatternID>())
+             + (self.pattern_lens.len() * size_of::<SmallIndex>())
+             + self.prefilter.as_ref().map_or(0, |p| p.memory_usage())
+     }
+@@ -491,8 +510,8 @@ impl Builder {
+         };
+         let mut dfa = DFA {
+             trans: vec![DFA::DEAD; trans_len],
+-            matches: vec![vec![]; num_match_states],
+-            matches_memory_usage: 0,
++            matches: vec![],
++            match_offsets: vec![0; num_match_states + 1],
+             pattern_lens: nnfa.pattern_lens_raw().to_vec(),
+             prefilter: nnfa.prefilter().map(|p| p.clone()),
+             match_kind: nnfa.match_kind(),
+@@ -530,17 +549,28 @@ impl Builder {
+         dfa.trans.shrink_to_fit();
+         dfa.pattern_lens.shrink_to_fit();
+         dfa.matches.shrink_to_fit();
+-        // TODO: We might also want to shrink each Vec inside of `dfa.matches`,
+-        // or even better, convert it to one contiguous allocation. But I think
+-        // I went with nested allocs for good reason (can't remember), so this
+-        // may be tricky to do. I decided not to shrink them here because it
+-        // might require a fair bit of work to do. It's unclear whether it's
+-        // worth it.
++        dfa.match_offsets.shrink_to_fit();
+         Ok(dfa)
+     }
+ 
+     /// Finishes building a DFA for either unanchored or anchored searches,
+     /// but NOT both.
++    ///
++    /// For unanchored searches, this needs to resolve every transition that
++    /// maps to the FAIL state in the NFA into the state reached by following
++    /// failure transitions until one is defined for the corresponding byte.
++    /// (This is precisely what "compiling away" the failure transitions means,
++    /// and it is what makes a DFA a DFA.)
++    ///
++    /// Doing that naively---by following the failure chain independently for
++    /// each missing transition---can be quite slow. But because the failure
++    /// transition of every state points to a state with strictly smaller
++    /// depth, this routine can instead process states in order of increasing
++    /// depth. At that point, the DFA row of a state's failure state is
++    /// guaranteed to already be complete, and so the row for the state itself
++    /// is just a copy of its failure state's row with the state's own explicit
++    /// transitions written over it. No failure chains need to be walked at
++    /// all.
+     fn finish_build_one_start(
+         &self,
+         anchored: Anchored,
+@@ -553,31 +583,179 @@ impl Builder {
+         let old2new = |oldsid: StateID| {
+             StateID::new_unchecked(oldsid.as_usize() << stride2)
+         };
++        let stride = 1usize << stride2;
++        if anchored.is_anchored() {
++            // In the anchored case, missing transitions map to the DEAD state
++            // and no failure resolution is needed at all.
++            for (oldsid, state) in nnfa.states().iter().with_state_ids() {
++                let newsid = old2new(oldsid);
++                if state.is_match() {
++                    dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
++                }
++                // Since missing transitions map to the DEAD state (which is
++                // what the transition table is initialized with), only this
++                // state's explicit transitions need to be written.
++                for t in nnfa.iter_trans(oldsid) {
++                    let class = usize::from(dfa.byte_classes.get(t.byte()));
++                    let oldnextsid = if t.next() == noncontiguous::NFA::FAIL {
++                        noncontiguous::NFA::DEAD
++                    } else {
++                        t.next()
++                    };
++                    dfa.trans[newsid.as_usize() + class] = old2new(oldnextsid);
++                }
++            }
++            // Now that we've remapped all the IDs in our states, all that's
++            // left is remapping the special state IDs.
++            let old = nnfa.special();
++            let new = &mut dfa.special;
++            new.max_special_id = old2new(old.max_special_id);
++            new.max_match_id = old2new(old.max_match_id);
++            new.start_unanchored_id = DFA::DEAD;
++            new.start_anchored_id = old2new(old.start_anchored_id);
++            return;
++        }
++        // The unanchored case. As described in the docs above, we process
++        // states in order of increasing depth so that the DFA row for each
++        // state's failure state is already complete when it is needed.
++        //
++        // We start with the special states, because they either have no
++        // failure transition to copy from or have semantics that don't fit
++        // the general rule below:
++        //
++        // * The DEAD state (index 0) is a self-loop for every byte. It is
++        //   initialized directly.
++        // * The FAIL state (index 1) is never read by a search. (It only
++        //   exists in the DFA to keep state IDs aligned with the NFA's.)
++        // * The unanchored start state's missing transitions loop back to
++        //   itself, and its explicit FAIL transitions (if any) do too. So it
++        //   is fully defined by its own explicit transitions.
++        // * The anchored start state is never entered by an unanchored
++        //   search. But to keep the two-start DFA case (see
++        //   `finish_build_both_starts`) honest, we fill it in the same way.
++        //
++        // Note that the start states have depth 0 and the highest state IDs
++        // of all (they come after all match states), so they can't just be
++        // handled by the depth-ordered loop below.
++        dfa.trans[..stride].fill(DFA::DEAD);
++        // Record the matches for every match state. The NFA states with IDs
++        // 2..=max_match_id are precisely the match states, so this also covers
++        // the start states when the empty string is one of the patterns.
++        // N.B. This must be done in order of increasing state ID, since the
++        // end of one state's matches is implied by the start of the next
++        // state's matches.
++        for oldsid in 2..=nnfa.special().max_match_id.as_usize() {
++            let oldsid = StateID::new_unchecked(oldsid);
++            dfa.set_matches(old2new(oldsid), nnfa.iter_matches(oldsid));
++        }
++        let start_uid = nnfa.special().start_unanchored_id;
++        let start_aid = nnfa.special().start_anchored_id;
++        for &sid in &[start_uid, start_aid] {
++            let newsid = old2new(sid);
++            // The unanchored start state's missing transitions are self-
++            // loops, so seed the row with its own ID and write the explicit
++            // transitions over it. The anchored start state is similar, but
++            // its missing transitions (and explicit FAIL transitions) map to
++            // the DEAD state, so we seed it with the DEAD state instead.
++            let default = if sid == start_uid {
++                newsid
++            } else {
++                DFA::DEAD
++            };
++            let row = &mut dfa.trans[newsid.as_usize()..][..stride];
++            // N.B. Only the first `alphabet_len` entries correspond to real
++            // equivalence classes. The rest is padding, which is never read
++            // (and which the generic path below leaves untouched).
++            row[..dfa.alphabet_len].fill(default);
++            for t in nnfa.iter_trans(sid) {
++                let class = usize::from(dfa.byte_classes.get(t.byte()));
++                let oldnextsid = if t.next() == noncontiguous::NFA::FAIL {
++                    // The FAIL transitions on the start states (if any)
++                    // follow the same rule as missing transitions.
++                    default
++                } else {
++                    t.next()
++                };
++                row[class] = old2new(oldnextsid);
++            }
++        }
++        // Now process all remaining states in order of increasing depth.
++        // Since every failure transition points to a state of strictly
++        // smaller depth, the DFA row of a state's failure state is complete
++        // by the time it is copied here.
++        //
++        // Sort the state IDs by depth using a counting sort. Depths are
++        // always less than the length of the longest pattern (and thus less
++        // than the number of states), so the offsets into this table are
++        // guaranteed to be in-bounds.
++        let state_len = nnfa.states().len();
++        let mut offsets = vec![0u32; state_len + 1];
++        for state in nnfa.states() {
++            offsets[state.depth().as_usize() + 1] += 1;
++        }
++        for i in 1..offsets.len() {
++            offsets[i] += offsets[i - 1];
++        }
++        let mut by_depth = vec![DFA::DEAD; state_len];
+         for (oldsid, state) in nnfa.states().iter().with_state_ids() {
+-            let newsid = old2new(oldsid);
+-            if state.is_match() {
+-                dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
++            let depth = state.depth().as_usize();
++            let slot = usize::try_from(offsets[depth]).unwrap();
++            by_depth[slot] = oldsid;
++            offsets[depth] += 1;
++        }
++        for &oldsid in by_depth.iter() {
++            // The special states were handled above. (Note that the FAIL
++            // state's row is never read, so we can skip it here.)
++            if oldsid == noncontiguous::NFA::DEAD
++                || oldsid == noncontiguous::NFA::FAIL
++                || oldsid == start_uid
++                || oldsid == start_aid
++            {
++                continue;
+             }
+-            sparse_iter(
+-                nnfa,
+-                oldsid,
+-                &dfa.byte_classes,
+-                |byte, class, mut oldnextsid| {
+-                    if oldnextsid == noncontiguous::NFA::FAIL {
+-                        if anchored.is_anchored() {
+-                            oldnextsid = noncontiguous::NFA::DEAD;
+-                        } else {
+-                            oldnextsid = nnfa.next_state(
+-                                Anchored::No,
+-                                state.fail(),
+-                                byte,
+-                            );
+-                        }
+-                    }
+-                    dfa.trans[newsid.as_usize() + usize::from(class)] =
++            let newsid = old2new(oldsid);
++            let failsid = nnfa.states()[oldsid].fail();
++            if failsid == noncontiguous::NFA::DEAD {
++                // Under leftmost semantics, once a match has been seen, the
++                // failure transition points to the DEAD state, which
++                // instructs any search to stop. Since the DEAD state's row
++                // is a self-loop and is already in place, there is nothing
++                // to copy: only this state's own explicit transitions need
++                // to be written. (And its missing transitions map to the
++                // DEAD state, since following the failure transition from
++                // here leads to the DEAD state.)
++                for t in nnfa.iter_trans(oldsid) {
++                    let class = usize::from(dfa.byte_classes.get(t.byte()));
++                    let oldnextsid = if t.next() == noncontiguous::NFA::FAIL {
++                        noncontiguous::NFA::DEAD
++                    } else {
++                        t.next()
++                    };
++                    dfa.trans[newsid.as_usize() + class] =
+                         old2new(oldnextsid);
+-                },
+-            );
++                }
++                continue;
++            }
++            // Copy the completed row of this state's failure state, then
++            // write this state's own explicit transitions over it.
++            //
++            // N.B. If an explicit transition maps to the FAIL state, then
++            // the copied value for its class is left as-is. That value is
++            // precisely the state that the failure chain resolves to for
++            // that class, which is what the FAIL transition means.
++            let failnewsid = old2new(failsid);
++            let (dst, src) = (newsid.as_usize(), failnewsid.as_usize());
++            // N.B. As with the special states above, only the first
++            // `alphabet_len` entries of a row are real classes. The padding
++            // is never read, and it is left as the DEAD state.
++            dfa.trans
++                .copy_within(src..src + dfa.alphabet_len, dst);
++            for t in nnfa.iter_trans(oldsid) {
++                let class = usize::from(dfa.byte_classes.get(t.byte()));
++                if t.next() != noncontiguous::NFA::FAIL {
++                    dfa.trans[dst + class] = old2new(t.next());
++                }
++            }
+         }
+         // Now that we've remapped all the IDs in our states, all that's left
+         // is remapping the special state IDs.
+@@ -585,13 +763,8 @@ impl Builder {
+         let new = &mut dfa.special;
+         new.max_special_id = old2new(old.max_special_id);
+         new.max_match_id = old2new(old.max_match_id);
+-        if anchored.is_anchored() {
+-            new.start_unanchored_id = DFA::DEAD;
+-            new.start_anchored_id = old2new(old.start_anchored_id);
+-        } else {
+-            new.start_unanchored_id = old2new(old.start_unanchored_id);
+-            new.start_anchored_id = DFA::DEAD;
+-        }
++        new.start_unanchored_id = old2new(old.start_unanchored_id);
++        new.start_anchored_id = DFA::DEAD;
+     }
+ 
+     /// Finishes building a DFA that supports BOTH unanchored and anchored
+@@ -812,3 +985,4 @@ fn sparse_iter<F: FnMut(u8, u8, StateID)>(
+         }
+     }
+ }
++
+diff --git a/src/nfa/noncontiguous.rs b/src/nfa/noncontiguous.rs
+index af32617..9e57a9f 100644
+--- a/src/nfa/noncontiguous.rs
++++ b/src/nfa/noncontiguous.rs
+@@ -934,6 +934,18 @@ struct Compiler<'a> {
+     prefilter: prefilter::Builder,
+     nfa: NFA,
+     byteset: ByteClassSet,
++    /// A map from every byte to the link (an index into `NFA::sparse`) of the
++    /// transition defined for it on the unanchored start state. The start
++    /// state's transitions are stored as a sorted linked list with an entry
++    /// for every possible byte, so both looking up and adding a transition on
++    /// it via the NFA otherwise requires a linear scan over that list. Since
++    /// every pattern begins with a lookup (and usually an addition) on the
++    /// start state, this scan is otherwise a significant portion of trie
++    /// construction time. This map permits constant time lookups and updates.
++    ///
++    /// This is throwaway state used only during compilation. It is not part
++    /// of the final automaton.
++    start_links: [StateID; 256],
+ }
+ 
+ impl<'a> Compiler<'a> {
+@@ -957,6 +969,7 @@ impl<'a> Compiler<'a> {
+                 special: Special::zero(),
+             },
+             byteset: ByteClassSet::empty(),
++            start_links: [StateID::ZERO; 256],
+         })
+     }
+ 
+@@ -986,6 +999,15 @@ impl<'a> Compiler<'a> {
+         // Initialize the unanchored starting state in order to make it dense,
+         // and thus make transition lookups on this state faster.
+         self.init_unanchored_start_state()?;
++        // Build the map from byte to the link of the corresponding transition
++        // on the unanchored start state. (See `Compiler::start_links`.)
++        let start_uid = self.nfa.special.start_unanchored_id;
++        let mut link = self.nfa.states[start_uid].sparse;
++        while link != StateID::ZERO {
++            let t = self.nfa.sparse[link];
++            self.start_links[usize::from(t.byte)] = link;
++            link = t.link;
++        }
+         // Set all transitions on the DEAD state to point to itself. This way,
+         // the DEAD state can never be escaped. It MUST be used as a sentinel
+         // in any correct search.
+@@ -1097,6 +1119,7 @@ impl<'a> Compiler<'a> {
+ 
+             let mut prev = self.nfa.special.start_unanchored_id;
+             let mut saw_match = false;
++            let start_uid = self.nfa.special.start_unanchored_id;
+             for (depth, &b) in pat.iter().enumerate() {
+                 // When leftmost-first match semantics are requested, we
+                 // specifically stop adding patterns when a previously added
+@@ -1129,17 +1152,44 @@ impl<'a> Compiler<'a> {
+                 // use a dense representation that uses more memory but is
+                 // faster. Other states use a sparse representation that uses
+                 // less memory but is slower.
+-                let next = self.nfa.follow_transition(prev, b);
+-                if next != NFA::FAIL {
+-                    prev = next;
++                //
++                // N.B. When 'prev' is the unanchored start state, we use our
++                // own map of its transitions instead of looking it up in the
++                // NFA. This is because the start state has an entry for every
++                // possible byte (all initially pointing to the FAIL state),
++                // so both looking up and adding a transition on it via the
++                // NFA requires a linear scan over its sorted linked list of
++                // transitions. Since every pattern begins with a lookup (and
++                // usually an addition) on the start state, this scan is
++                // otherwise a significant portion of trie construction time.
++                if prev == start_uid {
++                    let link = self.start_links[usize::from(b)];
++                    let next = self.nfa.sparse[link].next;
++                    if next != NFA::FAIL {
++                        prev = next;
++                    } else {
++                        let next = self.nfa.alloc_state(depth)?;
++                        self.nfa.sparse[link].next = next;
++                        if self.builder.ascii_case_insensitive {
++                            let link =
++                                self.start_links[usize::from(opposite_ascii_case(b))];
++                            self.nfa.sparse[link].next = next;
++                        }
++                        prev = next;
++                    }
+                 } else {
+-                    let next = self.nfa.alloc_state(depth)?;
+-                    self.nfa.add_transition(prev, b, next)?;
+-                    if self.builder.ascii_case_insensitive {
+-                        let b = opposite_ascii_case(b);
++                    let next = self.nfa.follow_transition(prev, b);
++                    if next != NFA::FAIL {
++                        prev = next;
++                    } else {
++                        let next = self.nfa.alloc_state(depth)?;
+                         self.nfa.add_transition(prev, b, next)?;
++                        if self.builder.ascii_case_insensitive {
++                            let b = opposite_ascii_case(b);
++                            self.nfa.add_transition(prev, b, next)?;
++                        }
++                        prev = next;
+                     }
+-                    prev = next;
+                 }
+             }
+             // Once the pattern has been added, log the match in the final

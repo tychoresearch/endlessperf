@@ -1,0 +1,211 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..aa81989 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -57,6 +57,194 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++/* ========================================================================= */
++#if defined(__x86_64__) && defined(__AVX2__)
++#include <immintrin.h>
++
++/*
++ * Vectorized Adler-32 for large inputs (AVX2).
++ *
++ * The scalar loop is a serial dependency chain (s1 += b; s2 += s1), about
++ * five cycles per byte.  The vectorized form computes, for each 64-byte
++ * group g = [g0 .. g63] taken at the running position, the exact
++ * contributions of its bytes to both sums:
++ *
++ *     s2 += 64*s1 + sum_j (64-j)*g_j = 64*s1 + B + sum_j (63-j)*g_j
++ *     s1 += B,  B = g0 + g1 + ... + g63
++ *
++ * The weighted term sum_j (63-j)*g_j is computed with _mm256_maddubs_epi16
++ * (data bytes are unsigned, the position weights 63..0 fit signed bytes and
++ * the worst-case pair sum 255*63 + 255*62 = 32130 fits signed 16 bits)
++ * followed by _mm256_madd_epi16 against all-ones to widen the pair sums to
++ * 32-bit lanes; the byte sum B comes from _mm256_sad_epu8 (four 64-bit
++ * lanes of at most 2040 each).  Both are accumulated in vector registers
++ * across a chunk and folded once at the chunk end, with the s1/s2 coupling
++ * between groups carried by a shifted accumulator: adding "tot" into "pre"
++ * before each group makes "pre" hold the sum of the groups' prefix byte
++ * sums, which is exactly what the running s1 contributes.
++ *
++ * Chunks of at most 2048 bytes are folded with
++ *
++ *     s1 += TOT                    (chunk byte total)
++ *     s2 += W + 64*k*s1 + 64*PRE + TOT
++ *
++ * where k is the group count, s1 the value before the chunk, and W the
++ * weighted madd sum.  Bounds: s1 < 2^31 when the chunk starts (both sums
++ * are reduced mod BASE once they reach 2^31), so the s2 growth per chunk,
++ * about 64*32*2^31 < 2^42, stays far inside 64 bits; the vector lanes hold
++ * at most 32 group contributions of 32130 (epi32) or 2040 (epi64) each.
++ *
++ * To keep several memory read streams in flight (a single sequential stream
++ * cannot saturate DRAM bandwidth), long inputs are split into contiguous
++ * segments that are checksummed independently in an interleaved fashion and
++ * then combined with the standard Adler-32 combine formula.  All operations
++ * are exact, so the result is identical to the scalar implementation for
++ * any input, alignment, starting value and segmentation; the residues are
++ * used linearly, so an unreduced adler on entry yields the same result as
++ * the scalar code's final modulo.
++ */
++
++#define AVX2_CHUNK 2048u    /* bytes folded per chunk: 32 groups of 64 */
++#define AVX2_LIMIT (1UL << 31)
++#define AVX2_MAXSEG 4
++
++typedef struct {
++    unsigned long s1, s2;           /* running sums for this segment */
++    const unsigned char *p;         /* read cursor */
++    size_t len;                     /* bytes remaining */
++} adler32_seg;
++
++local uLong adler32_combine_(uLong adler1, uLong adler2, z_off64_t len2);
++
++/* process up to AVX2_CHUNK bytes of one segment, exact w.r.t. the sums */
++local void adler32_avx2_chunk(adler32_seg *sp) {
++    const __m256i zero = _mm256_setzero_si256();
++    const __m256i ones = _mm256_set1_epi16(1);
++    /* position weights within a 64-byte group: the first 32-byte vector
++       carries 63..32, the second carries 31..0 (falling across the whole
++       register, not per 128-bit lane) */
++    const __m256i whi = _mm256_setr_epi8(
++        63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48,
++        47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32);
++    const __m256i wlo = _mm256_setr_epi8(
++        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
++        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
++
++    unsigned long s1 = sp->s1, s2 = sp->s2;
++    const unsigned char *buf = sp->p;
++    size_t clen = sp->len > AVX2_CHUNK ? AVX2_CHUNK : sp->len;
++
++    __m256i aw0 = zero, aw1 = zero;     /* weighted group sums, epi32 */
++    __m256i tot = zero, pre = zero;     /* byte and prefix sums, epi64 */
++
++    size_t groups = clen >> 6;
++    for (size_t i = 0; i < groups; i++) {
++        __m256i v0 = _mm256_loadu_si256((const __m256i *)(buf));
++        __m256i v1 = _mm256_loadu_si256((const __m256i *)(buf + 32));
++        aw0 = _mm256_add_epi32(aw0, _mm256_madd_epi16(
++                  _mm256_maddubs_epi16(v0, whi), ones));
++        aw1 = _mm256_add_epi32(aw1, _mm256_madd_epi16(
++                  _mm256_maddubs_epi16(v1, wlo), ones));
++        pre = _mm256_add_epi64(pre, tot);   /* prefix sums before this group */
++        tot = _mm256_add_epi64(tot, _mm256_sad_epu8(v0, zero));
++        tot = _mm256_add_epi64(tot, _mm256_sad_epu8(v1, zero));
++        buf += 64;
++    }
++
++    /* fold the chunk into the segment sums */
++    __m256i t = _mm256_add_epi32(aw0, aw1);
++    t = _mm256_add_epi32(t, _mm256_permute2x128_si256(t, t, 1));
++    t = _mm256_hadd_epi32(t, t);
++    t = _mm256_hadd_epi32(t, t);
++    s2 += (unsigned long)(unsigned)_mm_cvtsi128_si32(
++              _mm256_castsi256_si128(t));
++    t = _mm256_add_epi64(tot, _mm256_permute2x128_si256(tot, tot, 1));
++    unsigned long tot_u =
++        (unsigned long)_mm_cvtsi128_si64(_mm256_castsi256_si128(t)) +
++        (unsigned long)_mm256_extract_epi64(t, 1);
++    t = _mm256_add_epi64(pre, _mm256_permute2x128_si256(pre, pre, 1));
++    unsigned long pre_u =
++        (unsigned long)_mm_cvtsi128_si64(_mm256_castsi256_si128(t)) +
++        (unsigned long)_mm256_extract_epi64(t, 1);
++    s2 += 64 * groups * s1 + 64 * pre_u + tot_u;
++    s1 += tot_u;
++
++    /* trailing 0..63 bytes of the chunk */
++    size_t tail = clen & 63;
++    while (tail) {
++        s1 += *buf++;
++        s2 += s1;
++        tail--;
++    }
++    if (s1 >= AVX2_LIMIT || s2 >= AVX2_LIMIT) {
++        s1 %= BASE;
++        s2 %= BASE;
++    }
++    sp->s1 = s1;
++    sp->s2 = s2;
++    sp->p = buf;
++    sp->len -= clen;
++}
++
++local uLong adler32_avx2(unsigned long s1, unsigned long s2,
++                         const unsigned char *buf, size_t len) {
++    adler32_seg seg[AVX2_MAXSEG];
++    /* split into contiguous segments (multiples of 64 bytes) so the
++       interleaved kernel keeps several read streams in flight, which a
++       single sequential stream cannot; only inputs well beyond L3 use
++       four streams, medium ones two */
++    unsigned nseg = 1;
++    if (len >= (768u << 10))
++        nseg = 4;
++    else if (len >= (192u << 10))
++        nseg = 2;
++
++    /* split into contiguous segments (multiples of 64 bytes) */
++    size_t each = (len / nseg) & ~(size_t)63;
++    size_t seglen[AVX2_MAXSEG];
++    const unsigned char *p = buf;
++    for (unsigned j = 0; j < nseg; j++) {
++        /* each segment is checksummed standalone (initial value 1); the
++           combine step below propagates the caller's (s1, s2) state */
++        seg[j].s1 = 1;
++        seg[j].s2 = 0;
++        seg[j].p = p;
++        seg[j].len = (j + 1 < nseg) ? each : len - each * (nseg - 1);
++        seglen[j] = seg[j].len;
++        p += seg[j].len;
++    }
++
++    /* interleave full chunks across the segments: several independent read
++       streams keep the memory system busy where one stream cannot */
++    for (;;) {
++        unsigned active = 0;
++        for (unsigned j = 0; j < nseg; j++)
++            if (seg[j].len >= AVX2_CHUNK) {
++                adler32_avx2_chunk(seg + j);
++                active = 1;
++            }
++        if (!active)
++            break;
++    }
++
++    /* finish the short remainders and combine the segment results; the
++       caller's state acts as the checksum of the empty prefix, so the
++       combine chain propagates it into the result */
++    unsigned long acc = s1 | (s2 << 16);
++    for (unsigned j = 0; j < nseg; j++) {
++        adler32_avx2_chunk(seg + j);
++        seg[j].s1 %= BASE;
++        seg[j].s2 %= BASE;
++        unsigned long packed = seg[j].s1 | (seg[j].s2 << 16);
++        acc = adler32_combine_(acc, packed, (z_off64_t)seglen[j]);
++    }
++    return acc;
++}
++
++/* shortest length for the vectorized path */
++#define AVX2_MIN 64
++#endif  /* __x86_64__ && __AVX2__ */
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -93,6 +281,11 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+         return adler | (sum2 << 16);
+     }
+ 
++#if defined(__x86_64__) && defined(__AVX2__)
++    if (len >= AVX2_MIN)
++        return adler32_avx2(adler, sum2, buf, (size_t)len);
++#endif
++
+     /* do length NMAX blocks -- requires just one modulo operation */
+     while (len >= NMAX) {
+         len -= NMAX;

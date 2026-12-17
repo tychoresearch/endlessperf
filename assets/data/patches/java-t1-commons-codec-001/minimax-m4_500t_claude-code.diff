@@ -1,0 +1,591 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..a8639d6 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -123,6 +123,30 @@ public class Base58 extends BaseNCodec {
+     };
+     // @formatter:on
+ 
++    /** Number of Base58 digits packed into one chunk: 58^5 = 656,356,768 fits in 30 bits. */
++    private static final int CHUNK_DIGITS = 5;
++
++    /** The value of a full chunk: 58^5. */
++    private static final long CHUNK_BASE = 58L * 58 * 58 * 58 * 58;
++
++    /** Mask selecting the 32 bits of one limb. */
++    private static final long LIMB_MASK = 0xFFFFFFFFL;
++
++    /** Chunk counts up to this are folded directly into limbs, larger inputs are converted by divide and conquer. */
++    private static final int DIRECT_CHUNK_LIMIT = 48;
++
++    /** Chunk counts up to this are the leaves of the divide and conquer conversion. */
++    private static final int LEAF_CHUNKS = 16;
++
++    /** Operands of up to this many limbs are multiplied with the schoolbook algorithm. */
++    private static final int KARATSUBA_THRESHOLD = 24;
++
++    /**
++     * The powers {@code (58^5)^(2^level)} as little-endian limbs, indexed by level, for the levels that have been computed so far. The array is never
++     * modified after it has been published, a larger one replaces it when a bigger input needs more levels.
++     */
++    private static volatile int[][] chunkPowers = { { (int) CHUNK_BASE } };
++
+     /**
+      * Creates a new Builder.
+      *
+@@ -179,6 +203,9 @@ public class Base58 extends BaseNCodec {
+         return calculateDecodeTable(table);
+     }
+ 
++    /** Digit lookup table of the fast decoder, or null when BigInteger arithmetic is required. */
++    private final byte[] digitTable;
++
+     /**
+      * Constructs a Base58 codec used for encoding and decoding.
+      */
+@@ -193,6 +220,29 @@ public class Base58 extends BaseNCodec {
+      */
+     public Base58(final Builder builder) {
+         super(builder);
++        this.digitTable = toDigitTable(decodeTable);
++    }
++
++    /**
++     * Derives the digit lookup table of the fast decoder from a decode table.
++     *
++     * @param decodeTable The configured decode table.
++     * @return A 256 entry table mapping every octet to its digit value or -1, or null if the decode table holds values that are not Base58 digits; those are
++     *         handled by the BigInteger based decoder.
++     */
++    private static byte[] toDigitTable(final byte[] decodeTable) {
++        if (decodeTable == null) {
++            return null;
++        }
++        final byte[] table = new byte[DECODING_TABLE_LENGTH];
++        for (int i = 0; i < DECODING_TABLE_LENGTH; i++) {
++            final int digit = i < decodeTable.length ? decodeTable[i] : -1;
++            if (digit < -1 || digit >= ENCODING_TABLE_LENGTH) {
++                return null;
++            }
++            table[i] = (byte) digit;
++        }
++        return table;
+     }
+ 
+     private void code(final byte[] array, final int offset, final int length, final Context context, final BiConsumer<byte[], Context> consumer) {
+@@ -217,39 +267,308 @@ public class Base58 extends BaseNCodec {
+     }
+ 
+     /**
+-     * Converts Base58 encoded data to binary.
++     * Folds the chunks {@code chunks[from..to)} (least significant chunk first) into the little-endian 32-bit limbs of {@code limbs}.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * The value of the chunks is built up most significant chunk first, multiplying the limbs by 58^5 and adding the next chunk. The limbs are split into two
++     * halves that are multiplied in the same loop: their carry chains are independent, which roughly doubles the throughput of the inner loop.
+      * </p>
+      *
+-     * @param base58 The Base58 encoded data.
+-     * @param context    The context for this decoding operation.
+-     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     * @param chunks The chunks, least significant chunk first.
++     * @param from   The index of the least significant chunk to fold.
++     * @param to     The index after the most significant chunk to fold.
++     * @param limbs  The limbs to fold into.
++     * @return The number of limbs in use.
+      */
+-    private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
+-        int leadingZeros = 0;
+-        final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
++    private static int accumulate(final int[] chunks, final int from, final int to, final int[] limbs) {
++        int length = 0;
++        for (int i = to - 1; i >= from; i--) {
++            long carry0 = chunks[i] & LIMB_MASK;
++            if (length == 0) {
++                limbs[0] = (int) carry0;
++                length = 1;
++                continue;
++            }
++            if (length == 1) {
++                // A single limb: multiply and add the chunk in one step.
++                final long t0 = (limbs[0] & LIMB_MASK) * CHUNK_BASE + carry0;
++                limbs[0] = (int) t0;
++                if (t0 >>> 32 != 0) {
++                    limbs[1] = (int) (t0 >>> 32);
++                    length = 2;
++                }
++                continue;
++            }
++            // Multiply the low half [0, half) and the high half [half, length) by 58^5 at the same time.
++            final int half = length >>> 1;
++            long carry1 = 0;
++            for (int j = 0; j < half; j++) {
++                final long t0 = (limbs[j] & LIMB_MASK) * CHUNK_BASE + carry0;
++                limbs[j] = (int) t0;
++                carry0 = t0 >>> 32;
++                final long t1 = (limbs[half + j] & LIMB_MASK) * CHUNK_BASE + carry1;
++                limbs[half + j] = (int) t1;
++                carry1 = t1 >>> 32;
++            }
++            for (int j = half << 1; j < length; j++) {
++                final long t1 = (limbs[j] & LIMB_MASK) * CHUNK_BASE + carry1;
++                limbs[j] = (int) t1;
++                carry1 = t1 >>> 32;
++            }
++            // The carry out of the low half is added at the bottom of the high half, whatever is left of it joins the new top limb.
++            for (int j = half; carry0 != 0 && j < length; j++) {
++                final long t0 = (limbs[j] & LIMB_MASK) + carry0;
++                limbs[j] = (int) t0;
++                carry0 = t0 >>> 32;
++            }
++            carry1 += carry0;
++            if (carry1 != 0) {
++                limbs[length++] = (int) carry1;
+             }
+-            leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
+-        for (int i = base58.length - 1; i >= leadingZeros; i--) {
+-            final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
+-                throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
++        return length;
++    }
++
++    /**
++     * Gets the powers {@code (58^5)^(2^level)} for every level needed to split the given number of chunks.
++     *
++     * @param chunkCount The number of chunks to convert.
++     * @return The powers, indexed by level.
++     */
++    private static int[][] chunkPowers(final int chunkCount) {
++        final int level = 30 - Integer.numberOfLeadingZeros(chunkCount);
++        final int[][] powers = chunkPowers;
++        if (level < powers.length) {
++            return powers;
++        }
++        final int[][] extended = Arrays.copyOf(powers, level + 1);
++        for (int i = powers.length; i <= level; i++) {
++            final int[] previous = extended[i - 1];
++            final int[] square = new int[2 * previous.length];
++            multiply(square, 0, previous, 0, previous.length, previous, 0, previous.length, new int[4 * previous.length + 128], 0);
++            extended[i] = trim(square);
++        }
++        chunkPowers = extended;
++        return extended;
++    }
++
++    /**
++     * Converts the chunks {@code chunks[from..to)} (least significant chunk first) to little-endian 32-bit limbs.
++     * <p>
++     * The chunks are split into a run of the largest power of two that fits into half of them and the rest. The run is converted the same way, the rest
++     * recursively, and the two are combined as {@code run + rest * (58^5)^(run length)} with a Karatsuba multiplication. This is much faster than folding
++     * the chunks one by one for large inputs.
++     * </p>
++     *
++     * @param chunks The chunks, least significant chunk first.
++     * @param from   The index of the least significant chunk to convert.
++     * @param to     The index after the most significant chunk to convert.
++     * @param powers The powers of 58^5, indexed by level.
++     * @param work   Scratch space for the multiplications.
++     * @return The limbs of the value, without leading zero limbs.
++     */
++    private static int[] convert(final int[] chunks, final int from, final int to, final int[][] powers, final int[] work) {
++        final int size = to - from;
++        if (size <= LEAF_CHUNKS) {
++            final int[] limbs = new int[(int) (size * 586L / 640) + 2];
++            final int length = accumulate(chunks, from, to, limbs);
++            return length == limbs.length ? limbs : Arrays.copyOf(limbs, length);
++        }
++        final int level = 30 - Integer.numberOfLeadingZeros(size);
++        final int middle = from + (1 << level);
++        final int[] low = convert(chunks, from, middle, powers, work);
++        final int[] high = convert(chunks, middle, to, powers, work);
++        final int[] power = powers[level];
++        final int[] product = new int[high.length + power.length];
++        multiply(product, 0, high, 0, high.length, power, 0, power.length, work, 0);
++        long carry = 0;
++        for (int i = 0; i < low.length; i++) {
++            final long t = (product[i] & LIMB_MASK) + (low[i] & LIMB_MASK) + carry;
++            product[i] = (int) t;
++            carry = t >>> 32;
++        }
++        for (int i = low.length; carry != 0; i++) {
++            final long t = (product[i] & LIMB_MASK) + carry;
++            product[i] = (int) t;
++            carry = t >>> 32;
++        }
++        return trim(product);
++    }
++
++    /**
++     * Multiplies two numbers given as ranges of little-endian limbs, using Karatsuba's algorithm for large operands.
++     * <p>
++     * The product is accumulated into {@code product[productOffset..productOffset + aLength + bLength)}, which must be zero. The scratch space
++     * {@code work[workOffset..)} must hold {@code 8 * aLength + 128} limbs.
++     * </p>
++     *
++     * @param product       The limbs to accumulate the product into.
++     * @param productOffset The index of the least significant limb of the product.
++     * @param a             The limbs of the first factor.
++     * @param aOffset       The index of the least significant limb of the first factor.
++     * @param aLength       The number of limbs of the first factor.
++     * @param b             The limbs of the second factor.
++     * @param bOffset       The index of the least significant limb of the second factor.
++     * @param bLength       The number of limbs of the second factor.
++     * @param work          The scratch space.
++     * @param workOffset    The index of the first limb of the scratch space.
++     */
++    private static void multiply(final int[] product, final int productOffset, final int[] a, final int aOffset, final int aLength, final int[] b, final int bOffset,
++            final int bLength, final int[] work, final int workOffset) {
++        if (aLength < bLength) {
++            multiply(product, productOffset, b, bOffset, bLength, a, aOffset, aLength, work, workOffset);
++            return;
++        }
++        if (bLength == 0) {
++            return;
++        }
++        if (aLength <= KARATSUBA_THRESHOLD || bLength <= KARATSUBA_THRESHOLD || aLength > 2 * bLength) {
++            multiplySchoolbook(product, productOffset, a, aOffset, aLength, b, bOffset, bLength);
++            return;
++        }
++        if (aLength > bLength) {
++            // Split the longer factor: a * b = a0 * b + a1 * b * B^bLength. The second product is computed in the scratch space and then added.
++            multiply(product, productOffset, a, aOffset, bLength, b, bOffset, bLength, work, workOffset);
++            Arrays.fill(work, workOffset, workOffset + aLength, 0);
++            multiply(work, workOffset, a, aOffset + bLength, aLength - bLength, b, bOffset, bLength, work, workOffset + aLength);
++            add(product, productOffset + bLength, work, workOffset, aLength);
++            return;
++        }
++        final int half = aLength >>> 1;
++        final int highLength = aLength - half;
++        // (a0 + a1 * B^half) * (b0 + b1 * B^half) = a0 * b0 + ((a0 + a1) * (b0 + b1) - a0 * b0 - a1 * b1) * B^half + a1 * b1 * B^(2 * half)
++        multiply(product, productOffset, a, aOffset, half, b, bOffset, half, work, workOffset);
++        multiply(product, productOffset + 2 * half, a, aOffset + half, highLength, b, bOffset + half, highLength, work, workOffset);
++        final int sumA = workOffset;
++        final int sumB = workOffset + highLength + 1;
++        final int middle = workOffset + 2 * highLength + 2;
++        long carry = 0;
++        for (int i = 0; i < half; i++) {
++            final long t = (a[aOffset + i] & LIMB_MASK) + (a[aOffset + half + i] & LIMB_MASK) + carry;
++            work[sumA + i] = (int) t;
++            carry = t >>> 32;
++        }
++        for (int i = half; i < highLength; i++) {
++            final long t = (a[aOffset + half + i] & LIMB_MASK) + carry;
++            work[sumA + i] = (int) t;
++            carry = t >>> 32;
++        }
++        work[sumA + highLength] = (int) carry;
++        carry = 0;
++        for (int i = 0; i < half; i++) {
++            final long t = (b[bOffset + i] & LIMB_MASK) + (b[bOffset + half + i] & LIMB_MASK) + carry;
++            work[sumB + i] = (int) t;
++            carry = t >>> 32;
++        }
++        for (int i = half; i < highLength; i++) {
++            final long t = (b[bOffset + half + i] & LIMB_MASK) + carry;
++            work[sumB + i] = (int) t;
++            carry = t >>> 32;
++        }
++        work[sumB + highLength] = (int) carry;
++        Arrays.fill(work, middle, middle + 2 * highLength + 2, 0);
++        multiply(work, middle, work, sumA, highLength + 1, work, sumB, highLength + 1, work, middle + 2 * highLength + 2);
++        long borrow = 0;
++        for (int i = 0; i < 2 * half; i++) {
++            final long t = (work[middle + i] & LIMB_MASK) - (product[productOffset + i] & LIMB_MASK) - borrow;
++            work[middle + i] = (int) t;
++            borrow = t >>> 63;
++        }
++        for (int i = 2 * half; borrow != 0 && i < 2 * highLength + 2; i++) {
++            final long t = (work[middle + i] & LIMB_MASK) - borrow;
++            work[middle + i] = (int) t;
++            borrow = t >>> 63;
++        }
++        borrow = 0;
++        for (int i = 0; i < 2 * highLength; i++) {
++            final long t = (work[middle + i] & LIMB_MASK) - (product[productOffset + 2 * half + i] & LIMB_MASK) - borrow;
++            work[middle + i] = (int) t;
++            borrow = t >>> 63;
++        }
++        for (int i = 2 * highLength; borrow != 0 && i < 2 * highLength + 2; i++) {
++            final long t = (work[middle + i] & LIMB_MASK) - borrow;
++            work[middle + i] = (int) t;
++            borrow = t >>> 63;
++        }
++        carry = 0;
++        for (int i = 0; i < 2 * highLength + 2; i++) {
++            final long t = (product[productOffset + half + i] & LIMB_MASK) + (work[middle + i] & LIMB_MASK) + carry;
++            product[productOffset + half + i] = (int) t;
++            carry = t >>> 32;
++        }
++        for (int i = half + 2 * highLength + 2; carry != 0; i++) {
++            final long t = (product[productOffset + i] & LIMB_MASK) + carry;
++            product[productOffset + i] = (int) t;
++            carry = t >>> 32;
++        }
++    }
++
++    /**
++     * Multiplies two numbers with the schoolbook algorithm, one row per limb of the shorter factor.
++     *
++     * @param product       The limbs to accumulate the product into, which must be zero.
++     * @param productOffset The index of the least significant limb of the product.
++     * @param a             The limbs of the first factor.
++     * @param aOffset       The index of the least significant limb of the first factor.
++     * @param aLength       The number of limbs of the first factor.
++     * @param b             The limbs of the second factor.
++     * @param bOffset       The index of the least significant limb of the second factor.
++     * @param bLength       The number of limbs of the second factor, at most {@code aLength}.
++     */
++    private static void multiplySchoolbook(final int[] product, final int productOffset, final int[] a, final int aOffset, final int aLength, final int[] b,
++            final int bOffset, final int bLength) {
++        for (int i = 0; i < bLength; i++) {
++            final long bi = b[bOffset + i] & LIMB_MASK;
++            long carry = 0;
++            for (int j = 0; j < aLength; j++) {
++                final long t = bi * (a[aOffset + j] & LIMB_MASK) + (product[productOffset + i + j] & LIMB_MASK) + carry;
++                product[productOffset + i + j] = (int) t;
++                carry = t >>> 32;
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
++            product[productOffset + i + aLength] = (int) carry;
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
++    }
++
++    /**
++     * Adds {@code addend[addendOffset..addendOffset + length)} to {@code sum} at the given limb offset.
++     */
++    private static void add(final int[] sum, final int sumOffset, final int[] addend, final int addendOffset, final int length) {
++        long carry = 0;
++        for (int i = 0; i < length; i++) {
++            final long t = (sum[sumOffset + i] & LIMB_MASK) + (addend[addendOffset + i] & LIMB_MASK) + carry;
++            sum[sumOffset + i] = (int) t;
++            carry = t >>> 32;
++        }
++        for (int i = sumOffset + length; carry != 0; i++) {
++            final long t = (sum[i] & LIMB_MASK) + carry;
++            sum[i] = (int) t;
++            carry = t >>> 32;
++        }
++    }
++
++    /**
++     * Removes the leading zero limbs of a number.
++     */
++    private static int[] trim(final int[] limbs) {
++        int length = limbs.length;
++        while (length > 0 && limbs[length - 1] == 0) {
++            length--;
++        }
++        return length == limbs.length ? limbs : Arrays.copyOf(limbs, length);
++    }
++
++    /**
++     * Converts Base58 encoded data to binary.
++     * <p>
++     * The digits are packed into chunks of five (58^5 fits in 30 bits) and the chunks are then folded into a little-endian array of 32-bit limbs, which is
++     * finally written out as big-endian bytes. Leading characters that match the first Base58 alphabet entry represent leading zero bytes in the binary
++     * data.
++     * </p>     *
++     * @param base58 The Base58 encoded data.
++     * @param context    The context for this decoding operation.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private void convertFromBase58(final byte[] base58, final Context context) {
++        final byte[] result = decode(base58, 0, base58.length);
+         final byte[] buffer = ensureBufferSize(result.length, context);
+         System.arraycopy(result, 0, buffer, context.pos, result.length);
+         context.pos += result.length;
+@@ -278,6 +597,20 @@ public class Base58 extends BaseNCodec {
+         return buffer;
+     }
+ 
++    /**
++     * Decodes the given Base58 encoded data.
++     *
++     * @param array The byte array containing Base58 encoded data.
++     * @return A byte array containing binary data.
++     */
++    @Override
++    public byte[] decode(final byte[] array) {
++        if (BinaryCodec.isEmpty(array)) {
++            return array;
++        }
++        return decode(array, 0, array.length);
++    }
++
+     /**
+      * Decodes the given Base58 encoded data.
+      * <p>
+@@ -294,6 +627,83 @@ public class Base58 extends BaseNCodec {
+         code(array, offset, length, context, this::convertFromBase58);
+     }
+ 
++    /**
++     * Decodes a range of Base58 encoded data.
++     *
++     * @param src    The byte array containing Base58 encoded data.
++     * @param offset The offset in the array to start from.
++     * @param length The number of bytes to decode.
++     * @return A byte array containing binary data.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private byte[] decode(final byte[] src, final int offset, final int length) {
++        final byte[] table = digitTable;
++        if (table == null) {
++            return decodeWithBigInteger(src, offset, length);
++        }
++        final int zero = encodeTable[0] & 0xff;
++        final int end = offset + length;
++        int start = offset;
++        while (start < end && (src[start] & 0xff) == zero) {
++            start++;
++        }
++        final int leadingZeros = start - offset;
++        final int digitCount = end - start;
++        if (digitCount == 0) {
++            return new byte[leadingZeros];
++        }
++        final int chunkCount = (digitCount + CHUNK_DIGITS - 1) / CHUNK_DIGITS;
++        final int[] chunks = new int[chunkCount];
++        parseChunks(src, start, end, table, chunks);
++        final int[] limbs;
++        final int limbCount;
++        if (chunkCount <= DIRECT_CHUNK_LIMIT) {
++            limbs = new int[(int) (digitCount * 586L / 3200) + 3];
++            limbCount = accumulate(chunks, 0, chunkCount, limbs);
++        } else {
++            final int[][] powers = chunkPowers(chunkCount);
++            final int maxLength = powers[powers.length - 1].length;
++            limbs = convert(chunks, 0, chunkCount, powers, new int[8 * maxLength + 128]);
++            limbCount = limbs.length;
++        }
++        return limbCount == 0 ? new byte[leadingZeros] : toBytes(limbs, limbCount, leadingZeros);
++    }
++
++    /**
++     * Decodes a range of Base58 encoded data with BigInteger arithmetic. Used for decode tables that are not plain Base58 digit tables.
++     *
++     * @param src    The byte array containing Base58 encoded data.
++     * @param offset The offset in the array to start from.
++     * @param length The number of bytes to decode.
++     * @return A byte array containing binary data.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private byte[] decodeWithBigInteger(final byte[] src, final int offset, final int length) {
++        BigInteger value = BigInteger.ZERO;
++        int leadingZeros = 0;
++        final int zero = encodeTable[0] & 0xff;
++        final int end = offset + length;
++        int start = offset;
++        while (start < end && (src[start] & 0xff) == zero) {
++            leadingZeros++;
++            start++;
++        }
++        BigInteger power = BigInteger.ONE;
++        for (int i = end - 1; i >= start; i--) {
++            final int b = src[i] & 0xff;
++            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
++            if (digit < 0) {
++                throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
++            }
++            value = value.add(BigInteger.valueOf(digit).multiply(power));
++            power = power.multiply(BASE);
++        }
++        final byte[] decoded = toUnsignedBytes(value);
++        final byte[] result = new byte[leadingZeros + decoded.length];
++        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
++        return result;
++    }
++
+     /**
+      * Encodes the given binary data as Base58.
+      * <p>
+@@ -353,4 +763,76 @@ public class Base58 extends BaseNCodec {
+         final int octet = value & 0xff;
+         return octet < decodeTable.length && decodeTable[octet] != -1;
+     }
++
++    /**
++     * Packs the Base58 digits of {@code src[start..end)} into chunks of five digits, least significant chunk first.
++     *
++     * @param src    The byte array containing Base58 encoded data.
++     * @param start  The index of the first digit.
++     * @param end    The index after the last digit.
++     * @param table  The digit lookup table.
++     * @param chunks The chunks to fill, least significant chunk first.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private static void parseChunks(final byte[] src, final int start, final int end, final byte[] table, final int[] chunks) {
++        int pos = start;
++        int index = chunks.length - 1;
++        int chunk = 0;
++        int digits = (end - start) % CHUNK_DIGITS;
++        if (digits == 0) {
++            digits = CHUNK_DIGITS;
++        }
++        int check = 0;
++        while (digits-- > 0) {
++            final int digit = table[src[pos++] & 0xff];
++            check |= digit;
++            chunk = chunk * 58 + digit;
++        }
++        chunks[index--] = chunk;
++        while (pos < end) {
++            final int d4 = table[src[pos] & 0xff];
++            final int d3 = table[src[pos + 1] & 0xff];
++            final int d2 = table[src[pos + 2] & 0xff];
++            final int d1 = table[src[pos + 3] & 0xff];
++            final int d0 = table[src[pos + 4] & 0xff];
++            check |= d4 | d3 | d2 | d1 | d0;
++            chunks[index--] = (d4 * 58 + d3) * 195112 + (d2 * 58 + d1) * 58 + d0;
++            pos += CHUNK_DIGITS;
++        }
++        if (check < 0) {
++            // Report the invalid character closest to the end of the data.
++            for (int i = end - 1; i >= start; i--) {
++                if (table[src[i] & 0xff] < 0) {
++                    throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", src[i] & 0xff));
++                }
++            }
++        }
++    }
++
++    /**
++     * Writes little-endian limbs as big-endian bytes behind {@code leadingZeros} zero bytes.
++     *
++     * @param limbs        The limbs, least significant limb first.
++     * @param limbCount    The number of limbs in use.
++     * @param leadingZeros The number of leading zero bytes.
++     * @return The binary data.
++     */
++    private static byte[] toBytes(final int[] limbs, final int limbCount, final int leadingZeros) {
++        final int top = limbs[limbCount - 1];
++        final int topBytes = (39 - Integer.numberOfLeadingZeros(top)) >>> 3;
++        final byte[] out = new byte[leadingZeros + (limbCount - 1) * 4 + topBytes];
++        int pos = out.length - 1;
++        for (int i = 0; i < limbCount - 1; i++) {
++            final int limb = limbs[i];
++            out[pos] = (byte) limb;
++            out[pos - 1] = (byte) (limb >>> 8);
++            out[pos - 2] = (byte) (limb >>> 16);
++            out[pos - 3] = (byte) (limb >>> 24);
++            pos -= 4;
++        }
++        for (int shift = 0; shift < topBytes; shift++) {
++            out[pos - shift] = (byte) (top >>> (shift << 3));
++        }
++        return out;
++    }
+ }

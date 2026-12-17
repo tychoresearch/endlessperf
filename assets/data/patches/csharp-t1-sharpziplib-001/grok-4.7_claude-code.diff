@@ -1,0 +1,2443 @@
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs b/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
+index 16cfda0..da81074 100644
+--- a/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
++++ b/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
+@@ -103,6 +103,8 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 			0XBCB4666D, 0XB8757BDA, 0XB5365D03, 0XB1F740B4
+ 		};
+ 
++		private static readonly uint[] sliceTable = CrcHw.BuildNormalSlices(crcTable);
++
+ 		/// <summary>
+ 		/// The CRC data checksum so far.
+ 		/// </summary>
+@@ -177,11 +179,13 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 		/// </param>
+ 		public void Update(ArraySegment<byte> segment)
+ 		{
+-			var count = segment.Count;
+-			var offset = segment.Offset;
++			int count = segment.Count;
++			if (count <= 0)
++			{
++				return;
++			}
+ 
+-			while (--count >= 0)
+-				Update(segment.Array[offset++]);
++			checkValue = CrcHw.AppendNormal(checkValue, segment.Array, segment.Offset, count, crcTable, sliceTable);
+ 		}
+ 	}
+ }
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs b/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
+index 9b8ab4b..f50da7c 100644
+--- a/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
++++ b/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
+@@ -91,6 +91,8 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 			0x2D02EF8D
+ 		};
+ 
++		private static readonly uint[] sliceTable = CrcHw.BuildReflectedSlices(crcTable);
++
+ 		/// <summary>
+ 		/// The CRC data checksum so far.
+ 		/// </summary>
+@@ -166,11 +168,13 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 		/// </param>
+ 		public void Update(ArraySegment<byte> segment)
+ 		{
+-			var count = segment.Count;
+-			var offset = segment.Offset;
++			int count = segment.Count;
++			if (count <= 0)
++			{
++				return;
++			}
+ 
+-			while (--count >= 0)
+-				Update(segment.Array[offset++]);
++			checkValue = CrcHw.AppendReflected(checkValue, segment.Array, segment.Offset, count, crcTable, sliceTable);
+ 		}
+ 	}
+ }
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/CrcHw.cs b/src/ICSharpCode.SharpZipLib/Checksum/CrcHw.cs
+new file mode 100644
+index 0000000..c26b6b9
+--- /dev/null
++++ b/src/ICSharpCode.SharpZipLib/Checksum/CrcHw.cs
+@@ -0,0 +1,818 @@
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.Reflection;
++using System.Reflection.Emit;
++
++namespace ICSharpCode.SharpZipLib.Checksum
++{
++	/// <summary>
++	/// Bulk update for the CRC-32 and BZip2 CRC.
++	/// Buffers that are large enough are folded with carryless multiplication when the
++	/// process can emit and run that code; every other buffer uses slicing-by-16.
++	/// The running value is the raw register (before the final xor / complement).
++	/// </summary>
++	internal static partial class CrcHw
++	{
++		internal delegate uint Bulk(byte[] data, int offset, int blocks, uint crc);
++
++		// Below this, slicing-by-16 is as fast or faster than the fold's final reduction.
++		// Measured on the fold: 64-byte chunks still lose to slicing; 128-byte chunks win.
++		const int HwThreshold = 128;
++
++		internal static Bulk Reflected;
++		internal static Bulk Normal;
++
++		static readonly OpCode[] One = new OpCode[256];
++		static readonly OpCode[] Two = new OpCode[256];
++		static bool opcodesReady;
++
++		// DynamicMethod / ILGenerator are not part of the netstandard2.0 reference
++		// surface. They are resolved when the process actually has them.
++		static bool emitBound;
++		static ConstructorInfo dynamicMethodCtor;
++		static MethodInfo getIlGenerator;
++		static MethodInfo defineLabel;
++		static MethodInfo markLabel;
++		static MethodInfo declareLocal;
++		static MethodInfo createDelegate;
++		static MethodInfo emitOp;
++		static MethodInfo emitInt;
++		static MethodInfo emitShort;
++		static MethodInfo emitLong;
++		static MethodInfo emitLocal;
++		static MethodInfo emitLabel;
++		static MethodInfo emitCall;
++
++		static readonly Dictionary<string, Type> TypeCache = new Dictionary<string, Type>();
++		static readonly Dictionary<string, MethodInfo> MethodCache = new Dictionary<string, MethodInfo>();
++
++		static CrcHw()
++		{
++			try
++			{
++				if (!IsSupported("System.Runtime.Intrinsics.X86.Pclmulqdq") ||
++					!IsSupported("System.Runtime.Intrinsics.X86.Sse2"))
++				{
++					return;
++				}
++
++				InitOpcodes();
++				var reflected = Create("Crc32Bulk", ReflectedIl);
++				if (SelfCheck(reflected, true))
++				{
++					Reflected = reflected;
++				}
++
++				if (IsSupported("System.Runtime.Intrinsics.X86.Ssse3"))
++				{
++					var normal = Create("BZip2CrcBulk", NormalIl);
++					if (SelfCheck(normal, false))
++					{
++						Normal = normal;
++					}
++				}
++			}
++			catch (Exception)
++			{
++				Reflected = null;
++				Normal = null;
++			}
++		}
++
++		internal static uint AppendReflected(uint crc, byte[] data, int offset, int count, uint[] table, uint[] slice)
++		{
++			var hw = Reflected;
++			if (hw != null && count >= HwThreshold)
++			{
++				int blocks = count & ~15;
++				crc = hw(data, offset, blocks, crc);
++				offset += blocks;
++				count -= blocks;
++				for (int i = 0; i < count; i++)
++				{
++					crc = table[(crc ^ data[offset + i]) & 0xFF] ^ (crc >> 8);
++				}
++
++				return crc;
++			}
++
++			return SliceReflected(crc, data, offset, count, table, slice);
++		}
++
++		internal static uint AppendNormal(uint crc, byte[] data, int offset, int count, uint[] table, uint[] slice)
++		{
++			var hw = Normal;
++			if (hw != null && count >= HwThreshold)
++			{
++				int blocks = count & ~15;
++				crc = hw(data, offset, blocks, crc);
++				offset += blocks;
++				count -= blocks;
++				for (int i = 0; i < count; i++)
++				{
++					crc = table[((crc >> 24) ^ data[offset + i]) & 0xFF] ^ (crc << 8);
++				}
++
++				return crc;
++			}
++
++			return SliceNormal(crc, data, offset, count, table, slice);
++		}
++
++		internal static uint[] BuildReflectedSlices(uint[] table)
++		{
++			var slice = new uint[16 * 256];
++			Array.Copy(table, slice, 256);
++			for (int n = 1; n < 16; n++)
++			{
++				int prevBase = (n - 1) * 256;
++				int baseIndex = n * 256;
++				for (int i = 0; i < 256; i++)
++				{
++					uint prev = slice[prevBase + i];
++					slice[baseIndex + i] = (prev >> 8) ^ table[prev & 0xFF];
++				}
++			}
++
++			return slice;
++		}
++
++		internal static uint[] BuildNormalSlices(uint[] table)
++		{
++			var slice = new uint[16 * 256];
++			Array.Copy(table, slice, 256);
++			for (int n = 1; n < 16; n++)
++			{
++				int prevBase = (n - 1) * 256;
++				int baseIndex = n * 256;
++				for (int i = 0; i < 256; i++)
++				{
++					uint prev = slice[prevBase + i];
++					slice[baseIndex + i] = (prev << 8) ^ table[prev >> 24];
++				}
++			}
++
++			return slice;
++		}
++
++		static uint SliceReflected(uint crc, byte[] data, int offset, int count, uint[] table, uint[] slice)
++		{
++			int i = offset;
++			int end = offset + (count & ~15);
++			while (i < end)
++			{
++				uint one = (uint)data[i] | ((uint)data[i + 1] << 8) | ((uint)data[i + 2] << 16) | ((uint)data[i + 3] << 24);
++				uint two = (uint)data[i + 4] | ((uint)data[i + 5] << 8) | ((uint)data[i + 6] << 16) | ((uint)data[i + 7] << 24);
++				uint three = (uint)data[i + 8] | ((uint)data[i + 9] << 8) | ((uint)data[i + 10] << 16) | ((uint)data[i + 11] << 24);
++				uint four = (uint)data[i + 12] | ((uint)data[i + 13] << 8) | ((uint)data[i + 14] << 16) | ((uint)data[i + 15] << 24);
++				one ^= crc;
++				crc = slice[(15 * 256) + (one & 0xFF)]
++					^ slice[(14 * 256) + ((one >> 8) & 0xFF)]
++					^ slice[(13 * 256) + ((one >> 16) & 0xFF)]
++					^ slice[(12 * 256) + (one >> 24)]
++					^ slice[(11 * 256) + (two & 0xFF)]
++					^ slice[(10 * 256) + ((two >> 8) & 0xFF)]
++					^ slice[(9 * 256) + ((two >> 16) & 0xFF)]
++					^ slice[(8 * 256) + (two >> 24)]
++					^ slice[(7 * 256) + (three & 0xFF)]
++					^ slice[(6 * 256) + ((three >> 8) & 0xFF)]
++					^ slice[(5 * 256) + ((three >> 16) & 0xFF)]
++					^ slice[(4 * 256) + (three >> 24)]
++					^ slice[(3 * 256) + (four & 0xFF)]
++					^ slice[(2 * 256) + ((four >> 8) & 0xFF)]
++					^ slice[(1 * 256) + ((four >> 16) & 0xFF)]
++					^ slice[four >> 24];
++				i += 16;
++			}
++
++			int tail = offset + count;
++			for (; i < tail; i++)
++			{
++				crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
++			}
++
++			return crc;
++		}
++
++		static uint SliceNormal(uint crc, byte[] data, int offset, int count, uint[] table, uint[] slice)
++		{
++			int i = offset;
++			int end = offset + (count & ~15);
++			while (i < end)
++			{
++				uint w0 = ((uint)data[i] << 24) | ((uint)data[i + 1] << 16) | ((uint)data[i + 2] << 8) | data[i + 3];
++				uint w1 = ((uint)data[i + 4] << 24) | ((uint)data[i + 5] << 16) | ((uint)data[i + 6] << 8) | data[i + 7];
++				uint w2 = ((uint)data[i + 8] << 24) | ((uint)data[i + 9] << 16) | ((uint)data[i + 10] << 8) | data[i + 11];
++				uint w3 = ((uint)data[i + 12] << 24) | ((uint)data[i + 13] << 16) | ((uint)data[i + 14] << 8) | data[i + 15];
++				w0 ^= crc;
++				crc = slice[(15 * 256) + (w0 >> 24)]
++					^ slice[(14 * 256) + ((w0 >> 16) & 0xFF)]
++					^ slice[(13 * 256) + ((w0 >> 8) & 0xFF)]
++					^ slice[(12 * 256) + (w0 & 0xFF)]
++					^ slice[(11 * 256) + (w1 >> 24)]
++					^ slice[(10 * 256) + ((w1 >> 16) & 0xFF)]
++					^ slice[(9 * 256) + ((w1 >> 8) & 0xFF)]
++					^ slice[(8 * 256) + (w1 & 0xFF)]
++					^ slice[(7 * 256) + (w2 >> 24)]
++					^ slice[(6 * 256) + ((w2 >> 16) & 0xFF)]
++					^ slice[(5 * 256) + ((w2 >> 8) & 0xFF)]
++					^ slice[(4 * 256) + (w2 & 0xFF)]
++					^ slice[(3 * 256) + (w3 >> 24)]
++					^ slice[(2 * 256) + ((w3 >> 16) & 0xFF)]
++					^ slice[(1 * 256) + ((w3 >> 8) & 0xFF)]
++					^ slice[w3 & 0xFF];
++				i += 16;
++			}
++
++			int tail = offset + count;
++			for (; i < tail; i++)
++			{
++				crc = table[((crc >> 24) ^ data[i]) & 0xFF] ^ (crc << 8);
++			}
++
++			return crc;
++		}
++
++		static bool IsSupported(string typeName)
++		{
++			var type = FindType(typeName);
++			if (type == null)
++			{
++				return false;
++			}
++
++			var property = type.GetProperty("IsSupported", BindingFlags.Public | BindingFlags.Static);
++			return property != null && property.GetValue(null) is bool ok && ok;
++		}
++
++		static bool SelfCheck(Bulk fn, bool reflected)
++		{
++			var data = new byte[400];
++			for (int i = 0; i < data.Length; i++)
++			{
++				data[i] = (byte)(i * 17 + 3);
++			}
++
++			var table = reflected ? MakeReflectedTable() : MakeNormalTable();
++			uint[] inits = { 0u, 0xFFFFFFFFu, 0x89ABCDEFu };
++			int[] offs = { 0, 1, 5 };
++			int[] lens = { 16, 31, 64, 80, 200 };
++			foreach (uint init in inits)
++			{
++				foreach (int off in offs)
++				{
++					foreach (int len in lens)
++					{
++						uint got = Feed(fn, reflected, table, data, off, len, init);
++						uint expect = Byte(reflected, table, data, off, len, init);
++						if (got != expect)
++						{
++							return false;
++						}
++					}
++				}
++			}
++
++			// Streaming: several updates must match one update.
++			uint a = 0xFFFFFFFFu;
++			uint b = 0xFFFFFFFFu;
++			int[] chunks = { 7, 1, 64, 15, 128, 3, 90 };
++			int pos = 0;
++			foreach (int n in chunks)
++			{
++				a = Feed(fn, reflected, table, data, pos, n, a);
++				b = Byte(reflected, table, data, pos, n, b);
++				pos += n;
++			}
++
++			return a == b;
++		}
++
++		static uint Feed(Bulk fn, bool reflected, uint[] table, byte[] data, int offset, int count, uint crc)
++		{
++			int blocks = count & ~15;
++			if (blocks >= 16)
++			{
++				crc = fn(data, offset, blocks, crc);
++				offset += blocks;
++				count -= blocks;
++			}
++
++			int end = offset + count;
++			for (int i = offset; i < end; i++)
++			{
++				crc = reflected
++					? table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8)
++					: table[((crc >> 24) ^ data[i]) & 0xFF] ^ (crc << 8);
++			}
++
++			return crc;
++		}
++
++		static uint Byte(bool reflected, uint[] table, byte[] data, int offset, int count, uint crc)
++		{
++			int end = offset + count;
++			for (int i = offset; i < end; i++)
++			{
++				crc = reflected
++					? table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8)
++					: table[((crc >> 24) ^ data[i]) & 0xFF] ^ (crc << 8);
++			}
++
++			return crc;
++		}
++
++		static uint[] MakeReflectedTable()
++		{
++			var table = new uint[256];
++			for (uint i = 0; i < 256; i++)
++			{
++				uint c = i;
++				for (int j = 0; j < 8; j++)
++				{
++					c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320u : c >> 1;
++				}
++
++				table[i] = c;
++			}
++
++			return table;
++		}
++
++		static uint[] MakeNormalTable()
++		{
++			var table = new uint[256];
++			for (uint i = 0; i < 256; i++)
++			{
++				uint c = i << 24;
++				for (int j = 0; j < 8; j++)
++				{
++					c = (c & 0x80000000) != 0 ? (c << 1) ^ 0x04C11DB7u : c << 1;
++				}
++
++				table[i] = c;
++			}
++
++			return table;
++		}
++
++		static void InitOpcodes()
++		{
++			if (opcodesReady)
++			{
++				return;
++			}
++
++			foreach (var field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
++			{
++				if (field.FieldType != typeof(OpCode))
++				{
++					continue;
++				}
++
++				var op = (OpCode)field.GetValue(null);
++				int value = (ushort)op.Value;
++				if (value < 0x100)
++				{
++					One[value] = op;
++				}
++				else if ((value & 0xFF00) == 0xFE00)
++				{
++					Two[value & 0xFF] = op;
++				}
++			}
++
++			opcodesReady = true;
++		}
++
++		static OpCode OpOf(int value)
++		{
++			if ((value & 0xFF00) == 0xFE00)
++			{
++				return Two[value & 0xFF];
++			}
++
++			return One[value & 0xFF];
++		}
++
++		static bool EnsureEmit()
++		{
++			if (emitBound)
++			{
++				return dynamicMethodCtor != null;
++			}
++
++			emitBound = true;
++			var dynamicMethod = FindEmitType("DynamicMethod", "System.Reflection.Emit.Lightweight");
++			var generator = FindEmitType("ILGenerator", "System.Reflection.Emit.ILGeneration");
++			if (dynamicMethod == null || generator == null)
++			{
++				return false;
++			}
++
++			dynamicMethodCtor = dynamicMethod.GetConstructor(new[] { typeof(string), typeof(Type), typeof(Type[]), typeof(Module), typeof(bool) });
++			getIlGenerator = dynamicMethod.GetMethod("GetILGenerator", Type.EmptyTypes);
++			defineLabel = generator.GetMethod("DefineLabel", Type.EmptyTypes);
++			declareLocal = generator.GetMethod("DeclareLocal", new[] { typeof(Type) });
++			createDelegate = dynamicMethod.GetMethod("CreateDelegate", new[] { typeof(Type) });
++			if (dynamicMethodCtor == null || getIlGenerator == null || defineLabel == null || declareLocal == null || createDelegate == null)
++			{
++				return false;
++			}
++
++			markLabel = generator.GetMethod("MarkLabel", new[] { defineLabel.ReturnType });
++			emitOp = generator.GetMethod("Emit", new[] { typeof(OpCode) });
++			emitInt = generator.GetMethod("Emit", new[] { typeof(OpCode), typeof(int) });
++			emitShort = generator.GetMethod("Emit", new[] { typeof(OpCode), typeof(short) });
++			emitLong = generator.GetMethod("Emit", new[] { typeof(OpCode), typeof(long) });
++			emitLocal = generator.GetMethod("Emit", new[] { typeof(OpCode), declareLocal.ReturnType });
++			emitLabel = generator.GetMethod("Emit", new[] { typeof(OpCode), defineLabel.ReturnType });
++			emitCall = generator.GetMethod("Emit", new[] { typeof(OpCode), typeof(MethodInfo) });
++			if (markLabel == null || emitOp == null || emitInt == null || emitShort == null || emitLong == null || emitLocal == null || emitLabel == null || emitCall == null)
++			{
++				dynamicMethodCtor = null;
++				return false;
++			}
++
++			return true;
++		}
++
++		static Type FindEmitType(string name, string assemblyName)
++		{
++			string fullName = "System.Reflection.Emit." + name;
++			var assemblies = AppDomain.CurrentDomain.GetAssemblies();
++			for (int i = 0; i < assemblies.Length; i++)
++			{
++				var type = assemblies[i].GetType(fullName);
++				if (type != null)
++				{
++					return type;
++				}
++			}
++
++			var resolved = Type.GetType(fullName + ", " + assemblyName, false)
++				?? Type.GetType(fullName + ", System.Reflection.Emit", false)
++				?? Type.GetType(fullName + ", mscorlib", false)
++				?? Type.GetType(fullName, false);
++			if (resolved != null)
++			{
++				return resolved;
++			}
++
++			try
++			{
++				return Assembly.Load(assemblyName).GetType(fullName);
++			}
++			catch (Exception)
++			{
++				return null;
++			}
++		}
++
++		static Bulk Create(string name, string program)
++		{
++			if (!EnsureEmit())
++			{
++				throw new NotSupportedException();
++			}
++
++			object method = dynamicMethodCtor.Invoke(new object[]
++			{
++				name,
++				typeof(uint),
++				new[] { typeof(byte[]), typeof(int), typeof(int), typeof(uint) },
++				typeof(CrcHw).Module,
++				true
++			});
++			object il = getIlGenerator.Invoke(method, null);
++			var labels = new Dictionary<int, object>();
++			var locals = new List<object>();
++			var lines = program.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
++			foreach (var step in lines)
++			{
++				int space = step.IndexOf(' ');
++				string kind = space < 0 ? step : step.Substring(0, space);
++				string rest = space < 0 ? string.Empty : step.Substring(space + 1);
++				switch (kind)
++				{
++					case "D":
++						labels[int.Parse(rest, CultureInfo.InvariantCulture)] = defineLabel.Invoke(il, null);
++						break;
++					case "M":
++						markLabel.Invoke(il, new[] { labels[int.Parse(rest, CultureInfo.InvariantCulture)] });
++						break;
++					case "L":
++						locals.Add(declareLocal.Invoke(il, new object[] { ResolveType(rest) }));
++						break;
++					case "O":
++						emitOp.Invoke(il, new object[] { OpOf(int.Parse(rest, CultureInfo.InvariantCulture)) });
++						break;
++					case "I":
++						EmitOperand(emitInt, il, rest, int.Parse(Operand(rest), CultureInfo.InvariantCulture));
++						break;
++					case "H":
++						EmitOperand(emitShort, il, rest, short.Parse(Operand(rest), CultureInfo.InvariantCulture));
++						break;
++					case "J":
++						EmitOperand(emitLong, il, rest, long.Parse(Operand(rest), CultureInfo.InvariantCulture));
++						break;
++					case "V":
++						EmitOperand(emitLocal, il, rest, locals[int.Parse(Operand(rest), CultureInfo.InvariantCulture)]);
++						break;
++					case "G":
++						EmitOperand(emitLabel, il, rest, labels[int.Parse(Operand(rest), CultureInfo.InvariantCulture)]);
++						break;
++					case "C":
++						EmitOperand(emitCall, il, rest, ResolveMethod(Operand(rest)));
++						break;
++					default:
++						throw new InvalidOperationException(kind);
++				}
++			}
++
++			return (Bulk)createDelegate.Invoke(method, new object[] { typeof(Bulk) });
++		}
++
++		static string Operand(string rest)
++		{
++			return rest.Substring(rest.IndexOf(' ') + 1);
++		}
++
++		static void EmitOperand(MethodInfo emit, object il, string rest, object operand)
++		{
++			int space = rest.IndexOf(' ');
++			emit.Invoke(il, new[] { OpOf(int.Parse(rest.Substring(0, space), CultureInfo.InvariantCulture)), operand });
++		}
++
++		static Type ResolveType(string key)
++		{
++			Type cached;
++			if (TypeCache.TryGetValue(key, out cached))
++			{
++				return cached;
++			}
++
++			int end;
++			var type = ParseType(key, 0, out end);
++			if (end != key.Length)
++			{
++				throw new InvalidOperationException(key);
++			}
++
++			TypeCache[key] = type;
++			return type;
++		}
++
++		static Type ParseType(string text, int index, out int end)
++		{
++			if (text[index] == '&' || text[index] == '*' || text[index] == '[' || text[index] == ',' || text[index] == '>' || text[index] == ')' || text[index] == ':')
++			{
++				throw new InvalidOperationException(text);
++			}
++
++			int start = index;
++			while (index < text.Length && text[index] != '<' && text[index] != '&' && text[index] != '*' && text[index] != '[' && text[index] != ',' && text[index] != '>' && text[index] != ')' && text[index] != ':')
++			{
++				index++;
++			}
++
++			string name = text.Substring(start, index - start);
++			Type type;
++			if (index < text.Length && text[index] == '<')
++			{
++				index++;
++				var args = new List<Type>();
++				while (true)
++				{
++					args.Add(ParseType(text, index, out index));
++					if (text[index] == ',')
++					{
++						index++;
++						continue;
++					}
++
++					if (text[index] == '>')
++					{
++						index++;
++						break;
++					}
++
++					throw new InvalidOperationException(text);
++				}
++
++				var definition = FindType(name + "`" + args.Count);
++				if (definition == null)
++				{
++					throw new InvalidOperationException(name);
++				}
++
++				type = definition.MakeGenericType(args.ToArray());
++			}
++			else
++			{
++				type = FindType(name);
++				if (type == null)
++				{
++					throw new InvalidOperationException(name);
++				}
++			}
++
++			while (index < text.Length && (text[index] == '&' || text[index] == '*' || text[index] == '['))
++			{
++				if (text[index] == '&')
++				{
++					type = type.MakeByRefType();
++					index++;
++				}
++				else if (text[index] == '*')
++				{
++					type = type.MakePointerType();
++					index++;
++				}
++				else
++				{
++					int rank = 1;
++					index++;
++					while (text[index] == ',')
++					{
++						rank++;
++						index++;
++					}
++
++					if (text[index] != ']')
++					{
++						throw new InvalidOperationException(text);
++					}
++
++					index++;
++					type = rank == 1 ? type.MakeArrayType() : type.MakeArrayType(rank);
++				}
++			}
++
++			end = index;
++			return type;
++		}
++
++		static Type FindType(string fullName)
++		{
++			var assemblies = AppDomain.CurrentDomain.GetAssemblies();
++			for (int i = 0; i < assemblies.Length; i++)
++			{
++				var type = assemblies[i].GetType(fullName);
++				if (type != null)
++				{
++					return type;
++				}
++			}
++
++			return Type.GetType(fullName + ", System.Private.CoreLib", false) ?? Type.GetType(fullName, false);
++		}
++
++		static MethodInfo ResolveMethod(string key)
++		{
++			MethodInfo cached;
++			if (MethodCache.TryGetValue(key, out cached))
++			{
++				return cached;
++			}
++
++			int sep = key.IndexOf("::", StringComparison.Ordinal);
++			int consumed;
++			var declaring = ParseType(key, 0, out consumed);
++			if (consumed != sep)
++			{
++				throw new InvalidOperationException(key);
++			}
++
++			int index = sep + 2;
++			int nameEnd = index;
++			while (nameEnd < key.Length && key[nameEnd] != '<' && key[nameEnd] != '(')
++			{
++				nameEnd++;
++			}
++
++			string name = key.Substring(index, nameEnd - index);
++			index = nameEnd;
++			Type[] genericArgs = Type.EmptyTypes;
++			if (index < key.Length && key[index] == '<')
++			{
++				index++;
++				var args = new List<Type>();
++				while (true)
++				{
++					args.Add(ParseType(key, index, out index));
++					if (key[index] == ',')
++					{
++						index++;
++						continue;
++					}
++
++					if (key[index] == '>')
++					{
++						index++;
++						break;
++					}
++
++					throw new InvalidOperationException(key);
++				}
++
++				genericArgs = args.ToArray();
++			}
++
++			if (key[index] != '(')
++			{
++				throw new InvalidOperationException(key);
++			}
++
++			index++;
++			var parameters = new List<Type>();
++			if (key[index] != ')')
++			{
++				while (true)
++				{
++					parameters.Add(ParseType(key, index, out index));
++					if (key[index] == ',')
++					{
++						index++;
++						continue;
++					}
++
++					if (key[index] == ')')
++					{
++						break;
++					}
++
++					throw new InvalidOperationException(key);
++				}
++			}
++
++			index++;
++			if (key[index] != '-' || key[index + 1] != '>')
++			{
++				throw new InvalidOperationException(key);
++			}
++
++			index += 2;
++			var returnType = ParseType(key, index, out index);
++			const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
++			var methods = declaring.GetMethods(flags);
++			for (int m = 0; m < methods.Length; m++)
++			{
++				var candidate = methods[m];
++				if (candidate.Name != name)
++				{
++					continue;
++				}
++
++				MethodInfo built = candidate;
++				if (candidate.IsGenericMethodDefinition)
++				{
++					if (genericArgs.Length != candidate.GetGenericArguments().Length)
++					{
++						continue;
++					}
++
++					try
++					{
++						built = candidate.MakeGenericMethod(genericArgs);
++					}
++					catch (ArgumentException)
++					{
++						continue;
++					}
++				}
++				else if (genericArgs.Length != 0)
++				{
++					continue;
++				}
++
++				var pars = built.GetParameters();
++				if (pars.Length != parameters.Count || built.ReturnType != returnType)
++				{
++					continue;
++				}
++
++				bool match = true;
++				for (int p = 0; p < pars.Length; p++)
++				{
++					if (pars[p].ParameterType != parameters[p])
++					{
++						match = false;
++						break;
++					}
++				}
++
++				if (!match)
++				{
++					continue;
++				}
++
++				MethodCache[key] = built;
++				return built;
++			}
++
++			throw new InvalidOperationException(key);
++		}
++	}
++}
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/CrcHwProgram.cs b/src/ICSharpCode.SharpZipLib/Checksum/CrcHwProgram.cs
+new file mode 100644
+index 0000000..cefdcfe
+--- /dev/null
++++ b/src/ICSharpCode.SharpZipLib/Checksum/CrcHwProgram.cs
+@@ -0,0 +1,1551 @@
++namespace ICSharpCode.SharpZipLib.Checksum
++{
++	internal static partial class CrcHw
++	{
++		private const string ReflectedIl = @"
++L System.Int32
++L System.Int32
++L System.Byte&
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.UInt64
++L System.UInt64
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++D 0
++D 1
++D 2
++D 3
++D 4
++D 5
++H 65033 1
++V 65038 0
++H 65033 1
++H 65033 2
++O 88
++V 65038 1
++H 65033 0
++C 40 System.Runtime.InteropServices.MemoryMarshal::GetArrayDataReference<System.Byte>(System.Byte[])->System.Byte&
++V 65038 2
++O 22
++O 106
++J 33 1270728463216541696
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 3
++J 33 7295154243206381568
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 4
++O 22
++O 106
++J 33 4671440274918998016
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 5
++J 33 7306874092265668608
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 6
++O 22
++O 106
++O 21
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 7
++H 65033 2
++I 32 64
++G 63 0
++V 65036 2
++V 65036 0
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 11
++V 65036 2
++V 65036 0
++I 32 16
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 12
++V 65036 2
++V 65036 0
++I 32 32
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 13
++V 65036 2
++V 65036 0
++I 32 48
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 14
++H 65033 3
++O 110
++I 32 32
++O 98
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++J 33 -3699143465326608384
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 15
++V 65036 11
++V 65036 15
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 11
++V 65036 0
++I 32 64
++O 88
++V 65038 0
++G 56 1
++M 2
++V 65036 11
++V 65036 2
++V 65036 0
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 3
++V 65036 4
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 17
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 18
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 19
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 20
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 21
++D 6
++V 65036 21
++V 65036 19
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 21
++V 65036 18
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 21
++V 65036 17
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 20
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 6
++V 65038 11
++V 65036 12
++V 65036 2
++V 65036 0
++I 32 16
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 3
++V 65036 4
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 22
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 23
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 24
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 25
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 26
++D 7
++V 65036 26
++V 65036 24
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 26
++V 65036 23
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 26
++V 65036 22
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 25
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 7
++V 65038 12
++V 65036 13
++V 65036 2
++V 65036 0
++I 32 32
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 3
++V 65036 4
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 27
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 28
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 29
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 30
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 31
++D 8
++V 65036 31
++V 65036 29
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 31
++V 65036 28
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 31
++V 65036 27
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 30
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 8
++V 65038 13
++V 65036 14
++V 65036 2
++V 65036 0
++I 32 48
++O 88
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 3
++V 65036 4
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 32
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 33
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 34
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 35
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 36
++D 9
++V 65036 36
++V 65036 34
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 36
++V 65036 33
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 36
++V 65036 32
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 35
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 9
++V 65038 14
++V 65036 0
++I 32 64
++O 88
++V 65038 0
++M 1
++V 65036 1
++V 65036 0
++O 89
++I 32 64
++G 60 2
++V 65036 11
++V 65036 12
++V 65036 5
++V 65036 6
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 37
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 38
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 39
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 40
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 41
++D 10
++V 65036 41
++V 65036 39
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 41
++V 65036 38
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 41
++V 65036 37
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 40
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 10
++V 65038 12
++V 65036 12
++V 65036 13
++V 65036 5
++V 65036 6
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 42
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 43
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 44
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 45
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 46
++D 11
++V 65036 46
++V 65036 44
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 46
++V 65036 43
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 46
++V 65036 42
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 45
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 11
++V 65038 13
++V 65036 13
++V 65036 14
++V 65036 5
++V 65036 6
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 47
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 48
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 49
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 50
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 51
++D 12
++V 65036 51
++V 65036 49
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 51
++V 65036 48
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 51
++V 65036 47
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 50
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 12
++V 65038 8
++G 56 3
++M 0
++V 65036 2
++V 65036 0
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 8
++H 65033 3
++O 110
++I 32 32
++O 98
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++J 33 -3699143465326608384
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 16
++V 65036 8
++V 65036 16
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 8
++V 65036 0
++I 32 16
++O 88
++V 65038 0
++G 56 3
++M 4
++V 65036 8
++V 65036 2
++V 65036 0
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 5
++V 65036 6
++V 65036 7
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 52
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 53
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 54
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 55
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 56
++D 13
++V 65036 56
++V 65036 54
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 56
++V 65036 53
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 56
++V 65036 52
++C 40 System.Runtime.Intrinsics.X86.Sse2::And(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 55
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 13
++V 65038 8
++V 65036 0
++I 32 16
++O 88
++V 65038 0
++M 3
++V 65036 1
++V 65036 0
++O 89
++I 32 16
++G 60 4
++V 65036 8
++O 23
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++V 65038 9
++V 65036 8
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++V 65038 10
++V 65036 9
++L System.UInt64
++V 65038 57
++D 14
++V 65036 57
++O 21
++O 110
++O 95
++I 32 32
++O 98
++V 65036 57
++J 33 -4294967296
++O 95
++I 32 32
++O 100
++O 96
++V 65038 57
++V 65036 57
++J 33 281470681808895
++O 95
++I 32 16
++O 98
++V 65036 57
++J 33 -281470681808896
++O 95
++I 32 16
++O 100
++O 96
++V 65038 57
++V 65036 57
++J 33 71777214294589695
++O 95
++O 30
++O 98
++V 65036 57
++J 33 -71777214294589696
++O 95
++O 30
++O 100
++O 96
++V 65038 57
++V 65036 57
++J 33 1085102592571150095
++O 95
++O 26
++O 98
++V 65036 57
++J 33 -1085102592571150096
++O 95
++O 26
++O 100
++O 96
++V 65038 57
++V 65036 57
++J 33 3689348814741910323
++O 95
++O 24
++O 98
++V 65036 57
++J 33 -3689348814741910324
++O 95
++O 24
++O 100
++O 96
++V 65038 57
++V 65036 57
++J 33 6148914691236517205
++O 95
++O 23
++O 98
++V 65036 57
++J 33 -6148914691236517206
++O 95
++O 23
++O 100
++O 96
++V 65038 57
++V 65036 57
++M 14
++V 65038 9
++V 65036 10
++L System.UInt64
++V 65038 58
++D 15
++V 65036 58
++O 21
++O 110
++O 95
++I 32 32
++O 98
++V 65036 58
++J 33 -4294967296
++O 95
++I 32 32
++O 100
++O 96
++V 65038 58
++V 65036 58
++J 33 281470681808895
++O 95
++I 32 16
++O 98
++V 65036 58
++J 33 -281470681808896
++O 95
++I 32 16
++O 100
++O 96
++V 65038 58
++V 65036 58
++J 33 71777214294589695
++O 95
++O 30
++O 98
++V 65036 58
++J 33 -71777214294589696
++O 95
++O 30
++O 100
++O 96
++V 65038 58
++V 65036 58
++J 33 1085102592571150095
++O 95
++O 26
++O 98
++V 65036 58
++J 33 -1085102592571150096
++O 95
++O 26
++O 100
++O 96
++V 65038 58
++V 65036 58
++J 33 3689348814741910323
++O 95
++O 24
++O 98
++V 65036 58
++J 33 -3689348814741910324
++O 95
++O 24
++O 100
++O 96
++V 65038 58
++V 65036 58
++J 33 6148914691236517205
++O 95
++O 23
++O 98
++V 65036 58
++J 33 -6148914691236517206
++O 95
++O 23
++O 100
++O 96
++V 65038 58
++V 65036 58
++M 15
++V 65038 10
++V 65036 9
++V 65036 10
++L System.UInt64
++V 65038 59
++L System.UInt64
++V 65038 60
++L System.UInt32
++L System.UInt32
++L System.UInt32
++L System.UInt64
++L System.Int32
++L System.UInt32
++D 16
++D 17
++D 18
++D 19
++V 65036 60
++O 109
++V 65038 61
++V 65036 60
++I 32 32
++O 100
++O 109
++V 65038 62
++V 65036 59
++O 109
++V 65038 63
++V 65036 59
++I 32 32
++O 100
++O 109
++I 32 -391883259
++O 110
++L System.UInt64
++V 65038 67
++L System.UInt32
++V 65038 68
++D 20
++V 65036 68
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 67
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 20
++V 65036 63
++I 32 -234837402
++O 110
++L System.UInt64
++V 65038 69
++L System.UInt32
++V 65038 70
++D 21
++V 65036 70
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 69
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 21
++O 97
++V 65036 62
++I 32 1225615245
++O 106
++L System.UInt64
++V 65038 71
++L System.UInt32
++V 65038 72
++D 22
++V 65036 72
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 71
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 22
++O 97
++V 65036 61
++I 32 79764919
++O 106
++L System.UInt64
++V 65038 73
++L System.UInt32
++V 65038 74
++D 23
++V 65036 74
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 73
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 23
++O 97
++V 65038 64
++O 22
++V 65038 65
++G 56 16
++M 18
++V 65036 64
++I 32 32
++O 100
++O 109
++V 65038 66
++V 65036 66
++G 57 17
++V 65036 64
++O 21
++O 110
++O 95
++V 65036 66
++I 32 79764919
++O 106
++L System.UInt64
++V 65038 75
++L System.UInt32
++V 65038 76
++D 24
++V 65036 76
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 75
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 24
++O 97
++V 65038 64
++V 65036 65
++O 23
++O 88
++V 65038 65
++M 16
++V 65036 65
++O 30
++G 63 18
++M 17
++V 65036 64
++O 109
++M 19
++L System.UInt32
++V 65038 77
++D 25
++V 65036 77
++I 32 -65536
++O 95
++I 32 16
++O 100
++V 65036 77
++I 32 65535
++O 95
++I 32 16
++O 98
++O 96
++V 65038 77
++V 65036 77
++I 32 -16711936
++O 95
++O 30
++O 100
++V 65036 77
++I 32 16711935
++O 95
++O 30
++O 98
++O 96
++V 65038 77
++V 65036 77
++I 32 -252645136
++O 95
++O 26
++O 100
++V 65036 77
++I 32 252645135
++O 95
++O 26
++O 98
++O 96
++V 65038 77
++V 65036 77
++I 32 -858993460
++O 95
++O 24
++O 100
++V 65036 77
++I 32 858993459
++O 95
++O 24
++O 98
++O 96
++V 65038 77
++V 65036 77
++I 32 -1431655766
++O 95
++O 23
++O 100
++V 65036 77
++I 32 1431655765
++O 95
++O 23
++O 98
++O 96
++V 65038 77
++V 65036 77
++M 25
++O 42
++M 5
++";
++		private const string NormalIl = @"
++L System.Int32
++L System.Int32
++L System.Byte&
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++D 0
++D 1
++D 2
++D 3
++D 4
++D 5
++H 65033 1
++V 65038 0
++H 65033 1
++H 65033 2
++O 88
++V 65038 1
++H 65033 0
++C 40 System.Runtime.InteropServices.MemoryMarshal::GetArrayDataReference<System.Byte>(System.Byte[])->System.Byte&
++V 65038 2
++I 32 15
++I 32 14
++I 32 13
++I 32 12
++I 32 11
++I 32 10
++I 32 9
++O 30
++O 29
++O 28
++O 27
++O 26
++O 25
++O 24
++O 23
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte,System.Byte)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 3
++I 32 -433943791
++O 110
++I 32 -2009892532
++O 110
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 4
++I 32 -391883259
++O 110
++I 32 -977679028
++O 110
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 5
++H 65033 2
++I 32 64
++G 63 0
++V 65036 2
++V 65036 0
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 11
++L System.Int32
++V 65038 12
++L System.Byte&
++V 65038 13
++D 6
++V 65036 13
++V 65036 12
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 11
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 6
++V 65038 7
++V 65036 2
++V 65036 0
++I 32 16
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 14
++L System.Int32
++V 65038 15
++L System.Byte&
++V 65038 16
++D 7
++V 65036 16
++V 65036 15
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 14
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 7
++V 65038 8
++V 65036 2
++V 65036 0
++I 32 32
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 17
++L System.Int32
++V 65038 18
++L System.Byte&
++V 65038 19
++D 8
++V 65036 19
++V 65036 18
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 17
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 8
++V 65038 9
++V 65036 2
++V 65036 0
++I 32 48
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 20
++L System.Int32
++V 65038 21
++L System.Byte&
++V 65038 22
++D 9
++V 65036 22
++V 65036 21
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 20
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 9
++V 65038 10
++V 65036 7
++H 65033 3
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++I 32 -234837402
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 7
++V 65036 0
++I 32 64
++O 88
++V 65038 0
++G 56 1
++M 2
++V 65036 7
++V 65036 2
++V 65036 0
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 23
++L System.Int32
++V 65038 24
++L System.Byte&
++V 65038 25
++D 10
++V 65036 25
++V 65036 24
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 23
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 10
++V 65036 4
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 26
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 27
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 28
++D 11
++V 65036 28
++V 65036 26
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 28
++V 65036 26
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 27
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 11
++V 65038 7
++V 65036 8
++V 65036 2
++V 65036 0
++I 32 16
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 29
++L System.Int32
++V 65038 30
++L System.Byte&
++V 65038 31
++D 12
++V 65036 31
++V 65036 30
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 29
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 12
++V 65036 4
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 32
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 33
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 34
++D 13
++V 65036 34
++V 65036 32
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 34
++V 65036 32
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 33
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 13
++V 65038 8
++V 65036 9
++V 65036 2
++V 65036 0
++I 32 32
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 35
++L System.Int32
++V 65038 36
++L System.Byte&
++V 65038 37
++D 14
++V 65036 37
++V 65036 36
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 35
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 14
++V 65036 4
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 38
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 39
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 40
++D 15
++V 65036 40
++V 65036 38
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 40
++V 65036 38
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 39
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 15
++V 65038 9
++V 65036 10
++V 65036 2
++V 65036 0
++I 32 48
++O 88
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 41
++L System.Int32
++V 65038 42
++L System.Byte&
++V 65038 43
++D 16
++V 65036 43
++V 65036 42
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 41
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 16
++V 65036 4
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 44
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 45
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 46
++D 17
++V 65036 46
++V 65036 44
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 46
++V 65036 44
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 45
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 17
++V 65038 10
++V 65036 0
++I 32 64
++O 88
++V 65038 0
++M 1
++V 65036 1
++V 65036 0
++O 89
++I 32 64
++G 60 2
++V 65036 7
++V 65036 8
++V 65036 5
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 47
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 48
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 49
++D 18
++V 65036 49
++V 65036 47
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 49
++V 65036 47
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 48
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 18
++V 65038 8
++V 65036 8
++V 65036 9
++V 65036 5
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 50
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 51
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 52
++D 19
++V 65036 52
++V 65036 50
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 52
++V 65036 50
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 51
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 19
++V 65038 9
++V 65036 9
++V 65036 10
++V 65036 5
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 53
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 54
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 55
++D 20
++V 65036 55
++V 65036 53
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 55
++V 65036 53
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 54
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 20
++V 65038 6
++G 56 3
++M 0
++V 65036 2
++V 65036 0
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 56
++L System.Int32
++V 65038 57
++L System.Byte&
++V 65038 58
++D 21
++V 65036 58
++V 65036 57
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 56
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 21
++H 65033 3
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++I 32 -234837402
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 6
++V 65036 0
++I 32 16
++O 88
++V 65038 0
++G 56 3
++M 4
++V 65036 6
++V 65036 2
++V 65036 0
++V 65036 3
++L System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65038 59
++L System.Int32
++V 65038 60
++L System.Byte&
++V 65038 61
++D 22
++V 65036 61
++V 65036 60
++C 40 System.Runtime.CompilerServices.Unsafe::Add<System.Byte>(System.Byte&,System.Int32)->System.Byte&
++C 40 System.Runtime.Intrinsics.Vector128::LoadUnsafe<System.Byte>(System.Byte&)->System.Runtime.Intrinsics.Vector128<System.Byte>
++V 65036 59
++C 40 System.Runtime.Intrinsics.X86.Ssse3::Shuffle(System.Runtime.Intrinsics.Vector128<System.Byte>,System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.Byte>
++C 40 System.Runtime.Intrinsics.Vector128::AsUInt64<System.Byte>(System.Runtime.Intrinsics.Vector128<System.Byte>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 22
++V 65036 5
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 62
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 63
++L System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65038 64
++D 23
++V 65036 64
++V 65036 62
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 64
++V 65036 62
++I 32 17
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 63
++C 40 System.Runtime.Intrinsics.X86.Sse2::Xor(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++M 23
++V 65038 6
++V 65036 0
++I 32 16
++O 88
++V 65038 0
++M 3
++V 65036 1
++V 65036 0
++O 89
++I 32 16
++G 60 4
++V 65036 6
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++V 65036 6
++O 23
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++L System.UInt64
++V 65038 65
++L System.UInt64
++V 65038 66
++L System.UInt32
++L System.UInt32
++L System.UInt32
++L System.UInt64
++L System.Int32
++L System.UInt32
++D 24
++D 25
++D 26
++D 27
++V 65036 66
++O 109
++V 65038 67
++V 65036 66
++I 32 32
++O 100
++O 109
++V 65038 68
++V 65036 65
++O 109
++V 65038 69
++V 65036 65
++I 32 32
++O 100
++O 109
++I 32 -391883259
++O 110
++L System.UInt64
++V 65038 73
++L System.UInt32
++V 65038 74
++D 28
++V 65036 74
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 73
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 28
++V 65036 69
++I 32 -234837402
++O 110
++L System.UInt64
++V 65038 75
++L System.UInt32
++V 65038 76
++D 29
++V 65036 76
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 75
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 29
++O 97
++V 65036 68
++I 32 1225615245
++O 106
++L System.UInt64
++V 65038 77
++L System.UInt32
++V 65038 78
++D 30
++V 65036 78
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 77
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 30
++O 97
++V 65036 67
++I 32 79764919
++O 106
++L System.UInt64
++V 65038 79
++L System.UInt32
++V 65038 80
++D 31
++V 65036 80
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 79
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 31
++O 97
++V 65038 70
++O 22
++V 65038 71
++G 56 24
++M 26
++V 65036 70
++I 32 32
++O 100
++O 109
++V 65038 72
++V 65036 72
++G 57 25
++V 65036 70
++O 21
++O 110
++O 95
++V 65036 72
++I 32 79764919
++O 106
++L System.UInt64
++V 65038 81
++L System.UInt32
++V 65038 82
++D 32
++V 65036 82
++O 110
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++V 65036 81
++O 22
++O 106
++C 40 System.Runtime.Intrinsics.Vector128::Create(System.UInt64,System.UInt64)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.X86.Pclmulqdq::CarrylessMultiply(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Byte)->System.Runtime.Intrinsics.Vector128<System.UInt64>
++O 22
++C 40 System.Runtime.Intrinsics.Vector128::GetElement<System.UInt64>(System.Runtime.Intrinsics.Vector128<System.UInt64>,System.Int32)->System.UInt64
++M 32
++O 97
++V 65038 70
++V 65036 71
++O 23
++O 88
++V 65038 71
++M 24
++V 65036 71
++O 30
++G 63 26
++M 25
++V 65036 70
++O 109
++M 27
++O 42
++M 5
++";
++	}
++}

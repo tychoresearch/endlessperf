@@ -1,0 +1,851 @@
+diff --git a/src/builtins/complete.cpp b/src/builtins/complete.cpp
+index 026fab3..e3855b5 100644
+--- a/src/builtins/complete.cpp
++++ b/src/builtins/complete.cpp
+@@ -394,12 +394,18 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+             completion_list_t comp = complete(
+                 do_complete_param, completion_request_options_t::normal(), parser.context());
+ 
++            // Make a fake commandline, and then apply each completion to it.
++            const wcstring faux_cmdline = token;
++
++            // Collect the output and write it in large pieces. If our output is a file descriptor,
++            // this is much cheaper than writing the completions one by one.
++            const size_t output_chunk_size = 4096;
++            wcstring output;
++            completion_applier_t applier(faux_cmdline, faux_cmdline.size(), false);
+             for (const auto &next : comp) {
+-                // Make a fake commandline, and then apply the completion to it.
+-                const wcstring faux_cmdline = token;
+-                size_t tmp_cursor = faux_cmdline.size();
+-                wcstring faux_cmdline_with_completion = completion_apply_to_command_line(
+-                    next.completion, next.flags, faux_cmdline, &tmp_cursor, false);
++                size_t tmp_cursor;
++                wcstring faux_cmdline_with_completion =
++                    applier.apply(next.completion, next.flags, &tmp_cursor);
+ 
+                 // completion_apply_to_command_line will append a space unless COMPLETE_NO_SPACE
+                 // is set. We don't want to set COMPLETE_NO_SPACE because that won't close
+@@ -416,15 +422,20 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+                     // we need to unescape the command line. See #1127.
+                     unescape_string_in_place(&faux_cmdline_with_completion, UNESCAPE_DEFAULT);
+                 }
+-                streams.out.append(faux_cmdline_with_completion);
++                output.append(faux_cmdline_with_completion);
+ 
+                 // Append any description.
+                 if (!next.description.empty()) {
+-                    streams.out.push_back(L'\t');
+-                    streams.out.append(next.description);
++                    output.push_back(L'\t');
++                    output.append(next.description);
++                }
++                output.push_back(L'\n');
++                if (output.size() >= output_chunk_size) {
++                    streams.out.append(output);
++                    output.clear();
+                 }
+-                streams.out.push_back(L'\n');
+             }
++            if (!output.empty()) streams.out.append(output);
+ 
+             parser.libdata().builtin_complete_current_commandline = false;
+         }
+diff --git a/src/common.cpp b/src/common.cpp
+index 465f5a8..2dee6a4 100644
+--- a/src/common.cpp
++++ b/src/common.cpp
+@@ -885,6 +885,9 @@ static void escape_string_script(const wchar_t *orig_in, size_t in_len, wcstring
+         return;
+     }
+ 
++    // The result is at least as long as the input.
++    out.reserve(in_len);
++
+     for (size_t i = 0; i < in_len; i++) {
+         if ((*in >= ENCODE_DIRECT_BASE) && (*in < ENCODE_DIRECT_BASE + 256)) {
+             int val = *in - ENCODE_DIRECT_BASE;
+@@ -1334,7 +1337,19 @@ static bool unescape_string_internal(const wchar_t *const input, const size_t in
+         mode_double_quotes,
+     } mode = mode_unquoted;
+ 
+-    for (size_t input_position = 0; input_position < input_len && !errored; input_position++) {
++    // If we are not unescaping special characters, then anything up to the first backslash or
++    // quote is copied literally, so do that in one go.
++    size_t literal_len = 0;
++    if (!unescape_special) {
++        while (literal_len < input_len && input[literal_len] != L'\\' &&
++               input[literal_len] != L'\'' && input[literal_len] != L'"') {
++            literal_len++;
++        }
++        result.assign(input, literal_len);
++    }
++
++    for (size_t input_position = literal_len; input_position < input_len && !errored;
++         input_position++) {
+         const wchar_t c = input[input_position];
+         // Here's the character we'll append to result, or none() to suppress it.
+         maybe_t<wchar_t> to_append_or_none = c;
+diff --git a/src/expand.cpp b/src/expand.cpp
+index 17af380..70ddf92 100644
+--- a/src/expand.cpp
++++ b/src/expand.cpp
+@@ -894,6 +894,38 @@ static void remove_internal_separator(wcstring *str, bool conv) {
+     }
+ }
+ 
++/// Sort the completions by wcsfilecmp_glob(). The result is the same as that of std::sort() with
++/// wcsfilecmp_glob() as comparison, including the order of completions which compare equal,
++/// because we use the same algorithm and make the same decisions. But if there are many
++/// completions this is faster, because we compare them by precomputed keys, and because we do not
++/// move the completions around while sorting.
++static void sort_completions_for_glob(completion_list_t *completions) {
++    const size_t count = completions->size();
++    if (count < 2) return;
++
++    // The position of a completion in the list. This is what we sort.
++    struct position_t {
++        size_t idx;
++    };
++    wcsfilecmp_glob_keys_t keys;
++    std::vector<position_t> positions;
++    positions.reserve(count);
++    for (size_t idx = 0; idx < count; idx++) {
++        keys.add(completions->at(idx).completion.c_str());
++        positions.push_back(position_t{idx});
++    }
++    std::sort(positions.begin(), positions.end(), [&](position_t a, position_t b) {
++        return keys.compare(a.idx, b.idx) < 0;
++    });
++
++    completion_list_t sorted;
++    sorted.reserve(count);
++    for (position_t pos : positions) {
++        sorted.push_back(std::move(completions->at(pos.idx)));
++    }
++    *completions = std::move(sorted);
++}
++
+ namespace {
+ /// A type that knows how to perform expansions.
+ class expander_t {
+@@ -1070,10 +1102,7 @@ expand_result_t expander_t::stage_wildcards(wcstring path_to_expand, completion_
+         }
+ 
+         completion_list_t expanded = expanded_recv.take();
+-        std::sort(expanded.begin(), expanded.end(),
+-                  [&](const completion_t &a, const completion_t &b) {
+-                      return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
+-                  });
++        sort_completions_for_glob(&expanded);
+         if (!out->add_list(std::move(expanded))) {
+             result = expand_result_t::error;
+         }
+diff --git a/src/reader.cpp b/src/reader.cpp
+index 7c1f1d8..e5433ac 100644
+--- a/src/reader.cpp
++++ b/src/reader.cpp
+@@ -1741,28 +1741,46 @@ void reader_data_t::replace_substring(editable_line_t *el, size_t offset, size_t
+ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t flags,
+                                           const wcstring &command_line, size_t *inout_cursor_pos,
+                                           bool append_only) {
++    completion_applier_t applier(command_line, *inout_cursor_pos, append_only);
++    return applier.apply(val, flags, inout_cursor_pos);
++}
++
++completion_applier_t::completion_applier_t(const wcstring &command_line, size_t cursor_pos,
++                                           bool append_only)
++    : command_line_(command_line), cursor_pos_(cursor_pos), append_only_(append_only) {}
++
++wcstring completion_applier_t::apply(const wcstring &val, complete_flags_t flags,
++                                     size_t *out_cursor_pos) {
+     bool add_space = !bool(flags & COMPLETE_NO_SPACE);
+     bool do_replace = bool(flags & COMPLETE_REPLACES_TOKEN);
+     bool do_replace_commandline = bool(flags & COMPLETE_REPLACES_COMMANDLINE);
+     bool do_escape = !bool(flags & COMPLETE_DONT_ESCAPE);
+     bool no_tilde = bool(flags & COMPLETE_DONT_ESCAPE_TILDES);
+ 
+-    const size_t cursor_pos = *inout_cursor_pos;
++    const wcstring &command_line = command_line_;
++    const size_t cursor_pos = cursor_pos_;
+     bool back_into_trailing_quote = false;
+     bool have_space_after_token = command_line[cursor_pos] == L' ';
+ 
+     if (do_replace_commandline) {
+         assert(!do_escape && "unsupported completion flag");
+-        *inout_cursor_pos = val.size();
++        *out_cursor_pos = val.size();
+         return val;
+     }
+ 
+     if (do_replace) {
+         size_t move_cursor;
+-        const wchar_t *begin, *end;
+ 
++        // The extent of the token does not depend on the completion, so only find it once.
+         const wchar_t *buff = command_line.c_str();
+-        parse_util_token_extent(buff, cursor_pos, &begin, &end, nullptr, nullptr);
++        if (!token_extent_) {
++            const wchar_t *tok_begin, *tok_end;
++            parse_util_token_extent(buff, cursor_pos, &tok_begin, &tok_end, nullptr, nullptr);
++            token_extent_ = token_extent_t{static_cast<size_t>(tok_begin - buff),
++                                           static_cast<size_t>(tok_end - buff)};
++        }
++        const wchar_t *begin = buff + token_extent_->begin;
++        const wchar_t *end = buff + token_extent_->end;
+ 
+         wcstring sb(buff, begin - buff);
+ 
+@@ -1783,38 +1801,45 @@ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t
+         sb.append(end);
+ 
+         size_t new_cursor_pos = (begin - buff) + move_cursor;
+-        *inout_cursor_pos = new_cursor_pos;
++        *out_cursor_pos = new_cursor_pos;
+         return sb;
+     }
+ 
+     wchar_t quote = L'\0';
+     wcstring replaced;
+     if (do_escape) {
+-        // We need to figure out whether the token we complete has unclosed quotes. Since the token
+-        // may be inside a command substitutions we must first determine the extents of the
+-        // innermost command substitution.
+-        const wchar_t *cmdsub_begin, *cmdsub_end;
+-        parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin, &cmdsub_end);
+-        size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
+-        // Find the last quote in the token to complete. By parsing only the string inside any
+-        // command substitution, we prevent the tokenizer from treating the entire command
+-        // substitution as one token.
+-        quote = parse_util_get_quote_type(
+-            command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
+-            cursor_pos - cmdsub_offset);
+-
+-        // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
+-        // modify the command line, then delete the trailing quote so that we can insert within
+-        // the quotes instead of after them. See issue #552.
+-        if (quote == L'\0' && !append_only && cursor_pos > 0) {
+-            // The entire token is reported as unquoted...see if the last character is an
+-            // unescaped quote.
+-            wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
+-            if (trailing_quote != L'\0') {
+-                quote = trailing_quote;
+-                back_into_trailing_quote = true;
++        // How the token is quoted does not depend on the completion, so only find it out once.
++        if (!token_quote_) {
++            // We need to figure out whether the token we complete has unclosed quotes. Since the
++            // token may be inside a command substitutions we must first determine the extents of
++            // the innermost command substitution.
++            const wchar_t *cmdsub_begin, *cmdsub_end;
++            parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin,
++                                       &cmdsub_end);
++            size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
++            // Find the last quote in the token to complete. By parsing only the string inside any
++            // command substitution, we prevent the tokenizer from treating the entire command
++            // substitution as one token.
++            quote = parse_util_get_quote_type(
++                command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
++                cursor_pos - cmdsub_offset);
++
++            // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
++            // modify the command line, then delete the trailing quote so that we can insert within
++            // the quotes instead of after them. See issue #552.
++            if (quote == L'\0' && !append_only_ && cursor_pos > 0) {
++                // The entire token is reported as unquoted...see if the last character is an
++                // unescaped quote.
++                wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
++                if (trailing_quote != L'\0') {
++                    quote = trailing_quote;
++                    back_into_trailing_quote = true;
++                }
+             }
++            token_quote_ = token_quote_t{quote, back_into_trailing_quote};
+         }
++        quote = token_quote_->quote;
++        back_into_trailing_quote = token_quote_->back_into_trailing_quote;
+ 
+         replaced = parse_util_escape_string_with_quote(val, quote, no_tilde);
+     } else {
+@@ -1829,8 +1854,12 @@ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t
+     }
+ 
+     // Perform the insertion and compute the new location.
+-    wcstring result = command_line;
+-    result.insert(insertion_point, replaced);
++    // Leave room for the quote and the space that we may add below.
++    wcstring result;
++    result.reserve(command_line.size() + replaced.size() + 2);
++    result.append(command_line, 0, insertion_point);
++    result.append(replaced);
++    result.append(command_line, insertion_point, wcstring::npos);
+     size_t new_cursor_pos = insertion_point + replaced.size() + (back_into_trailing_quote ? 1 : 0);
+     if (add_space) {
+         if (quote != L'\0' && unescaped_quote(command_line, insertion_point) != quote) {
+@@ -1840,7 +1869,7 @@ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t
+         if (!have_space_after_token) result.insert(new_cursor_pos, L" ");
+         new_cursor_pos++;
+     }
+-    *inout_cursor_pos = new_cursor_pos;
++    *out_cursor_pos = new_cursor_pos;
+     return result;
+ }
+ 
+diff --git a/src/reader.h b/src/reader.h
+index 37e1cca..d68439b 100644
+--- a/src/reader.h
++++ b/src/reader.h
+@@ -268,6 +268,45 @@ wcstring completion_apply_to_command_line(const wcstring &val_str, complete_flag
+                                           const wcstring &command_line, size_t *inout_cursor_pos,
+                                           bool append_only);
+ 
++/// Applies completion strings to a command line with a given cursor position. Each result is the
++/// same as that of completion_apply_to_command_line(), but if there are many completions to apply
++/// then this is faster, because the command line is only analyzed once.
++class completion_applier_t {
++   public:
++    /// \param command_line The command line into which we will insert. This is not copied, so it
++    /// must outlive this object.
++    /// \param cursor_pos The location of the cursor within the command line.
++    /// \param append_only Whether we can only append to the command line, or also modify previous
++    /// characters. This is used to determine whether we go inside a trailing quote.
++    completion_applier_t(const wcstring &command_line, size_t cursor_pos, bool append_only);
++
++    /// Apply the completion \p val_str, which has the given \p flags.
++    /// \param out_cursor_pos On output, the new desired position of the cursor.
++    /// \return The completed string
++    wcstring apply(const wcstring &val_str, complete_flags_t flags, size_t *out_cursor_pos);
++
++   private:
++    const wcstring &command_line_;
++    const size_t cursor_pos_;
++    const bool append_only_;
++
++    // The extent of the token at the cursor, as offsets into the command line.
++    // This is computed when first needed.
++    struct token_extent_t {
++        size_t begin;
++        size_t end;
++    };
++    maybe_t<token_extent_t> token_extent_{};
++
++    // The quote in which the token at the cursor is to be completed, or \0 if none, and whether
++    // completing means to go back into a trailing quote. This is computed when first needed.
++    struct token_quote_t {
++        wchar_t quote;
++        bool back_into_trailing_quote;
++    };
++    maybe_t<token_quote_t> token_quote_{};
++};
++
+ /// Snapshotted state from the reader.
+ struct commandline_state_t {
+     wcstring text;                         // command line text, or empty if not interactive
+diff --git a/src/util.cpp b/src/util.cpp
+index fae9d9e..49adee1 100644
+--- a/src/util.cpp
++++ b/src/util.cpp
+@@ -7,12 +7,21 @@
+ #include <sys/time.h>
+ #include <wctype.h>
+ 
++#include <cstring>
+ #include <cwchar>
+ 
+ #include "common.h"
+ #include "fallback.h"  // IWYU pragma: keep
+ #include "wutil.h"     // IWYU pragma: keep
+ 
++// \return the same as iswspace(), but avoid calling it for the end of a string and for the
++// printable ASCII characters, none of which is whitespace in any locale (except space itself).
++// This matters because sorting file names calls this a lot.
++static inline bool is_whitespace(wchar_t c) {
++    if (c == L'\0' || (c > L' ' && c <= L'~')) return false;
++    return iswspace(c);
++}
++
+ // Compare the strings to see if they begin with an integer that can be compared and return the
+ // result of that comparison.
+ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+@@ -52,8 +61,8 @@ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+     // For historical reasons, we skip trailing whitespace
+     // like fish_wcstol does!
+     // This is used in sorting globs, and that's supposed to be stable.
+-    while (iswspace(*a1)) a1++;
+-    while (iswspace(*b1)) b1++;
++    while (is_whitespace(*a1)) a1++;
++    while (is_whitespace(*b1)) b1++;
+     *a = a1;
+     *b = b1;
+     return ret;
+@@ -191,6 +200,80 @@ int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b) {
+     return 1;  // string b is a prefix of a and a is longer
+ }
+ 
++// A key is what wcsfilecmp_glob() looks at when it walks through a string, as a sequence of
++// elements, such that two strings compare like the first element in which their keys differ, and a
++// key which is a prefix of another key compares as less:
++// - A number, which is as many digits as possible where both strings may have digits, becomes the
++//   digit 0, the count of its digits without the leading 0s, and then these digits. That is, numbers
++//   compare by length first. Whitespace after the number is skipped, as in
++//   wcsfilecmp_leading_digits(). A number in one string always meets a number in the other string,
++//   or a character which is not a digit, and compared to that all digits are the same.
++// - The character after a number is not looked at as part of a number, even if it is a digit; it
++//   becomes its lowercase variant.
++// - Any other character becomes its lowercase variant.
++wcsfilecmp_glob_keys_t::wcsfilecmp_glob_keys_t() {
++    for (size_t c = 0; c < sizeof ascii_lower_ / sizeof *ascii_lower_; c++) {
++        ascii_lower_[c] = towlower(static_cast<wint_t>(c));
++    }
++}
++
++wint_t wcsfilecmp_glob_keys_t::lower(wchar_t c) const {
++    if (c >= 0 && c < 128) return ascii_lower_[c];
++    return towlower(c);
++}
++
++void wcsfilecmp_glob_keys_t::add(const wchar_t *str) {
++    assert(str && "Null parameter");
++    const size_t start = elems_.size();
++    const wchar_t *s = str;
++    while (*s) {
++        if (iswdigit(*s)) {
++            while (*s == L'0') s++;
++            const wchar_t *digits = s;
++            while (iswdigit(*s)) s++;
++            elems_.push_back(L'0');
++            elems_.push_back(static_cast<wint_t>(s - digits));
++            elems_.insert(elems_.end(), digits, s);
++            while (is_whitespace(*s)) s++;
++            if (*s) elems_.push_back(lower(*s++));
++        } else {
++            wint_t lowered = lower(*s++);
++            // If a character which is not a digit could be equal to a digit when ignoring case,
++            // then the numbers in a string would depend on the string that it is compared to. This
++            // should never happen, but if it does then we cannot use the keys.
++            if (lowered >= L'0' && lowered <= L'9') usable_ = false;
++            elems_.push_back(lowered);
++        }
++    }
++    keys_.push_back(key_t{str, start, elems_.size() - start});
++}
++
++int wcsfilecmp_glob_keys_t::compare(size_t a, size_t b) const {
++    assert(a < keys_.size() && b < keys_.size() && "Invalid string number");
++    const key_t &key_a = keys_[a];
++    const key_t &key_b = keys_[b];
++    if (!usable_) return wcsfilecmp_glob(key_a.str, key_b.str);
++
++    const wint_t *elems_a = elems_.data() + key_a.start;
++    const wint_t *elems_b = elems_.data() + key_b.start;
++    const size_t common_len = key_a.len < key_b.len ? key_a.len : key_b.len;
++    // File names often start with the same characters, so skip these a few at a time.
++    const size_t chunk = 4;
++    size_t i = 0;
++    while (i + chunk <= common_len &&
++           std::memcmp(elems_a + i, elems_b + i, chunk * sizeof *elems_a) == 0) {
++        i += chunk;
++    }
++    for (; i < common_len; i++) {
++        if (elems_a[i] != elems_b[i]) return elems_a[i] < elems_b[i] ? -1 : 1;
++    }
++    if (key_a.len != key_b.len) return key_a.len < key_b.len ? -1 : 1;
++
++    // The strings are logically equal, see wcsfilecmp_glob().
++    int retval = wcscmp(key_a.str, key_b.str);
++    return retval < 0 ? -1 : retval == 0 ? 0 : 1;
++}
++
+ /// Return microseconds since the epoch.
+ long long get_time() {
+     struct timeval time_struct;
+diff --git a/src/util.h b/src/util.h
+index 5cfb712..5175437 100644
+--- a/src/util.h
++++ b/src/util.h
+@@ -2,6 +2,11 @@
+ #ifndef FISH_UTIL_H
+ #define FISH_UTIL_H
+ 
++#include <stddef.h>
++#include <wctype.h>
++
++#include <vector>
++
+ /// Compares two wide character strings with an (arguably) intuitive ordering. This function tries
+ /// to order strings in a way which is intuitive to humans with regards to sorting strings
+ /// containing numbers.
+@@ -34,6 +39,37 @@ int wcsfilecmp(const wchar_t *a, const wchar_t *b);
+ /// wcsfilecmp, but frozen in time for glob usage.
+ int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b);
+ 
++/// Sort keys for strings which are to be compared with wcsfilecmp_glob(). Comparing two strings
++/// through their keys gives exactly the same result as wcsfilecmp_glob(), but it is much cheaper.
++/// This pays off when sorting many strings, where each string is compared many times.
++class wcsfilecmp_glob_keys_t {
++   public:
++    wcsfilecmp_glob_keys_t();
++
++    /// Add the key for \p str. The strings are numbered in the order in which they are added,
++    /// starting with 0. The string is not copied, so it must stay valid while this object is used.
++    void add(const wchar_t *str);
++
++    /// \return the result of wcsfilecmp_glob() for the strings with the numbers \p a and \p b.
++    int compare(size_t a, size_t b) const;
++
++   private:
++    struct key_t {
++        const wchar_t *str;  // the string itself
++        size_t start;        // where the key starts in elems_
++        size_t len;          // number of elements of the key
++    };
++    std::vector<key_t> keys_;
++    // The elements of all keys, one key after another.
++    std::vector<wint_t> elems_;
++    // The result of towlower() for the ASCII characters.
++    wint_t ascii_lower_[128];
++    // Whether the keys can be used. If not, we have to call wcsfilecmp_glob().
++    bool usable_{true};
++
++    wint_t lower(wchar_t c) const;
++};
++
+ /// Get the current time in microseconds since Jan 1, 1970.
+ long long get_time();
+ 
+diff --git a/src/wcstringutil.h b/src/wcstringutil.h
+index 4a768c0..9eec3d9 100644
+--- a/src/wcstringutil.h
++++ b/src/wcstringutil.h
+@@ -246,8 +246,22 @@ bool wcs2string_callback(const wchar_t *input, size_t len, const Func &func) {
+     mbstate_t state = {};
+     char converted[MB_LEN_MAX];
+ 
+-    for (size_t i = 0; i < len; i++) {
+-        wchar_t wc = input[i];
++    size_t i = 0;
++    while (i < len) {
++        // Fast path for runs of ASCII characters: these convert to themselves, so there is no need
++        // to go through wcrtomb() and the callback for every single one of them.
++        // Note we do not support character sets which are not supersets of ASCII.
++        if (static_cast<wint_t>(input[i]) <= 0x7F && std::mbsinit(&state)) {
++            char ascii[64];
++            size_t count = 0;
++            do {
++                ascii[count++] = static_cast<char>(input[i++]);
++            } while (i < len && count < sizeof ascii && static_cast<wint_t>(input[i]) <= 0x7F);
++            if (!func(ascii, count)) return false;
++            continue;
++        }
++
++        wchar_t wc = input[i++];
+         // TODO: this doesn't seem sound.
+         if (wc == INTERNAL_SEPARATOR) {
+             // do nothing
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..b41263d 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdint.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -201,8 +202,17 @@ static wildcard_result_t wildcard_complete_internal(const wchar_t *const str, si
+ 
+     // Maybe we have no more wildcards at all. This includes the empty string.
+     if (next_wc_char_pos == wcstring::npos) {
+-        // Try matching.
+-        maybe_t<string_fuzzy_match_t> match = string_fuzzy_match_string(wc, str);
++        // Try matching. Most often the wildcard is literally a prefix of the string, or equal to
++        // it; check for that before we go through the full fuzzy matching.
++        maybe_t<string_fuzzy_match_t> match;
++        if (std::wcsncmp(wc, str, wc_len) == 0) {
++            using match_t = string_fuzzy_match_t;
++            match = match_t{str[wc_len] == L'\0' ? match_t::contain_type_t::exact
++                                                 : match_t::contain_type_t::prefix,
++                            match_t::case_fold_t::samecase};
++        } else {
++            match = string_fuzzy_match_string(wc, str);
++        }
+         if (!match) return wildcard_result_t::no_match;
+ 
+         // If we're not allowing fuzzy match, then we require a prefix match.
+@@ -430,10 +440,66 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+     return COMPLETE_FILE_DESC;
+ }
+ 
++namespace {
++/// A directory entry that is a candidate for a completion.
++struct dir_entry_t {
++    /// The directory which contains the entry, for use with fstatat().
++    int dir_fd{-1};
++    /// The name of the entry, as returned by readdir().
++    const char *narrow_name{nullptr};
++    /// The type of the entry if readdir() could tell us, as the file type bits of the st_mode that
++    /// lstat() would report. If this is none, we have to call lstat() to find out.
++    maybe_t<mode_t> type{};
++};
++
++/// Reads the entries of a directory whose files we want to complete.
++class dir_entry_reader_t {
++    DIR *const dir_;
++    // Whether lstat() works for the entries of the directory. This is computed when first needed.
++    maybe_t<bool> can_lstat_{};
++
++    bool can_lstat() {
++        if (!can_lstat_) {
++            struct stat buf;
++            can_lstat_ = (fstatat(dirfd(dir_), ".", &buf, 0) == 0);
++        }
++        return *can_lstat_;
++    }
++
++   public:
++    explicit dir_entry_reader_t(DIR *dir) : dir_(dir) {}
++
++    /// Read the next entry into \p entry. \return false if there are no more entries.
++    /// The name of the entry is only valid until the next call.
++    bool next(dir_entry_t *entry) {
++        const struct dirent *dent = readdir(dir_);
++        if (!dent) return false;
++        entry->dir_fd = dirfd(dir_);
++        entry->narrow_name = dent->d_name;
++        entry->type = dirent_file_type(*dent);
++        // Reading a directory only requires read permission, but lstat() of its entries also
++        // requires search permission. If we don't have that, then lstat() fails for every entry;
++        // do not let the type from readdir() hide this.
++        if (entry->type && !can_lstat()) entry->type = none();
++        return true;
++    }
++};
++}  // namespace
++
++/// \return whether a file of the given type may be completed with the given flags, where
++/// \p type is as in dir_entry_t. This allows to cheaply reject most files which are not wanted.
++static bool file_type_may_complete(mode_t type, expand_flags_t expand_flags) {
++    // We don't know what a symbolic link points to.
++    if (S_ISLNK(type)) return true;
++    if ((expand_flags & expand_flag::directories_only) && !S_ISDIR(type)) return false;
++    if ((expand_flags & expand_flag::executables_only) && !S_ISREG(type)) return false;
++    return true;
++}
++
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+-/// up. Note that the filename came from a readdir() call, so we know it exists.
+-static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
++/// up. Note that the file was returned by a readdir() call, so we know it exists.
++static bool wildcard_test_flags_then_complete(const dir_entry_t &entry, const wcstring &filename,
+                                               const wchar_t *wc, expand_flags_t expand_flags,
+                                               completion_receiver_t *out) {
+     // Check if it will match before stat().
+@@ -441,17 +507,32 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+         return false;
+     }
+ 
++    const bool need_directory = expand_flags & expand_flag::directories_only;
++    const bool executables_only = expand_flags & expand_flag::executables_only;
++    const bool gen_descriptions = expand_flags & expand_flag::gen_descriptions;
++
++    // Avoid calling lstat() if readdir() gave us the type of the file and that is all we need to
++    // know about it. This is the case for symbolic links, which are resolved by stat(), and for
++    // directories. For any other file we may also need its permissions, to tell if it is
++    // executable, and its size, to describe it.
+     struct stat lstat_buf = {}, stat_buf = {};
+     int stat_res = -1;
+     int stat_errno = 0;
+-    int lstat_res = lwstat(filepath, &lstat_buf);
++    int lstat_res;
++    if (entry.type && (S_ISLNK(*entry.type) || S_ISDIR(*entry.type) ||
++                       !(executables_only || gen_descriptions))) {
++        lstat_buf.st_mode = *entry.type;
++        lstat_res = 0;
++    } else {
++        lstat_res = fstatat(entry.dir_fd, entry.narrow_name, &lstat_buf, AT_SYMLINK_NOFOLLOW);
++    }
+     if (lstat_res >= 0) {
+         if (S_ISLNK(lstat_buf.st_mode)) {
+-            stat_res = wstat(filepath, &stat_buf);
++            stat_res = fstatat(entry.dir_fd, entry.narrow_name, &stat_buf, 0);
+ 
+             if (stat_res < 0) {
+                 // In order to differentiate between e.g. broken symlinks and symlink loops, we also
+-                // need to know the error status of wstat.
++                // need to know the error status of stat.
+                 stat_errno = errno;
+             }
+         } else {
+@@ -464,12 +545,10 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     const bool is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
+     const bool is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
+ 
+-    const bool need_directory = expand_flags & expand_flag::directories_only;
+     if (need_directory && !is_directory) {
+         return false;
+     }
+ 
+-    const bool executables_only = expand_flags & expand_flag::executables_only;
+     if (executables_only && (!is_executable || fast_waccess(stat_buf, X_OK) != 0)) {
+         return false;
+     }
+@@ -480,19 +559,19 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     }
+ 
+     // Compute the description.
+-    wcstring desc;
+-    if (expand_flags & expand_flag::gen_descriptions) {
+-        desc = file_get_desc(lstat_res, lstat_buf, stat_res, stat_buf, stat_errno);
++    description_func_t desc_func;
++    if (gen_descriptions) {
++        wcstring desc = file_get_desc(lstat_res, lstat_buf, stat_res, stat_buf, stat_errno);
+ 
+         if (!is_directory && !is_executable && file_size >= 0) {
+             if (!desc.empty()) desc.append(L", ");
+             desc.append(format_size(file_size));
+         }
++        desc_func = const_desc(desc);
+     }
+ 
+     // Append a / if this is a directory. Note this requirement may be the only reason we have to
+     // call stat() in some cases.
+-    auto desc_func = const_desc(desc);
+     if (is_directory) {
+         return wildcard_complete(filename + L'/', wc, desc_func, out, expand_flags,
+                                  COMPLETE_NO_SPACE) == wildcard_result_t::match;
+@@ -618,19 +697,16 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
+-    void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
+-                                   const wcstring &wildcard, const wcstring &prefix) {
++    /// Try adding a completion for the file \p filename in the directory \p base_dir, where
++    /// \p entry is its directory entry.
++    void try_add_completion_result(const wcstring &base_dir, const wcstring &filename,
++                                   const dir_entry_t &entry, const wcstring &wildcard,
++                                   const wcstring &prefix) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
+-
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
+-
+         size_t before = this->resolved_completions->size();
+-        if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
++        if (wildcard_test_flags_then_complete(entry, filename, wildcard.c_str(), this->flags,
+                                               this->resolved_completions)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+@@ -650,6 +726,12 @@ class wildcard_expander_t {
+             // Only descend deepest unique for cd autosuggest and not for cd tab completion
+             // (issue #4402).
+             if (flags & expand_flag::special_for_cd_autosuggestion) {
++                wcstring abs_path = this->working_directory;
++                append_path_component(abs_path, base_dir + filename);
++
++                // We must normalize the path to allow 'cd ..' to operate on logical paths.
++                if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++
+                 wcstring unique_hierarchy = this->descend_unique_hierarchy(abs_path);
+                 if (!unique_hierarchy.empty()) {
+                     for (size_t i = before; i < after; i++) {
+@@ -718,10 +800,14 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         // Trailing slashes and accepting incomplete, e.g. `echo /xyz/<tab>`. Everything is added.
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
++            dir_entry_reader_t reader(dir);
++            dir_entry_t entry;
+             wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
++            while (reader.next(&entry) && !interrupted_or_overflowed()) {
++                if (entry.type && !file_type_may_complete(*entry.type, flags)) continue;
++                next = str2wcstring(entry.narrow_name);
+                 if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
++                    this->try_add_completion_result(base_dir, next, entry, L"", prefix);
+                 }
+             }
+             closedir(dir);
+@@ -836,11 +922,17 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
+     wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
+-        if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
+-        } else {
+-            // Normal wildcard expansion, not for completions.
++    if (flags & expand_flag::for_completions) {
++        dir_entry_reader_t reader(base_dir_fp);
++        dir_entry_t entry;
++        while (!interrupted_or_overflowed() && reader.next(&entry)) {
++            if (entry.type && !file_type_may_complete(*entry.type, flags)) continue;
++            name_str = str2wcstring(entry.narrow_name);
++            this->try_add_completion_result(base_dir, name_str, entry, wc, prefix);
++        }
++    } else {
++        // Normal wildcard expansion, not for completions.
++        while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+                 this->add_expansion_result(base_dir + name_str);
+             }
+diff --git a/src/wutil.cpp b/src/wutil.cpp
+index 406dc00..3d7b4b2 100644
+--- a/src/wutil.cpp
++++ b/src/wutil.cpp
+@@ -139,6 +139,33 @@ bool readdir_for_dirs(DIR *dir, std::string *out_name) {
+     return result != nullptr;
+ }
+ 
++maybe_t<mode_t> dirent_file_type(const struct dirent &entry) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    switch (entry.d_type) {
++        case DT_FIFO:
++            return static_cast<mode_t>(S_IFIFO);
++        case DT_CHR:
++            return static_cast<mode_t>(S_IFCHR);
++        case DT_DIR:
++            return static_cast<mode_t>(S_IFDIR);
++        case DT_BLK:
++            return static_cast<mode_t>(S_IFBLK);
++        case DT_REG:
++            return static_cast<mode_t>(S_IFREG);
++        case DT_LNK:
++            return static_cast<mode_t>(S_IFLNK);
++        case DT_SOCK:
++            return static_cast<mode_t>(S_IFSOCK);
++        default:
++            // DT_UNKNOWN, or some type that we do not know about.
++            break;
++    }
++#else
++    UNUSED(entry);
++#endif
++    return none();
++}
++
+ wcstring wgetcwd() {
+     char cwd[PATH_MAX];
+     char *res = getcwd(cwd, sizeof(cwd));
+diff --git a/src/wutil.h b/src/wutil.h
+index 84a77e6..ad60200 100644
+--- a/src/wutil.h
++++ b/src/wutil.h
+@@ -73,6 +73,12 @@ bool wreaddir_resolving(DIR *dir, const std::wstring &dir_path, wcstring &out_na
+ /// directories anyways.
+ bool readdir_for_dirs(DIR *dir, std::string *out_name);
+ 
++/// \return the type of the file that \p entry refers to, provided that readdir() was able to tell
++/// us. The type is given as the file type bits of the st_mode that lstat() would report (S_IFDIR,
++/// S_IFLNK, etc.), so symbolic links are not resolved. If this returns none, the type can only be
++/// determined by stat'ing the file.
++maybe_t<mode_t> dirent_file_type(const struct dirent &entry);
++
+ /// Wide character version of dirname().
+ std::wstring wdirname(std::wstring path);
+ 

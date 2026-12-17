@@ -1,0 +1,302 @@
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..868f805 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -104,6 +104,10 @@ type pageMap struct {
+ 
+ 	contentDataFileSeenItems *maps.Cache[string, map[uint64]bool]
+ 
++	// Lazily created reverse index of the taxonomy entries tree, used
++	// to speed up getTermsForPageInTaxonomy.
++	termsReverseIndex *termsReverseIndex
++
+ 	cfg contentMapConfig
+ }
+ 
+@@ -445,24 +449,122 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ 	return v
+ }
+ 
++// termEntryRef is a reference to an entry in the taxonomy entries tree.
++type termEntryRef struct {
++	// The full key of the entry, e.g. "/tags/blue/section0/mypage".
++	key string
++	// The taxonomy entry.
++	n *weightedContentNode
++}
++
++// termsReverseIndex is a lazily created reverse index of the taxonomy entries tree.
++// It maps a page path to the entries whose key ends with that path (in tree key order),
++// which makes looking up the terms for a page proportional to the number of terms
++// instead of a full scan of the taxonomy entries tree.
++type termsReverseIndex struct {
++	mu sync.RWMutex
++
++	// The built index, nil if not yet built.
++	index *termsReverseIndexData
++
++	// The generation of the taxonomy entries tree that the index was built from.
++	generation uint64
++}
++
++// termsReverseIndexData is an immutable snapshot of the taxonomy entries reverse index.
++type termsReverseIndexData struct {
++	// Maps a page path to the entries whose key ends with that path.
++	byPagePath map[string][]termEntryRef
++
++	// All entries in tree key order.
++	all []termEntryRef
++}
++
++// getTermsReverseIndex returns the current reverse index of the taxonomy entries tree,
++// rebuilding it if the tree has changed since it was last built.
++func (m *pageMap) getTermsReverseIndex() *termsReverseIndexData {
++	generation := m.treeTaxonomyEntries.Generation()
++
++	m.termsReverseIndex.mu.RLock()
++	if index := m.termsReverseIndex.index; index != nil && m.termsReverseIndex.generation == generation {
++		m.termsReverseIndex.mu.RUnlock()
++		return index
++	}
++	m.termsReverseIndex.mu.RUnlock()
++
++	m.termsReverseIndex.mu.Lock()
++	defer m.termsReverseIndex.mu.Unlock()
++	if index := m.termsReverseIndex.index; index != nil && m.termsReverseIndex.generation == m.treeTaxonomyEntries.Generation() {
++		return index
++	}
++
++	// Collect the set of page paths. This is the set of keys that the index
++	// will be queried with.
++	pagePaths := make(map[string]struct{})
++	w := &doctree.NodeShiftTreeWalker[contentNodeI]{
++		Tree:     m.treePages,
++		LockType: doctree.LockTypeRead,
++		Handle: func(s string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
++			if p, ok := n.(*pageState); ok {
++				pagePaths[p.Path()] = struct{}{}
++			}
++			return false, nil
++		},
++	}
++	if err := w.Walk(context.Background()); err != nil {
++		panic(err)
++	}
++
++	index := &termsReverseIndexData{
++		byPagePath: make(map[string][]termEntryRef),
++	}
++
++	// Walk the taxonomy entries tree in key order and register each entry for
++	// all suffixes of its key that are page paths.
++	err := m.treeTaxonomyEntries.WalkPrefix(
++		doctree.LockTypeRead,
++		"",
++		func(s string, n *weightedContentNode) (bool, error) {
++			index.all = append(index.all, termEntryRef{key: s, n: n})
++			for i := 0; i < len(s); i++ {
++				if s[i] != '/' {
++					continue
++				}
++				if _, ok := pagePaths[s[i:]]; ok {
++					index.byPagePath[s[i:]] = append(index.byPagePath[s[i:]], termEntryRef{key: s, n: n})
++				}
++			}
++			return false, nil
++		},
++	)
++	if err != nil {
++		panic(err)
++	}
++
++	m.termsReverseIndex.index = index
++	m.termsReverseIndex.generation = m.treeTaxonomyEntries.Generation()
++
++	return index
++}
++
+ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	prefix := paths.AddLeadingSlash(taxonomy)
+ 
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+ 		var pas page.Pages
+ 
+-		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+-			paths.AddTrailingSlash(prefix),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
+-				return false, nil
+-			},
+-		)
+-		if err != nil {
+-			return nil, err
++		index := m.getTermsReverseIndex()
++		refs := index.byPagePath[path]
++		if path == "" {
++			// The empty path is a suffix of all keys.
++			refs = index.all
++		}
++
++		prefix = paths.AddTrailingSlash(prefix)
++		for _, ref := range refs {
++			if strings.HasPrefix(ref.key, prefix) {
++				pas = append(pas, ref.n.term)
++			}
+ 		}
+ 
+ 		page.SortByDefault(pas)
+@@ -905,6 +1007,8 @@ func newPageMap(i int, s *Site, mcache *dynacache.Cache, pageTrees *pageTrees) *
+ 
+ 		contentDataFileSeenItems: maps.NewCache[string, map[uint64]bool](),
+ 
++		termsReverseIndex: &termsReverseIndex{},
++
+ 		cfg: contentMapConfig{
+ 			lang:                 s.Lang(),
+ 			taxonomyConfig:       taxonomiesConfig.Values(),
+diff --git a/hugolib/doctree/treeshifttree.go b/hugolib/doctree/treeshifttree.go
+index cd13b9f..76b52a7 100644
+--- a/hugolib/doctree/treeshifttree.go
++++ b/hugolib/doctree/treeshifttree.go
+@@ -13,6 +13,8 @@
+ 
+ package doctree
+ 
++import "sync/atomic"
++
+ var _ Tree[string] = (*TreeShiftTree[string])(nil)
+ 
+ type TreeShiftTree[T comparable] struct {
+@@ -27,6 +29,12 @@ type TreeShiftTree[T comparable] struct {
+ 
+ 	// Will be of length equal to the length of the dimension.
+ 	trees []*SimpleTree[T]
++
++	// generation is incremented on every mutation of this tree (in any dimension).
++	// It is shared between all shapes of the tree, and can be used to determine
++	// whether data structures derived from the tree (e.g. reverse indexes)
++	// need to be rebuilt.
++	generation *atomic.Uint64
+ }
+ 
+ func NewTreeShiftTree[T comparable](d, length int) *TreeShiftTree[T] {
+@@ -37,7 +45,17 @@ func NewTreeShiftTree[T comparable](d, length int) *TreeShiftTree[T] {
+ 	for i := 0; i < length; i++ {
+ 		trees[i] = NewSimpleTree[T]()
+ 	}
+-	return &TreeShiftTree[T]{d: d, trees: trees}
++	return &TreeShiftTree[T]{d: d, trees: trees, generation: &atomic.Uint64{}}
++}
++
++// Generation returns the current mutation generation of this tree.
++// See the generation field for more details.
++func (t *TreeShiftTree[T]) Generation() uint64 {
++	return t.generation.Load()
++}
++
++func (t *TreeShiftTree[T]) mutate() {
++	t.generation.Add(1)
+ }
+ 
+ func (t TreeShiftTree[T]) Shape(d, v int) *TreeShiftTree[T] {
+@@ -56,6 +74,7 @@ func (t *TreeShiftTree[T]) Get(s string) T {
+ }
+ 
+ func (t *TreeShiftTree[T]) DeleteAllFunc(s string, f func(s string, v T) bool) {
++	t.mutate()
+ 	for _, tt := range t.trees {
+ 		if v := tt.Get(s); v != t.zero {
+ 			if f(s, v) {
+@@ -71,6 +90,7 @@ func (t *TreeShiftTree[T]) LongestPrefix(s string) (string, T) {
+ }
+ 
+ func (t *TreeShiftTree[T]) Insert(s string, v T) T {
++	t.mutate()
+ 	return t.trees[t.v].Insert(s, v)
+ }
+ 
+@@ -100,12 +120,14 @@ func (t *TreeShiftTree[T]) LenRaw() int {
+ }
+ 
+ func (t *TreeShiftTree[T]) Delete(key string) {
++	t.mutate()
+ 	for _, tt := range t.trees {
+ 		tt.tree.Delete(key)
+ 	}
+ }
+ 
+ func (t *TreeShiftTree[T]) DeletePrefix(prefix string) int {
++	t.mutate()
+ 	var count int
+ 	for _, tt := range t.trees {
+ 		count += tt.tree.DeletePrefix(prefix)
+diff --git a/hugolib/page__content.go b/hugolib/page__content.go
+index 1119a8a..c00af33 100644
+--- a/hugolib/page__content.go
++++ b/hugolib/page__content.go
+@@ -468,6 +468,25 @@ func (c *contentParseInfo) readSourceAll() ([]byte, error) {
+ 	}
+ 	defer r.Close()
+ 
++	// Reading the source of a content file is a common operation, and most
++	// files are regular files where the size is known up front. Preallocate
++	// the buffer to avoid the incremental grow-and-copy in io.ReadAll.
++	if f, ok := r.(io.Seeker); ok {
++		if size, err := f.Seek(0, io.SeekEnd); err == nil {
++			if _, err := f.Seek(0, io.SeekStart); err == nil && size > 0 {
++				b := make([]byte, size)
++				if _, err := io.ReadFull(r, b); err == nil {
++					return b, nil
++				}
++				// Fall back to io.ReadAll below for any
++				// non-regular files (e.g. pipes).
++				if _, err := f.Seek(0, io.SeekStart); err != nil {
++					return nil, err
++				}
++			}
++		}
++	}
++
+ 	return io.ReadAll(r)
+ }
+ 
+diff --git a/markup/markup.go b/markup/markup.go
+index cd1c1f8..08136c2 100644
+--- a/markup/markup.go
++++ b/markup/markup.go
+@@ -92,8 +92,9 @@ func NewConverterProvider(cfg converter.ProviderConfig) (ConverterProvider, erro
+ 	}
+ 
+ 	return &converterRegistry{
+-		config:     cfg,
+-		converters: converters,
++		config:       cfg,
++		converters:   converters,
++		markupConfig: cfg.MarkupConfig(),
+ 	}, nil
+ }
+ 
+@@ -113,6 +114,11 @@ type converterRegistry struct {
+ 	converters map[string]converter.Provider
+ 
+ 	config converter.ProviderConfig
++
++	// markupConfig is the config used by GetMarkupConfig. The registry is
++	// immutable after initialization, so the (comparably large) config
++	// struct is copied out once and reused.
++	markupConfig markup_config.Config
+ }
+ 
+ func (r *converterRegistry) IsGoldmark(name string) bool {
+@@ -129,7 +135,7 @@ func (r *converterRegistry) GetHighlighter() highlight.Highlighter {
+ }
+ 
+ func (r *converterRegistry) GetMarkupConfig() markup_config.Config {
+-	return r.config.MarkupConfig()
++	return r.markupConfig
+ }
+ 
+ func addConverter(m map[string]converter.Provider, c converter.Provider, aliases ...string) {

@@ -1,0 +1,134 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..b3fcdaa 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -7,6 +7,10 @@
+ 
+ #include "zutil.h"
+ 
++#if defined(__AVX2__)
++#  include <immintrin.h>
++#endif
++
+ #define BASE 65521U     /* largest prime smaller than 65536 */
+ #define NMAX 5552
+ /* NMAX is the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1 */
+@@ -57,6 +61,56 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++#if defined(__AVX2__)
++#  if defined(__SIZEOF_LONG__) && __SIZEOF_LONG__ >= 8
++#    define ADLER32_AVX_BLOCK ((z_size_t)2 << 20)
++#  else
++#    define ADLER32_AVX_BLOCK NMAX
++#  endif
++
++/* Process a 64-byte group without the serial dependency between the two
++   Adler sums.  Coefficients 64 through 1 keep every maddubs pair from
++   saturating. */
++local unsigned long adler32_sum64(__m256i bytes0, __m256i bytes1) {
++    __m256i sums = _mm256_sad_epu8(bytes0, _mm256_setzero_si256());
++    sums = _mm256_add_epi64(sums,
++                            _mm256_sad_epu8(bytes1, _mm256_setzero_si256()));
++    __m128i low = _mm256_castsi256_si128(sums);
++    __m128i high = _mm256_extracti128_si256(sums, 1);
++    __m128i pair = _mm_add_epi64(low, high);
++    return (unsigned long)_mm_cvtsi128_si64(pair) +
++           (unsigned long)_mm_extract_epi64(pair, 1);
++}
++
++local __m256i adler32_weighted64_vec(__m256i bytes0, __m256i bytes1) {
++    const __m256i weights0 = _mm256_setr_epi8(
++        64, 63, 62, 61, 60, 59, 58, 57,
++        56, 55, 54, 53, 52, 51, 50, 49,
++        48, 47, 46, 45, 44, 43, 42, 41,
++        40, 39, 38, 37, 36, 35, 34, 33);
++    const __m256i weights1 = _mm256_setr_epi8(
++        32, 31, 30, 29, 28, 27, 26, 25,
++        24, 23, 22, 21, 20, 19, 18, 17,
++        16, 15, 14, 13, 12, 11, 10, 9,
++        8, 7, 6, 5, 4, 3, 2, 1);
++    __m256i sums = _mm256_madd_epi16(
++        _mm256_maddubs_epi16(bytes0, weights0), _mm256_set1_epi16(1));
++    sums = _mm256_add_epi32(sums, _mm256_madd_epi16(
++        _mm256_maddubs_epi16(bytes1, weights1), _mm256_set1_epi16(1)));
++    return sums;
++}
++
++local z_off64_t adler32_horizontal32(__m256i sums) {
++    __m256i low = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(sums));
++    __m256i high = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(sums, 1));
++    __m256i total = _mm256_add_epi64(low, high);
++    __m128i pair = _mm_add_epi64(_mm256_castsi256_si128(total),
++                                 _mm256_extracti128_si256(total, 1));
++    return (z_off64_t)_mm_cvtsi128_si64(pair) +
++           (z_off64_t)_mm_extract_epi64(pair, 1);
++}
++#endif
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -81,6 +135,61 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     if (buf == Z_NULL)
+         return 1L;
+ 
++#if defined(__AVX2__)
++    /* Accumulate the vector dot products for a complete safe block.  Only
++       the byte totals need to cross into scalar code for the block offsets;
++       the weighted vector is horizontally reduced once per block. */
++    while (len >= 128) {
++        z_size_t block = len >= ADLER32_AVX_BLOCK ? ADLER32_AVX_BLOCK : len;
++        z_size_t n = block & ~(z_size_t)127;
++        if (n < 128)
++            break;
++        unsigned long old = adler;
++        unsigned long total = 0;
++        unsigned long weighted_offset = 0;
++        unsigned long weighted_correction = 0;
++        __m256i weighted_vector = _mm256_setzero_si256();
++        z_size_t processed = 0;
++
++#if defined(__GNUC__)
++#  pragma GCC unroll 4
++#endif
++        while (processed < n) {
++            __m256i bytes0 = _mm256_loadu_si256((const __m256i *)(buf));
++            __m256i bytes1 = _mm256_loadu_si256((const __m256i *)(buf + 32));
++            __m256i bytes2 = _mm256_loadu_si256((const __m256i *)(buf + 64));
++            __m256i bytes3 = _mm256_loadu_si256((const __m256i *)(buf + 96));
++            unsigned long first64 = adler32_sum64(bytes0, bytes1);
++            unsigned long group_sum = first64 + adler32_sum64(bytes2, bytes3);
++
++            weighted_vector = _mm256_add_epi32(weighted_vector,
++                adler32_weighted64_vec(bytes0, bytes1));
++            weighted_vector = _mm256_add_epi32(weighted_vector,
++                adler32_weighted64_vec(bytes2, bytes3));
++            total += group_sum;
++            weighted_offset += (unsigned long)(n - processed - 128) *
++                               group_sum;
++            /* The first half's 128..65 weights are 64 plus 64..1. */
++            weighted_correction += 64 * first64;
++            buf += 128;
++            processed += 128;
++        }
++        adler = old + total;
++        {
++            z_off64_t weighted = adler32_horizontal32(weighted_vector);
++            unsigned long block_weighted = weighted_offset +
++                                           weighted_correction +
++                                           (unsigned long)weighted;
++            sum2 += (unsigned long)n * old + block_weighted;
++        }
++        /* Keep the vector lanes below 2^32 and the scalar sums in 64 bits. */
++        MOD(adler);
++        MOD(sum2);
++        len -= n;
++    }
++#  undef ADLER32_AVX_BLOCK
++#endif
++
+     /* in case short lengths are provided, keep it somewhat fast */
+     if (len < 16) {
+         while (len--) {

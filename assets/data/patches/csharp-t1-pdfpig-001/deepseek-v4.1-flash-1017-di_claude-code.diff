@@ -1,0 +1,669 @@
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..bde1d830 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -4,15 +4,17 @@ namespace UglyToad.PdfPig.Filters
+ {
+     using Core;
+     using System;
++    using System.Buffers.Binary;
+     using System.Collections.Generic;
+-    using Lzw;
+     using System.IO;
++    using System.Runtime.CompilerServices;
++    using System.Runtime.InteropServices;
+     using Tokens;
+     using Util;
+ 
+     /// <summary>
+     /// The LZW (Lempel-Ziv-Welch) filter is a variable-length, adaptive compression method
+-    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard. 
++    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard.
+     /// </summary>
+     public sealed class LzwFilter : IFilter
+     {
+@@ -26,7 +28,17 @@ namespace UglyToad.PdfPig.Filters
+         private const int NineBitBoundary = 511;
+         private const int TenBitBoundary = 1023;
+         private const int ElevenBitBoundary = 2047;
+-        
++
++        /// <summary>
++        /// The number of entries in the LZW string table (codes 0-4095 fit in 12 bits).
++        /// </summary>
++        private const int MaxTableSize = 4096;
++
++        /// <summary>
++        /// The first code assigned to a multi-byte sequence.
++        /// </summary>
++        private const int FirstFreeCode = 258;
++
+         /// <inheritdoc />
+         public bool IsSupported { get; } = true;
+ 
+@@ -48,107 +60,277 @@ namespace UglyToad.PdfPig.Filters
+ 
+         private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
+-            using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
++            // Decode the LZW codes into a plain byte buffer first. The historical implementation
++            // built a new byte[] for every table entry and copied the prefix sequence each time,
++            // which allocated (and copied) O(n * sequence length) data. Instead we store the table
++            // as parent/suffix links (the classic LZW decoder representation) and emit sequences
++            // by walking the links into a small stack, so the work is proportional to the output.
++            var decoded = DecodeLzw(input, isEarlyChange, out var decodedLength);
++
++            if (predictor > 1)
+             {
+-                var table = GetDefaultTable();
+-
+-                var codeBits = 9;
+-
+-                var data = new BitStream(input);
+-
+-                var codeOffset = isEarlyChange ? 0 : 1;
++                decodedLength = PngPredictor.DecodeInPlace(ref decoded, decodedLength, predictor, colors, bitsPerComponent, columns);
++            }
+ 
+-                var previous = -1;
++            return new Memory<byte>(decoded, 0, decodedLength);
++        }
+ 
+-                while (true)
++        private static byte[] DecodeLzw(ReadOnlySpan<byte> input, bool isEarlyChange, out int decodedLength)
++        {
++            // The extra 32 bytes are a write margin for the small-sequence copy fast path below.
++            var output = GC.AllocateUninitializedArray<byte>(Math.Max(256, input.Length * 3) + 32);
++
++            // Every table entry's byte sequence has already been written to the output at some
++            // earlier position, so a code can be decoded by copying from that position instead of
++            // walking a chain of parent links. For each code we remember how long its sequence is
++            // and, for sequences of at most 8 bytes, its first 8 bytes packed little-endian into a
++            // word. Short sequences (the overwhelming majority) are then written with a single
++            // 8-byte store from the small, cache-resident word table rather than a random load
++            // from the much larger output buffer.
++            Span<int> sequenceStart = stackalloc int[MaxTableSize];
++            Span<ushort> sequenceLength = stackalloc ushort[MaxTableSize];
++            Span<ulong> sequenceWord = stackalloc ulong[MaxTableSize];
++
++            var codeBits = 9;
++            var codeMask = 511u;
++            var nextWidthChange = NineBitBoundary + (isEarlyChange ? 0 : 1);
++            var codeOffset = isEarlyChange ? 0 : 1;
++
++            var previous = -1;
++            var previousLength = 0;
++            var previousWord = 0ul;
++            var nextCode = FirstFreeCode;
++
++            var outputPosition = 0;
++
++            var bitBuffer = 0ul;
++            var bitCount = 0;
++            var inputPosition = 0;
++            var inputLength = input.Length;
++
++            while (true)
++            {
++                // Refill the bit buffer four bytes at a time so that most codes can be read
++                // without touching memory again.
++                while (bitCount < codeBits)
+                 {
+-                    var next = data.Get(codeBits);
+-
+-                    if (next == EodMarker)
++                    if (inputPosition + 4 <= inputLength)
+                     {
+-                        break;
++                        bitBuffer = (bitBuffer << 32) | BinaryPrimitives.ReadUInt32BigEndian(input.Slice(inputPosition, 4));
++                        inputPosition += 4;
++                        bitCount += 32;
+                     }
+-
+-                    if (next == ClearTable)
++                    else if (inputPosition < inputLength)
+                     {
+-                        table = GetDefaultTable();
+-                        previous = -1;
+-                        codeBits = 9;
+-                        continue;
++                        bitBuffer = (bitBuffer << 8) | input[inputPosition++];
++                        bitCount += 8;
+                     }
+-
+-                    if (table.TryGetValue(next, out var b))
++                    else
+                     {
+-                        result.Write(b,0, b.Length);
+-
+-                        if (previous >= 0)
+-                        {
+-                            var lastSequence = table[previous];
++                        throw new InvalidOperationException("Reached the end of the bit stream while trying to read a code.");
++                    }
++                }
+ 
+-                            var newSequence = new byte[lastSequence.Length + 1];
++                var next = (int)((bitBuffer >> (bitCount - codeBits)) & codeMask);
++                bitCount -= codeBits;
+ 
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
++                if (next == EodMarker)
++                {
++                    break;
++                }
+ 
+-                            newSequence[lastSequence.Length] = b[0];
++                if (next == ClearTable)
++                {
++                    // Entries above FirstFreeCode are simply overwritten as they are re-added;
++                    // there is no need to reallocate or clear anything.
++                    nextCode = FirstFreeCode;
++                    previous = -1;
++                    previousLength = 0;
++                    previousWord = 0;
++                    codeBits = 9;
++                    codeMask = 511u;
++                    nextWidthChange = NineBitBoundary + codeOffset;
++                    continue;
++                }
+ 
+-                            table[table.Count] = newSequence;
+-                        }
+-                    }
+-                    else
+-                    {
+-                        var lastSequence = table[previous];
++                var isKwKwK = next >= nextCode;
++                var emissionStart = outputPosition;
+ 
+-                        var newSequence = new byte[lastSequence.Length + 1];
++                int currentLength;
++                ulong currentWord;
++                int firstByte;
+ 
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
++                if (next < 256)
++                {
++                    if (outputPosition + 1 > output.Length)
++                    {
++                        Grow(ref output, outputPosition + 1);
++                    }
+ 
+-                        newSequence[lastSequence.Length] = lastSequence[0];
++                    currentLength = 1;
++                    currentWord = (ulong)next;
++                    firstByte = next;
++                    output[outputPosition++] = (byte)next;
++                }
++                else if (!isKwKwK)
++                {
++                    // The sequence for this code was written earlier; copy it from there.
++                    var length = sequenceLength[next];
++                    currentLength = length;
++                    currentWord = sequenceWord[next];
++                    firstByte = (byte)currentWord;
+ 
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
++                    if (outputPosition + length + 32 > output.Length)
++                    {
++                        Grow(ref output, outputPosition + length);
+                     }
+ 
+-                    previous = next;
+-
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
++                    if (length <= 8)
+                     {
+-                        codeBits = 12;
++                        ref var destination = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(output), outputPosition);
++                        Unsafe.WriteUnaligned(ref destination, currentWord);
+                     }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
++                    else
+                     {
+-                        codeBits = 11;
++                        CopySequence(output, outputPosition, sequenceStart[next], length);
++                        sequenceStart[next] = emissionStart;
+                     }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
++
++                    outputPosition += length;
++                }
++                else
++                {
++                    // KwKwK: the sequence is the previous sequence followed by its first byte.
++                    var length = previousLength;
++                    var newLength = length + 1;
++                    currentLength = newLength;
++                    currentWord = length < 8
++                        ? (previousWord | ((ulong)(byte)previousWord << (length * 8)))
++                        : previousWord;
++                    firstByte = (byte)previousWord;
++
++                    if (outputPosition + newLength + 32 > output.Length)
+                     {
+-                        codeBits = 10;
++                        Grow(ref output, outputPosition + newLength);
++                    }
++
++                    if (newLength <= 8)
++                    {
++                        ref var destination = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(output), outputPosition);
++                        Unsafe.WriteUnaligned(ref destination, currentWord);
+                     }
+                     else
+                     {
+-                        codeBits = 9;
++                        var start = emissionStart - length;
++                        CopySequence(output, outputPosition, start, length);
++                        output[outputPosition + length] = output[start];
+                     }
++
++                    outputPosition += newLength;
+                 }
+ 
+-                result.Flush();
++                if (previous >= 0 && nextCode < MaxTableSize)
++                {
++                    // The new entry is the previous sequence followed by the first byte of the
++                    // sequence just emitted. The previous sequence ends exactly where the current
++                    // one starts, so the two bytes needed for the word are contiguous.
++                    var newLength = previousLength + 1;
++                    sequenceLength[nextCode] = (ushort)newLength;
++                    sequenceWord[nextCode] = previousLength < 8
++                        ? (previousWord | ((ulong)firstByte << (previousLength * 8)))
++                        : previousWord;
++                    if (newLength > 8)
++                    {
++                        sequenceStart[nextCode] = emissionStart - previousLength;
++                    }
++
++                    nextCode++;
+ 
+-                return output.AsMemory();
++                    if (nextCode == nextWidthChange)
++                    {
++                        if (codeBits == 9)
++                        {
++                            codeBits = 10;
++                            codeMask = 1023u;
++                            nextWidthChange = TenBitBoundary + codeOffset;
++                        }
++                        else if (codeBits == 10)
++                        {
++                            codeBits = 11;
++                            codeMask = 2047u;
++                            nextWidthChange = ElevenBitBoundary + codeOffset;
++                        }
++                        else
++                        {
++                            codeBits = 12;
++                            codeMask = 4095u;
++                            nextWidthChange = int.MaxValue;
++                        }
++                    }
++                }
++
++                previous = next;
++                previousLength = currentLength;
++                previousWord = currentWord;
+             }
++
++            // The buffer may be over-allocated; the caller only exposes the decoded prefix.
++            decodedLength = outputPosition;
++            return output;
+         }
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        /// <summary>
++        /// Copies a decoded sequence from an earlier position in the output buffer. Source and
++        /// destination never overlap, and the buffer always has at least 32 bytes of write margin
++        /// beyond the destination, so short sequences can be copied as whole machine words.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void CopySequence(byte[] output, int destination, int source, int length)
+         {
+-            var table = new Dictionary<int, byte[]>();
++            ref var sourceRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(output), source);
++            ref var destinationRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(output), destination);
+ 
+-            for (var i = 0; i < 256; i++)
++            if (length <= 8)
++            {
++                Unsafe.WriteUnaligned(ref destinationRef, Unsafe.ReadUnaligned<ulong>(ref sourceRef));
++            }
++            else if (length <= 16)
++            {
++                // Load everything before storing because the ranges can be adjacent.
++                var first = Unsafe.ReadUnaligned<ulong>(ref sourceRef);
++                var second = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref sourceRef, 8));
++                Unsafe.WriteUnaligned(ref destinationRef, first);
++                Unsafe.WriteUnaligned(ref Unsafe.Add(ref destinationRef, 8), second);
++            }
++            else if (length <= 32)
++            {
++                var first = Unsafe.ReadUnaligned<ulong>(ref sourceRef);
++                var second = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref sourceRef, 8));
++                var third = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref sourceRef, 16));
++                var fourth = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref sourceRef, 24));
++                Unsafe.WriteUnaligned(ref destinationRef, first);
++                Unsafe.WriteUnaligned(ref Unsafe.Add(ref destinationRef, 8), second);
++                Unsafe.WriteUnaligned(ref Unsafe.Add(ref destinationRef, 16), third);
++                Unsafe.WriteUnaligned(ref Unsafe.Add(ref destinationRef, 24), fourth);
++            }
++            else
+             {
+-                table[i] = [(byte)i];
++                output.AsSpan(source, length).CopyTo(output.AsSpan(destination, length));
+             }
++        }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++        private static void Grow(ref byte[] buffer, int required)
++        {
++            // Always keep a write margin for the word-sized small-sequence copy fast path.
++            required += 32;
++
++            var newSize = buffer.Length * 2;
++            if (newSize < required)
++            {
++                newSize = required;
++            }
+ 
+-            return table;
++            Array.Resize(ref buffer, newSize);
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/UglyToad.PdfPig/Filters/PngPredictor.cs b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+index 52af2832..04c36f05 100644
+--- a/src/UglyToad.PdfPig/Filters/PngPredictor.cs
++++ b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+@@ -2,6 +2,9 @@
+ {
+     using System;
+     using System.IO;
++    using System.Runtime.CompilerServices;
++    using System.Runtime.InteropServices;
++    using System.Runtime.Intrinsics;
+ 
+     // https://github.com/apache/pdfbox/blob/a53a70db16ea3133994120bcf1e216b9e760c05b/pdfbox/src/main/java/org/apache/pdfbox/filter/Predictor.java#L30
+ 
+@@ -19,7 +22,7 @@
+         /// <param name="columns">Number samples in a row, from decode parameters.</param>
+         /// <param name="actline">Current (active) line to decode. Data will be decoded in-place, i.e. - the contents of this buffer will be modified.</param>
+         /// <param name="lastline">The previous decoded line. When decoding the first line, this parameter should be an empty byte array of the same length as <c>actline</c>.</param>
+-        public static void DecodePredictorRow(int predictor, int colors, int bitsPerComponent, int columns, byte[] actline, byte[] lastline)
++        public static void DecodePredictorRow(int predictor, int colors, int bitsPerComponent, int columns, Span<byte> actline, ReadOnlySpan<byte> lastline)
+         {
+             if (predictor == 1)
+             {
+@@ -122,60 +125,117 @@
+                     break;
+ 
+                 case 11:
+-                    // PRED SUB
+-                    for (int p = bytesPerPixel; p < rowLength; p++)
+                     {
+-                        int sub = actline[p];
+-                        int left = actline[p - bytesPerPixel];
+-                        actline[p] = (byte)(sub + left);
++                        // PRED SUB
++                        ref var act = ref MemoryMarshal.GetReference(actline);
++                        for (int p = bytesPerPixel; p < rowLength; p++)
++                        {
++                            Unsafe.Add(ref act, p) = (byte)(Unsafe.Add(ref act, p) + Unsafe.Add(ref act, p - bytesPerPixel));
++                        }
+                     }
+                     break;
+ 
+                 case 12:
+-                    // PRED UP
+-                    for (int p = 0; p < rowLength; p++)
+                     {
+-                        int up = actline[p] & 0xff;
+-                        int prior = lastline[p] & 0xff;
+-                        actline[p] = (byte)((up + prior) & 0xff);
++                        // PRED UP
++                        ref var act = ref MemoryMarshal.GetReference(actline);
++                        ref var last = ref MemoryMarshal.GetReference(lastline);
++
++                        int p = 0;
++                        if (Vector256.IsHardwareAccelerated)
++                        {
++                            for (; p <= rowLength - Vector256<byte>.Count; p += Vector256<byte>.Count)
++                            {
++                                var current = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref act, p));
++                                var above = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref last, p));
++                                Unsafe.WriteUnaligned(ref Unsafe.Add(ref act, p), current + above);
++                            }
++                        }
++
++                        for (; p < rowLength; p++)
++                        {
++                            Unsafe.Add(ref act, p) = (byte)(Unsafe.Add(ref act, p) + Unsafe.Add(ref last, p));
++                        }
+                     }
+                     break;
+ 
+                 case 13:
+-                    // PRED AVG
+-                    for (int p = 0; p < rowLength; p++)
+                     {
+-                        int avg = actline[p] & 0xff;
+-                        int left = p - bytesPerPixel >= 0 ? actline[p - bytesPerPixel] & 0xff : 0;
+-                        int up = lastline[p] & 0xff;
+-                        actline[p] = (byte)((avg + (left + up) / 2) & 0xff);
++                        // PRED AVG
++                        ref var act = ref MemoryMarshal.GetReference(actline);
++                        ref var last = ref MemoryMarshal.GetReference(lastline);
++
++                        int p = 0;
++                        int first = Math.Min(bytesPerPixel, rowLength);
++                        for (; p < first; p++)
++                        {
++                            // left is zero for the first pixel of the row
++                            Unsafe.Add(ref act, p) = (byte)(Unsafe.Add(ref act, p) + (Unsafe.Add(ref last, p) >> 1));
++                        }
++
++                        for (; p < rowLength; p++)
++                        {
++                            int left = Unsafe.Add(ref act, p - bytesPerPixel);
++                            int up = Unsafe.Add(ref last, p);
++                            Unsafe.Add(ref act, p) = (byte)(Unsafe.Add(ref act, p) + ((left + up) >> 1));
++                        }
+                     }
+                     break;
+ 
+                 case 14:
+-                    // PRED PAETH
+-                    for (int p = 0; p < rowLength; p++)
+                     {
+-                        int paeth = actline[p] & 0xff;
+-                        int a = p - bytesPerPixel >= 0 ? actline[p - bytesPerPixel] & 0xff : 0;
+-                        int b = lastline[p] & 0xff;
+-                        int c = p - bytesPerPixel >= 0 ? lastline[p - bytesPerPixel] & 0xff : 0;
+-                        int value = a + b - c;
+-                        int absa = Math.Abs(value - a);
+-                        int absb = Math.Abs(value - b);
+-                        int absc = Math.Abs(value - c);
+-                        
+-                        if (absa <= absb && absa <= absc)
+-                        {
+-                            actline[p] = (byte)((paeth + a) & 0xff);
+-                        }
+-                        else if (absb <= absc)
++                        // PRED PAETH
++                        ref var act = ref MemoryMarshal.GetReference(actline);
++                        ref var last = ref MemoryMarshal.GetReference(lastline);
++
++                        int p = 0;
++                        int first = Math.Min(bytesPerPixel, rowLength);
++                        for (; p < first; p++)
+                         {
+-                            actline[p] = (byte)((paeth + b) & 0xff);
++                            // With no left or upper-left neighbour the predictor is always "up".
++                            Unsafe.Add(ref act, p) = (byte)(Unsafe.Add(ref act, p) + Unsafe.Add(ref last, p));
+                         }
+-                        else
++
++                        for (; p < rowLength; p++)
+                         {
+-                            actline[p] = (byte)((paeth + c) & 0xff);
++                            int paeth = Unsafe.Add(ref act, p);
++                            int a = Unsafe.Add(ref act, p - bytesPerPixel);
++                            int b = Unsafe.Add(ref last, p);
++                            int c = Unsafe.Add(ref last, p - bytesPerPixel);
++
++                            int absa = b - c;
++                            if (absa < 0)
++                            {
++                                absa = -absa;
++                            }
++
++                            int absb = a - c;
++                            if (absb < 0)
++                            {
++                                absb = -absb;
++                            }
++
++                            int absc = a + b - c - c;
++                            if (absc < 0)
++                            {
++                                absc = -absc;
++                            }
++
++                            int predictedValue;
++                            if (absa <= absb && absa <= absc)
++                            {
++                                predictedValue = a;
++                            }
++                            else if (absb <= absc)
++                            {
++                                predictedValue = b;
++                            }
++                            else
++                            {
++                                predictedValue = c;
++                            }
++
++                            Unsafe.Add(ref act, p) = (byte)(paeth + predictedValue);
+                         }
+                     }
+                     break;
+@@ -185,6 +245,108 @@
+             }
+         }
+ 
++        /// <summary>
++        /// Applies predictor decoding in place to <paramref name="buffer"/> and returns the number
++        /// of decoded bytes. The buffer is grown if a trailing partial row needs zero padding.
++        /// </summary>
++        /// <remarks>
++        /// This is equivalent to writing the data through <see cref="WrapPredictor"/> but avoids the
++        /// intermediate stream and per-row copies. For PNG predictors the decoded rows are always
++        /// no longer than the input, so the data is compacted towards the start of the buffer as
++        /// each row is processed.
++        /// </remarks>
++        public static int DecodeInPlace(ref byte[] buffer, int length, int predictor, int colors, int bitsPerComponent, int columns)
++        {
++            if (predictor <= 1 || length <= 0)
++            {
++                return length;
++            }
++
++            var rowLength = CalculateRowLength(colors, bitsPerComponent, columns);
++            if (rowLength <= 0)
++            {
++                return length;
++            }
++
++            byte[] zeroRow = null;
++
++            if (predictor >= 10)
++            {
++                // PNG predictor: every row starts with a filter type byte which is not part of
++                // the decoded output.
++                var inputPosition = 0;
++                var outputPosition = 0;
++
++                while (inputPosition < length)
++                {
++                    var rowPredictor = buffer[inputPosition++] + 10;
++
++                    if (inputPosition >= length)
++                    {
++                        // A trailing filter byte with no row data produces no output.
++                        break;
++                    }
++
++                    var available = Math.Min(rowLength, length - inputPosition);
++
++                    if (outputPosition != inputPosition)
++                    {
++                        // The destination is always before the source; CopyTo handles the overlap.
++                        buffer.AsSpan(inputPosition, available).CopyTo(buffer.AsSpan(outputPosition, available));
++                    }
++
++                    inputPosition += available;
++
++                    if (available < rowLength)
++                    {
++                        buffer.AsSpan(outputPosition + available, rowLength - available).Clear();
++                    }
++
++                    var lastRow = outputPosition >= rowLength
++                        ? buffer.AsSpan(outputPosition - rowLength, rowLength)
++                        : (zeroRow ??= new byte[rowLength]);
++
++                    DecodePredictorRow(rowPredictor, colors, bitsPerComponent, columns,
++                        buffer.AsSpan(outputPosition, rowLength), lastRow);
++
++                    outputPosition += rowLength;
++                }
++
++                return outputPosition;
++            }
++
++            // TIFF and other fixed predictors: rows of rowLength bytes with no prefix.
++            var rowCount = length / rowLength;
++            var remainder = length % rowLength;
++            if (remainder != 0)
++            {
++                rowCount++;
++            }
++
++            var outputLength = rowCount * rowLength;
++            if (outputLength > buffer.Length)
++            {
++                Array.Resize(ref buffer, outputLength);
++            }
++
++            if (remainder != 0)
++            {
++                buffer.AsSpan((rowCount - 1) * rowLength + remainder, rowLength - remainder).Clear();
++            }
++
++            for (var i = 0; i < rowCount; i++)
++            {
++                var lastRow = i > 0
++                    ? buffer.AsSpan((i - 1) * rowLength, rowLength)
++                    : (zeroRow ??= new byte[rowLength]);
++
++                DecodePredictorRow(predictor, colors, bitsPerComponent, columns,
++                    buffer.AsSpan(i * rowLength, rowLength), lastRow);
++            }
++
++            return outputLength;
++        }
++
+         public static int CalculateRowLength(int colors, int bitsPerComponent, int columns)
+         {
+             int bitsPerPixel = colors * bitsPerComponent;

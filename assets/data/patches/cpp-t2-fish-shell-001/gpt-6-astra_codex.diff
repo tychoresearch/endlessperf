@@ -1,0 +1,206 @@
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..53d2ad9 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -6,12 +6,15 @@
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <stdint.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <cwchar>
+ #include <functional>
+ #include <string>
+@@ -430,15 +433,42 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+     return COMPLETE_FILE_DESC;
+ }
+ 
++/// Whether a directory entry is a directory, if its type is known without resolving a symlink.
++static maybe_t<bool> dirent_is_directory(const struct dirent *entry) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    if (entry->d_type != DT_UNKNOWN && entry->d_type != DT_LNK) {
++        return entry->d_type == DT_DIR;
++    }
++#endif
++    return none();
++}
++
++/// Directory-entry types can replace stat only if we could search the directory. Otherwise
++/// stat would fail even for entries returned by readdir (e.g. a directory with mode 0644).
++static bool can_use_dirent_type(DIR *dir, expand_flags_t flags) {
++#if defined(HAVE_STRUCT_DIRENT_D_TYPE) && defined(AT_EACCESS)
++    return !(flags & expand_flag::gen_descriptions) &&
++           !(flags & expand_flag::executables_only) &&
++           faccessat(dirfd(dir), ".", X_OK, AT_EACCESS) == 0;
++#else
++    return false;
++#endif
++}
++
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+ /// up. Note that the filename came from a readdir() call, so we know it exists.
+ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
+                                               const wchar_t *wc, expand_flags_t expand_flags,
+-                                              completion_receiver_t *out) {
+-    // Check if it will match before stat().
+-    if (wildcard_complete(filename, wc, {}, nullptr, expand_flags, 0) != wildcard_result_t::match) {
+-        return false;
++                                              completion_receiver_t *out,
++                                              maybe_t<bool> known_directory) {
++    // Without descriptions or executable filtering, only the directory bit is needed.
++    if (known_directory && !(expand_flags & expand_flag::gen_descriptions) &&
++        !(expand_flags & expand_flag::executables_only)) {
++        if ((expand_flags & expand_flag::directories_only) && !*known_directory) return false;
++        return wildcard_complete(*known_directory ? filename + L'/' : filename, wc, {}, out,
++                                 expand_flags, *known_directory ? COMPLETE_NO_SPACE : 0) ==
++               wildcard_result_t::match;
+     }
+ 
+     struct stat lstat_buf = {}, stat_buf = {};
+@@ -526,6 +556,13 @@ class wildcard_expander_t {
+     // If we ever try to do parallel wildcard expansion we'll have to remove this
+     bool has_fuzzy_ancestor{false};
+ 
++    struct completion_directory_t {
++        // The path used to open the directory, encoded once for metadata lookups.
++        std::string path;
++        bool use_dirent_type;
++        size_t max_name_length;
++    };
++
+     /// We are a trailing slash - expand at the end.
+     void expand_trailing_slash(const wcstring &base_dir, const wcstring &prefix);
+ 
+@@ -618,20 +655,52 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
+-    void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
+-                                   const wcstring &wildcard, const wcstring &prefix) {
++    void try_add_completion_result(const wcstring &base_dir, const completion_directory_t &dir,
++                                   const struct dirent *entry, const wcstring &wildcard,
++                                   const wcstring &prefix) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
++        // Hidden entries require an explicit leading dot, even for fuzzy matching.
++        if (entry->d_name[0] == '.' && (wildcard.empty() || wildcard.front() != L'.')) return;
++
++        // Retain the full-path stat failure for names that would exceed the path length limit.
++        const bool fits_path = std::strlen(entry->d_name) <= dir.max_name_length;
++        maybe_t<bool> known_directory =
++            dir.use_dirent_type && fits_path ? dirent_is_directory(entry) : none();
++        if ((flags & expand_flag::directories_only) && known_directory && !*known_directory) {
++            return;
++        }
++        const wcstring filename = str2wcstring(entry->d_name);
++        // Match the name before constructing paths or querying metadata. This check must precede
++        // appending a slash, since that slash must not match a wildcard in the filename.
++        if (!wildcard.empty() &&
++            wildcard_complete(filename, wildcard.c_str(), {}, nullptr, flags, 0) !=
++                wildcard_result_t::match) {
++            return;
++        }
++        // cd normalizes . and .. against the logical path before querying metadata.
++        const bool logical_dot =
++            (flags & expand_flag::special_for_cd) && (filename == L"." || filename == L"..");
++        if (logical_dot) {
++            known_directory = none();
++        } else if (!known_directory && fits_path && !(flags & expand_flag::gen_descriptions) &&
++                   !(flags & expand_flag::executables_only)) {
++            // Symlinks and filesystems without d_type need only stat, not lstat followed by stat.
++            // Use the full path to preserve the symlink traversal limit across all components.
++            struct stat buf;
++            const std::string path = dir.path + entry->d_name;
++            known_directory = stat(path.c_str(), &buf) == 0 && S_ISDIR(buf.st_mode);
++        }
+ 
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        wcstring abs_path;
++        if (!known_directory || (flags & expand_flag::special_for_cd_autosuggestion)) {
++            abs_path = absolute_path(base_dir + filename);
++        }
+ 
+         size_t before = this->resolved_completions->size();
+         if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
+-                                              this->resolved_completions)) {
++                                              this->resolved_completions, known_directory)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+             // Note that prepend_token_prefix is a no-op unless COMPLETE_REPLACES_TOKEN is set
+@@ -664,7 +733,7 @@ class wildcard_expander_t {
+     }
+ 
+     // Helper to resolve using our prefix.
+-    DIR *open_dir(const wcstring &base_dir) const {
++    wcstring absolute_path(const wcstring &base_dir) const {
+         wcstring path = this->working_directory;
+         append_path_component(path, base_dir);
+         if (flags & expand_flag::special_for_cd) {
+@@ -672,7 +741,19 @@ class wildcard_expander_t {
+             // for example, cd ../<tab> should complete "without resolving symlinks".
+             path = normalize_path(path);
+         }
+-        return wopendir(path);
++        return path;
++    }
++
++    DIR *open_dir(const wcstring &base_dir) const { return wopendir(absolute_path(base_dir)); }
++
++    completion_directory_t completion_directory(DIR *dir, const wcstring &base_dir) const {
++        std::string path = wcs2string(absolute_path(base_dir));
++        if (!path.empty() && path.back() != '/') path.push_back('/');
++        size_t max_name_length = 0;
++#ifdef PATH_MAX
++        if (path.size() < PATH_MAX) max_name_length = PATH_MAX - path.size() - 1;
++#endif
++        return {std::move(path), can_use_dirent_type(dir, flags), max_name_length};
+     }
+ 
+    public:
+@@ -718,12 +799,7 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         // Trailing slashes and accepting incomplete, e.g. `echo /xyz/<tab>`. Everything is added.
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
+-            wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
+-                if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
+-                }
+-            }
++            this->expand_last_segment(base_dir, dir, L"", prefix);
+             closedir(dir);
+         }
+     }
+@@ -835,12 +911,17 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ 
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
+-    wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
++    const completion_directory_t dir = (flags & expand_flag::for_completions)
++                                           ? completion_directory(base_dir_fp, base_dir)
++                                           : completion_directory_t{{}, false, 0};
++    while (!interrupted_or_overflowed()) {
++        struct dirent *entry = readdir(base_dir_fp);
++        if (!entry) break;
+         if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
++            this->try_add_completion_result(base_dir, dir, entry, wc, prefix);
+         } else {
+             // Normal wildcard expansion, not for completions.
++            wcstring name_str = str2wcstring(entry->d_name);
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+                 this->add_expansion_result(base_dir + name_str);
+             }

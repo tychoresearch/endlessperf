@@ -1,0 +1,746 @@
+diff --git a/src/diff/base.js b/src/diff/base.js
+index b11e7e5..76287d9 100644
+--- a/src/diff/base.js
++++ b/src/diff/base.js
+@@ -1,5 +1,20 @@
++/* global Int32Array */
+ export default function Diff() {}
+ 
++// Edit runs, as recorded while walking the search triangle back to the origin.
++const COMMON = 0;
++const ADDED = 1;
++const REMOVED = 2;
++
++// The search triangle starts out with this many cells and is grown geometrically, so that
++// small diffs stay cheap while a large edit distance only pays for a few reallocations.
++const INITIAL_CELLS = 256;
++const GROWTH_FACTOR = 4;
++
++// Largest number of cells the search triangle is sized for in one step, which keeps a
++// loose bound on the edit distance from turning into a huge allocation.
++const PRESIZE_LIMIT = 1 << 24;
++
+ Diff.prototype = {
+   diff(oldString, newString, options = {}) {
+     let callback = options.callback;
+@@ -34,56 +49,134 @@ Diff.prototype = {
+       maxEditLength = Math.min(maxEditLength, options.maxEditLength);
+     }
+ 
+-    let bestPath = [{ newPos: -1, components: [] }];
++    // Token equality is resolved once per run instead of on every comparison. The common
++    // case - the stock equality with no comparator and no case folding - is then executed
++    // inline by the search loop below, which keeps the hot loop free of megamorphic calls
++    // out to user supplied code.
++    const stockEquality = !options.comparator && this.equals === Diff.prototype.equals;
++    const strictEquality = stockEquality && !options.ignoreCase;
++    const equals = strictEquality
++      ? null
++      : function(left, right) { return self.equals(left, right); };
++
++    // The furthest reaching position is recorded for every (edit length, diagonal) pair in
++    // a flat triangle: row d holds the d + 1 diagonals -d, -d + 2, ..., d of edit length d,
++    // each row bracketed by a cell that no path can reach so that the neighbours of the
++    // outermost diagonals need no special casing. Keeping the whole triangle rather than a
++    // single component list per diagonal means extending a path costs O(1) instead of a copy
++    // of everything found so far, which is what made a large edit distance cost a copy per
++    // diagonal per edit length. The edit script itself is recovered with a single walk back
++    // through the triangle once the end of both inputs has been reached, so the result is
++    // identical to following the paths as they were built.
++    //
++    // Positions are >= -1, so a value past every position and every diagonal is used to
++    // mark the cells that hold no path; the bounds checks of the search reject it without
++    // needing a test of their own.
++    const unreachable = newLen + oldLen + maxEditLength + 1;
++    const maxCells = (maxEditLength + 1) * (maxEditLength + 6) / 2;
++    let trace = null;
++
++    // Comparing tokens is by far the most frequent operation of the search and nearly
++    // every comparison fails, so string tokens also get a cheap content hash that settles
++    // those comparisons without looking at the strings. Building the hashes is linear in
++    // the input, so it is only started once the search is deep enough to dwarf that cost.
++    // A Diff that brings its own equality may opt in by overriding hashTokens with one
++    // that agrees with it; the stock hash is only used with the stock equality.
++    const canHash = stockEquality || this.hashTokens !== Diff.prototype.hashTokens;
++    let newHashes = null, oldHashes = null, hashesChecked = false;
++    let distanceBound = -1, boundChecked = false;
++    const hashThreshold = Math.sqrt(2 * (newLen + oldLen));
+ 
+     // Seed editLength = 0, i.e. the content starts with the same values
+-    let oldPos = this.extractCommon(bestPath[0], newString, oldString, 0);
+-    if (bestPath[0].newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
++    let newPos = -1, oldPos = -1;
++    if (strictEquality) {
++      while (newPos + 1 < newLen && oldPos + 1 < oldLen && newString[newPos + 1] === oldString[oldPos + 1]) {
++        newPos++;
++        oldPos++;
++      }
++    } else {
++      while (newPos + 1 < newLen && oldPos + 1 < oldLen && equals(newString[newPos + 1], oldString[oldPos + 1])) {
++        newPos++;
++        oldPos++;
++      }
++    }
++    if (newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+       // Identity per the equality and tokenizer
+       return done([{value: this.join(newString), count: newString.length}]);
+     }
++    trace = new Int32Array(Math.min(INITIAL_CELLS, maxCells));
++    trace[0] = unreachable;
++    trace[1] = newPos;
++    trace[2] = unreachable;
+ 
+     // Main worker method. checks all permutations of a given edit length for acceptance.
+     function execEditLength() {
+-      for (let diagonalPath = -1 * editLength; diagonalPath <= editLength; diagonalPath += 2) {
+-        let basePath;
+-        let addPath = bestPath[diagonalPath - 1],
+-            removePath = bestPath[diagonalPath + 1],
+-            oldPos = (removePath ? removePath.newPos : 0) - diagonalPath;
+-        if (addPath) {
+-          // No one else is going to attempt to use this value, clear it
+-          bestPath[diagonalPath - 1] = undefined;
++      const d = editLength;
++
++      if (!hashesChecked && canHash && d > hashThreshold) {
++        hashesChecked = true;
++        newHashes = self.hashTokens(newString);
++        if (newHashes !== null) {
++          oldHashes = self.hashTokens(oldString);
++          if (oldHashes === null) {
++            newHashes = null;
++          }
+         }
++      }
+ 
+-        let canAdd = addPath && addPath.newPos + 1 < newLen,
+-            canRemove = removePath && 0 <= oldPos && oldPos < oldLen;
+-        if (!canAdd && !canRemove) {
+-          // If this path is a terminal then prune
+-          bestPath[diagonalPath] = undefined;
+-          continue;
++      // The bound only pays off once the search is deeper than the point where the
++      // diagonals start to run out of budget, which takes a while longer than the hashes.
++      if (!boundChecked && newHashes !== null && d > 2 * hashThreshold) {
++        boundChecked = true;
++        distanceBound = editDistanceBound(
++          newString, oldString, newHashes, oldHashes, strictEquality, equals
++        );
++        // A bound this close to the depth already reached is worth sizing the triangle
++        // for in one go, as long as that is not a huge allocation for an input that may
++        // not need it after all.
++        if (distanceBound <= 8 * d) {
++          const needed = (distanceBound + 1) * (distanceBound + 6) / 2;
++          if (needed <= PRESIZE_LIMIT && needed > trace.length) {
++            const grown = new Int32Array(needed);
++            grown.set(trace);
++            trace = grown;
++          }
+         }
++      }
+ 
+-        // Select the diagonal that we want to branch from. We select the prior
+-        // path whose position in the new string is the farthest from the origin
+-        // and does not pass the bounds of the diff graph
+-        if (!canAdd || (canRemove && addPath.newPos < removePath.newPos)) {
+-          basePath = clonePath(removePath);
+-          self.pushComponent(basePath.components, undefined, true);
+-        } else {
+-          basePath = addPath; // No need to clone, we've pulled it from the list
+-          basePath.newPos++;
+-          self.pushComponent(basePath.components, true, undefined);
++      // Row d - 1 holds d cells and row d holds d + 1, each padded by one cell on both
++      // sides, so row d ends d + 3 cells after its start.
++      const rowEnd = (d * (d + 5)) / 2 + d + 3;
++      if (rowEnd > trace.length) {
++        let capacity = Math.min(maxCells, trace.length * GROWTH_FACTOR);
++        // Once the search is deep enough for the bound to be worth more than a guess at
++        // where it will end, the triangle is sized for the whole of it in one go. That
++        // has to leave the geometric growth in place when it is capped, or the next rows
++        // would each need a reallocation of the whole triangle.
++        if (distanceBound >= 0 && d >= distanceBound / 4) {
++          const needed = Math.min(maxCells, (distanceBound + 1) * (distanceBound + 6) / 2);
++          if (needed > capacity && needed <= PRESIZE_LIMIT) {
++            capacity = needed;
++          }
+         }
++        const grown = new Int32Array(capacity);
++        grown.set(trace);
++        trace = grown;
++      }
+ 
+-        oldPos = self.extractCommon(basePath, newString, oldString, diagonalPath);
++      const hit = searchRow(
++        trace, d, newString, oldString, newHashes, oldHashes,
++        newLen, oldLen, unreachable, strictEquality, equals, distanceBound
++      );
+ 
+-        // If we have hit the end of both strings, then we are done
+-        if (basePath.newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+-          return done(buildValues(self, basePath.components, newString, oldString, self.useLongestToken));
+-        } else {
+-          // Otherwise track this path as a potential candidate and continue.
+-          bestPath[diagonalPath] = basePath;
+-        }
++      if (hit !== null) {
++        return done(buildValues(
++          self,
++          buildComponents(trace, hit[0], hit[1], hit[2], newLen, oldLen),
++          newString,
++          oldString,
++          self.useLongestToken
++        ));
+       }
+ 
+       editLength++;
+@@ -115,6 +208,9 @@ Diff.prototype = {
+     }
+   },
+ 
++  // The two methods below built the component list of the paths of the old search. The
++  // search now records positions and recovers the components from them, but they stay for
++  // anything that drives them directly.
+   pushComponent(components, added, removed) {
+     let last = components[components.length - 1];
+     if (last && last.added === added && last.removed === removed) {
+@@ -155,14 +251,47 @@ Diff.prototype = {
+     }
+   },
+   removeEmpty(array) {
+-    let ret = [];
+-    for (let i = 0; i < array.length; i++) {
++    let len = array.length;
++
++    // Tokenizers that never emit an empty token - lines, for instance - can be copied in
++    // one go instead of element by element.
++    let i = 0;
++    while (i < len && array[i]) {
++      i++;
++    }
++    if (i === len) {
++      return array.slice();
++    }
++
++    let ret = array.slice(0, i);
++    for (; i < len; i++) {
+       if (array[i]) {
+         ret.push(array[i]);
+       }
+     }
+     return ret;
+   },
++  // A cheap content hash per token, used to reject the comparisons that make up almost all
++  // of the work of the search. Returns null when the tokens are not strings, whose
++  // equality is not something a hash of a few characters can decide. An override must
++  // hash equal tokens equally: two tokens that equals() considers equal may never get
++  // different hashes.
++  hashTokens(tokens) {
++    const ignoreCase = this.options.ignoreCase;
++    let len = tokens.length;
++    let hashes = new Int32Array(len);
++
++    for (let i = 0; i < len; i++) {
++      let token = tokens[i];
++      if (typeof token !== 'string') {
++        return null;
++      }
++
++      hashes[i] = tokenHash(ignoreCase ? token.toLowerCase() : token);
++    }
++
++    return hashes;
++  },
+   castInput(value) {
+     return value;
+   },
+@@ -174,6 +303,289 @@ Diff.prototype = {
+   }
+ };
+ 
++// A cheap content hash of a token: enough of its characters to tell tokens apart without
++// reading all of them, spread over the whole word so that the low end can be used as a
++// table index.
++export function tokenHash(token) {
++  const n = token.length;
++  let hash = (n * 31 + token.charCodeAt(0)) | 0;
++  hash = (hash * 31 + token.charCodeAt(n - 1)) | 0;
++  hash = (hash * 31 + token.charCodeAt(n >> 1)) | 0;
++  hash ^= hash >>> 16;
++  hash = Math.imul(hash, 0x85ebca6b);
++  hash ^= hash >>> 13;
++  hash = Math.imul(hash, 0xc2b2ae35);
++  return hash ^ (hash >>> 16);
++}
++
++// An upper bound on the edit distance, used to skip the diagonals that cannot reach the
++// end of both inputs within the budget that is left. The longest increasing run of
++// positions in the old input that match the new input in order is a common subsequence,
++// and the edit distance is newLen + oldLen - 2 * (length of the longest common
++// subsequence), so any common subsequence - however greedily it was found - bounds it.
++function editDistanceBound(newTokens, oldTokens, newHash, oldHash, strict, equals) {
++  const newLen = newTokens.length, oldLen = oldTokens.length;
++
++  // Counting sort of the old input by token hash, so that the tokens a new token could
++  // match sit next to each other. Bucket b ends up in order[starts[b] .. starts[b + 1]).
++  let bits = 4;
++  while ((1 << bits) < oldLen) {
++    bits++;
++  }
++  const bucketCount = 1 << bits, mask = bucketCount - 1;
++  const starts = new Int32Array(bucketCount + 2);
++  for (let i = 0; i < oldLen; i++) {
++    starts[(oldHash[i] & mask) + 2]++;
++  }
++  for (let b = 0; b < bucketCount; b++) {
++    starts[b + 2] += starts[b + 1];
++  }
++  const order = new Int32Array(oldLen);
++  for (let i = 0; i < oldLen; i++) {
++    order[starts[(oldHash[i] & mask) + 1]++] = i;
++  }
++
++  // Patience sorting over the positions that matched, in the order of the new input:
++  // tails holds, for every run length, the smallest old position that ends such a run.
++  const tails = new Int32Array(oldLen);
++  let longest = 0;
++
++  for (let j = 0; j < newLen; j++) {
++    const hash = newHash[j];
++    const bucket = hash & mask;
++    let match = -1;
++    for (let k = starts[bucket], end = starts[bucket + 1]; k < end; k++) {
++      const other = order[k];
++      if (oldHash[other] === hash
++          && (strict ? oldTokens[other] === newTokens[j] : equals(oldTokens[other], newTokens[j]))) {
++        match = other;
++        break;
++      }
++    }
++    if (match === -1) {
++      continue;
++    }
++
++    // Matches that continue the longest run so far - the usual case when the inputs
++    // mostly agree - need no search at all.
++    if (longest === 0 || tails[longest - 1] < match) {
++      tails[longest++] = match;
++      continue;
++    }
++
++    let low = 0, high = longest;
++    while (low < high) {
++      const middle = (low + high) >> 1;
++      if (tails[middle] < match) {
++        low = middle + 1;
++      } else {
++        high = middle;
++      }
++    }
++    tails[low] = match;
++    if (low === longest) {
++      longest++;
++    }
++  }
++
++  // A second subsequence, found by walking both inputs forward and taking every token
++  // that still occurs ahead of the last match. Matching a repeated token to its first
++  // occurrence, as above, says little about how much of the input can be kept in order,
++  // so this is only worth running when tokens repeat a lot - which is exactly when the
++  // first subsequence came out short.
++  if (longest * 4 < newLen + oldLen) {
++    const cursors = new Int32Array(bucketCount);
++    cursors.set(starts.subarray(0, bucketCount));
++    let ahead = -1, greedy = 0;
++
++    for (let j = 0; j < newLen; j++) {
++      const hash = newHash[j];
++      const bucket = hash & mask;
++      const end = starts[bucket + 1];
++      let k = cursors[bucket];
++      while (k < end && order[k] <= ahead) {
++        k++;
++      }
++      while (k < end) {
++        const other = order[k];
++        if (oldHash[other] === hash
++            && (strict ? oldTokens[other] === newTokens[j] : equals(oldTokens[other], newTokens[j]))) {
++          ahead = other;
++          greedy++;
++          k++;
++          break;
++        }
++        k++;
++      }
++      cursors[bucket] = k;
++    }
++
++    if (greedy > longest) {
++      longest = greedy;
++    }
++  }
++
++  return newLen + oldLen - 2 * longest;
++}
++
++// One step of the search: fills the row of the triangle for edit length d, and returns
++// [d, index, newPos] for the cell that reached the end of both inputs - the first one in
++// diagonal order - or null when this edit length did not get there. Kept out of the
++// closure above so that everything the loop reads is a plain parameter.
++function searchRow(cells, d, newTokens, oldTokens, newHash, oldHash, newLen, oldLen, unreachable, strict, equals, distanceBound) {
++  // Row d - 1 holds d cells and row d holds d + 1, each bracketed by a cell that no path
++  // can reach; + 1 steps over the padding in front of the row.
++  const prevBase = ((d - 1) * (d + 4)) / 2 + 1;
++  const curBase = (d * (d + 5)) / 2 + 1;
++  const newLimit = newLen - 1;
++  const hashed = newHash !== null;
++
++  // A diagonal that is further from the diagonal of the end point than the edits left in
++  // the budget can never get there, so once an upper bound on the edit distance is known
++  // the search only walks the band that can still make it. The cells just outside of it
++  // are never read by the cells inside it - their neighbours are one diagonal closer, and
++  // so one edit closer to the bound - which leaves every path that matters untouched.
++  let first = 0, last = d;
++  if (distanceBound >= 0) {
++    const reach = distanceBound - d;
++    const endDiagonal = newLen - oldLen;
++    first = Math.max(0, Math.ceil((endDiagonal - reach + d) / 2));
++    last = Math.min(d, Math.floor((endDiagonal + reach + d) / 2));
++    if (first > last) {
++      // The search outran the bound, which cannot happen while the bound holds; searching
++      // the whole row keeps the triangle consistent with what the next row reads.
++      first = 0;
++      last = d;
++    }
++  }
++
++  // The cells just outside of the searched band, which are also the padding of a row that
++  // is searched in full, have to read as unreachable.
++  cells[curBase + first - 1] = unreachable;
++  cells[curBase + last + 1] = unreachable;
++
++  for (let i = first, diagonal = 2 * first - d; i <= last; i++, diagonal += 2) {
++    // The two candidates this diagonal can be reached from are the neighbouring
++    // diagonals of the previous edit length.
++    const addPos = cells[prevBase + i - 1];
++    const removePos = cells[prevBase + i];
++
++    const canAdd = addPos < newLimit;
++    const removeOldPos = removePos - diagonal;
++    const canRemove = removeOldPos >= 0 && removeOldPos < oldLen;
++    if (!canAdd && !canRemove) {
++      // If this path is a terminal then prune
++      cells[curBase + i] = unreachable;
++      continue;
++    }
++
++    // Select the diagonal that we want to branch from. We select the prior
++    // path whose position in the new string is the farthest from the origin
++    // and does not pass the bounds of the diff graph
++    let x;
++    if (!canAdd || (canRemove && addPos < removePos)) {
++      x = removePos;
++    } else {
++      x = addPos + 1;
++    }
++
++    // Follow the diagonal for as long as the two inputs agree. The position in the old
++    // string is always x - diagonal, so it does not need to be tracked here.
++    const oldLimit = oldLen + diagonal - 1;
++    while (x < newLimit && x < oldLimit) {
++      const y = x - diagonal + 1;
++      if (hashed && newHash[x + 1] !== oldHash[y]) {
++        break;
++      }
++      if (strict ? newTokens[x + 1] !== oldTokens[y] : !equals(newTokens[x + 1], oldTokens[y])) {
++        break;
++      }
++      x++;
++    }
++
++    cells[curBase + i] = x;
++
++    // If we have hit the end of both strings, then we are done
++    if (x >= newLimit && x >= oldLimit) {
++      return [d, i, x];
++    }
++  }
++
++  return null;
++}
++
++// Recovers the edit script for the cell (editLength, index) that reached the end of both
++// inputs, by walking the search triangle back to the origin. Runs are collected in reverse
++// order; adjacent runs of the same kind of edit are merged the same way pushComponent
++// merges them while building a path forwards.
++function buildComponents(cells, editLength, index, newPos, newLen, oldLen) {
++  const newLimit = newLen - 1;
++  let kinds = [], counts = [];
++  let d = editLength, i = index, x = newPos;
++
++  while (d > 0) {
++    const prevBase = ((d - 1) * (d + 4)) / 2 + 1;
++    const diagonal = 2 * i - d;
++    const addPos = cells[prevBase + i - 1];
++    const removePos = cells[prevBase + i];
++
++    const canAdd = addPos < newLimit;
++    const removeOldPos = removePos - diagonal;
++    const canRemove = removeOldPos >= 0 && removeOldPos < oldLen;
++
++    let kind, from, step;
++    if (!canAdd || (canRemove && addPos < removePos)) {
++      kind = REMOVED;
++      from = removePos;
++      step = 0;
++    } else {
++      kind = ADDED;
++      from = addPos;
++      step = 1;
++    }
++
++    // The diagonal move, followed by the common run that was consumed after it.
++    const common = x - from - step;
++    if (common > 0) {
++      kinds.push(COMMON);
++      counts.push(common);
++    }
++
++    const last = kinds.length - 1;
++    if (last >= 0 && kinds[last] === kind) {
++      counts[last]++;
++    } else {
++      kinds.push(kind);
++      counts.push(1);
++    }
++
++    x = from;
++    if (kind === ADDED) {
++      i--;
++    }
++    d--;
++  }
++
++  // The origin diagonal holds nothing but the common prefix that was consumed up front.
++  if (x + 1 > 0) {
++    kinds.push(COMMON);
++    counts.push(x + 1);
++  }
++
++  let components = [];
++  for (let j = kinds.length - 1; j >= 0; j--) {
++    const kind = kinds[j], count = counts[j];
++    if (kind === COMMON) {
++      components.push({count: count});
++    } else if (kind === ADDED) {
++      components.push({count: count, added: true, removed: undefined});
++    } else {
++      components.push({count: count, added: undefined, removed: true});
++    }
++  }
++  return components;
++}
++
+ function buildValues(diff, components, newString, oldString, useLongestToken) {
+   let componentPos = 0,
+       componentLen = components.length,
+@@ -229,7 +641,3 @@ function buildValues(diff, components, newString, oldString, useLongestToken) {
+ 
+   return components;
+ }
+-
+-function clonePath(path) {
+-  return { newPos: path.newPos, components: path.components.slice(0) };
+-}
+diff --git a/src/diff/line.js b/src/diff/line.js
+index f9b4f49..794e100 100644
+--- a/src/diff/line.js
++++ b/src/diff/line.js
+@@ -3,26 +3,50 @@ import {generateOptions} from '../util/params';
+ 
+ export const lineDiff = new Diff();
+ lineDiff.tokenize = function(value) {
+-  let retLines = [],
+-      linesAndNewlines = value.split(/(\n|\r\n)/);
++  // Walk the line separators directly rather than splitting on them: every token is then
++  // a single slice of the input instead of a content/separator pair that has to be merged
++  // back together afterwards.
++  const newlineIsToken = this.options.newlineIsToken;
++  const ignoreWhitespace = this.options.ignoreWhitespace;
++  const len = value.length;
++  let retLines = [];
++  let start = 0;
++  let newline = value.indexOf('\n', start);
+ 
+-  // Ignore the final empty token that occurs if the string ends with a new line
+-  if (!linesAndNewlines[linesAndNewlines.length - 1]) {
+-    linesAndNewlines.pop();
+-  }
+-
+-  // Merge the content and line separators into single tokens
+-  for (let i = 0; i < linesAndNewlines.length; i++) {
+-    let line = linesAndNewlines[i];
+-
+-    if (i % 2 && !this.options.newlineIsToken) {
+-      retLines[retLines.length - 1] += line;
++  while (newline !== -1) {
++    if (!newlineIsToken && !ignoreWhitespace) {
++      retLines.push(value.slice(start, newline + 1));
+     } else {
+-      if (this.options.ignoreWhitespace) {
++      // A carriage return directly in front of the newline belongs to the separator
++      const contentEnd = newline > start && value.charCodeAt(newline - 1) === 13 ? newline - 1 : newline;
++      let line = value.slice(start, contentEnd);
++      if (ignoreWhitespace) {
+         line = line.trim();
+       }
+-      retLines.push(line);
++      // Merge the content and line separator into a single token
++      if (newlineIsToken) {
++        retLines.push(line);
++        let separator = value.slice(contentEnd, newline + 1);
++        if (ignoreWhitespace) {
++          separator = separator.trim();
++        }
++        retLines.push(separator);
++      } else {
++        retLines.push(line + value.slice(contentEnd, newline + 1));
++      }
++    }
++
++    start = newline + 1;
++    newline = value.indexOf('\n', start);
++  }
++
++  // Whatever follows the last separator is a line of its own, unless it is empty
++  if (start < len) {
++    let line = value.slice(start, len);
++    if (ignoreWhitespace) {
++      line = line.trim();
+     }
++    retLines.push(line);
+   }
+ 
+   return retLines;
+diff --git a/src/diff/word.js b/src/diff/word.js
+index 6d8741d..4c9b8b0 100644
+--- a/src/diff/word.js
++++ b/src/diff/word.js
+@@ -1,4 +1,5 @@
+-import Diff from './base';
++/* global Int32Array */
++import Diff, {tokenHash} from './base';
+ import {generateOptions} from '../util/params';
+ 
+ // Based on https://en.wikipedia.org/wiki/Latin_script_in_Unicode
+@@ -50,6 +51,33 @@ wordDiff.tokenize = function(value) {
+   return tokens;
+ };
+ 
++// Hashes that agree with equals above: tokens that are equal - which, when whitespace is
++// ignored, includes any two runs of whitespace - always end up with the same hash.
++wordDiff.hashTokens = function(tokens) {
++  const ignoreCase = this.options.ignoreCase;
++  const ignoreWhitespace = this.options.ignoreWhitespace;
++  const len = tokens.length;
++  const hashes = new Int32Array(len);
++
++  for (let i = 0; i < len; i++) {
++    let token = tokens[i];
++    if (typeof token !== 'string') {
++      return null;
++    }
++    if (ignoreCase) {
++      token = token.toLowerCase();
++    }
++    if (ignoreWhitespace && !reWhitespace.test(token)) {
++      hashes[i] = 0;
++      continue;
++    }
++
++    hashes[i] = tokenHash(token);
++  }
++
++  return hashes;
++};
++
+ export function diffWords(oldStr, newStr, options) {
+   options = generateOptions(options, {ignoreWhitespace: true});
+   return wordDiff.diff(oldStr, newStr, options);
+diff --git a/src/patch/create.js b/src/patch/create.js
+index 3848654..911b50b 100644
+--- a/src/patch/create.js
++++ b/src/patch/create.js
+@@ -1,5 +1,15 @@
+ import {diffLines} from '../diff/line';
+ 
++// The lines of a chunk of text, without the empty line that a trailing newline would
++// otherwise produce.
++function splitLines(value) {
++  let lines = value.split('\n');
++  if (value.charCodeAt(value.length - 1) === 10) {
++    lines.pop();
++  }
++  return lines;
++}
++
+ export function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHeader, newHeader, options) {
+   if (!options) {
+     options = {};
+@@ -19,12 +29,20 @@ export function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHea
+     return lines.map(function(entry) { return ' ' + entry; });
+   }
+ 
++  // Appends prefixed copies of the lines to a hunk. Pushing them one by one keeps the
++  // size of a hunk off the call stack, which spreading them does not.
++  function pushLines(target, lines, prefix) {
++    for (let j = 0; j < lines.length; j++) {
++      target.push(prefix + lines[j]);
++    }
++  }
++
+   let hunks = [];
+   let oldRangeStart = 0, newRangeStart = 0, curRange = [],
+       oldLine = 1, newLine = 1;
+   for (let i = 0; i < diff.length; i++) {
+     const current = diff[i],
+-          lines = current.lines || current.value.replace(/\n$/, '').split('\n');
++          lines = current.lines || splitLines(current.value);
+     current.lines = lines;
+ 
+     if (current.added || current.removed) {
+@@ -42,9 +60,7 @@ export function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHea
+       }
+ 
+       // Output our changes
+-      curRange.push(... lines.map(function(entry) {
+-        return (current.added ? '+' : '-') + entry;
+-      }));
++      pushLines(curRange, lines, current.added ? '+' : '-');
+ 
+       // Track the updated file position
+       if (current.added) {
+@@ -58,11 +74,11 @@ export function structuredPatch(oldFileName, newFileName, oldStr, newStr, oldHea
+         // Close out any changes that have been output (or join overlapping)
+         if (lines.length <= options.context * 2 && i < diff.length - 2) {
+           // Overlapping
+-          curRange.push(... contextLines(lines));
++          pushLines(curRange, lines, ' ');
+         } else {
+           // end the range and output
+           let contextSize = Math.min(lines.length, options.context);
+-          curRange.push(... contextLines(lines.slice(0, contextSize)));
++          pushLines(curRange, lines.slice(0, contextSize), ' ');
+ 
+           let hunk = {
+             oldStart: oldRangeStart,
+@@ -129,7 +145,9 @@ export function formatPatch(diff) {
+       + ' +' + hunk.newStart + ',' + hunk.newLines
+       + ' @@'
+     );
+-    ret.push.apply(ret, hunk.lines);
++    for (let j = 0; j < hunk.lines.length; j++) {
++      ret.push(hunk.lines[j]);
++    }
+   }
+ 
+   return ret.join('\n') + '\n';

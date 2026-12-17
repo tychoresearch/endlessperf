@@ -1,0 +1,2478 @@
+diff --git a/unicode/bidi/bidi.go b/unicode/bidi/bidi.go
+index fd05760..f5d1da2 100644
+--- a/unicode/bidi/bidi.go
++++ b/unicode/bidi/bidi.go
+@@ -18,6 +18,9 @@ package bidi // import "golang.org/x/text/unicode/bidi"
+ 
+ import (
+ 	"bytes"
++	"math"
++	"unicode/utf8"
++	"unsafe"
+ )
+ 
+ // This API tries to avoid dealing with embedding levels for now. Under the hood
+@@ -82,58 +85,921 @@ type Paragraph struct {
+ 	pairValues []rune
+ 	runes      []rune
+ 	options    options
++
++	// src is the original text when it is valid UTF-8, so Run.String can
++	// return a substring instead of re-encoding runes. off[i] is the byte
++	// offset of rune i; off[len(runes)] == len(src).
++	src      string
++	off      []int32
++	canSlice bool
++
++	// Flags gathered while classifying, so Order can skip work.
++	hasFormat   bool
++	hasBracket  bool
++	hasSeg      bool // initial types contain a segment separator (rule L1)
++	seenStrong  bool
++	firstStrong Class
++	classMask   uint32 // bit c is set when class c occurs in types
++
++	// Scratch reused across Order and Line calls on this Paragraph.
++	cur  []Class
++	lvls []level
++
++	// Run metadata reused by orderFast. The returned Ordering does not alias it.
++	rf []int
++	rt []int
++	rd []Direction
++	bf []int
++	bt []int
++
++	// Span encoding for text whose classes are only L, R, EN, ES, CS, WS and ON
++	// (no brackets, isolates, AL, ET, AN, NSM or segment separators). types is
++	// sized but not filled; spR/spB are exclusive rune and byte ends of each
++	// span, spK its kind. spanFull means the spans cover every rune, including
++	// an unclassified tail. ascii means a rune index is a byte offset.
++	spanOK   bool
++	spanFull bool
++	ascii    bool
++	spR      []int32
++	spB      []int32
++	spK      []uint8
++
++	// Scratch for the last Ordering. SetBytes/SetString invalidate that
++	// Ordering, after which Order may reuse these slices. A second Order
++	// without SetString allocates so a previously returned Ordering stays intact.
++	ordLive  bool
++	ordDir   []Direction
++	ordStart []int
++	ordEnd   []int
++	ordText  []string
++	ordB0    []int32
++	ordB1    []int32
+ }
+ 
+-// Initialize the p.pairTypes, p.pairValues and p.types from the input previously
+-// set by p.SetBytes() or p.SetString(). Also limit the input up to (and including) a paragraph
+-// separator (bidi class B).
+-//
+-// The function p.Order() needs these values to be set, so this preparation could be postponed.
+-// But since the SetBytes and SetStrings functions return the length of the input up to the paragraph
+-// separator, the whole input needs to be processed anyway and should not be done twice.
++// fffdProps is the bidi properties of U+FFFD. bytes.Runes substitutes that
++// rune for an ill-formed byte, and the classifier used to call LookupRune on
++// it, whose reported size is 3.
++var fffdProps, fffdSize = LookupRune(utf8.RuneError)
++
++// Span kinds for trySpans. Zero is unused so a cleared buffer is obvious.
++const (
++	kindNum uint8 = iota + 1
++	kindR
++	kindN
++)
++
++// trySpans classifies b when every class is in {L, R, EN, ES, CS, WS, ON, B}
++// and there are no brackets. It records maximal spans of European numbers
++// (including W4 separators), R and other neutrals. Mixed L and R, or any other
++// class, returns ok=false so classifyBytes can take over.
+ //
+-// The function has the same return values as SetBytes() / SetString()
+-func (p *Paragraph) prepareInput() (n int, err error) {
+-	p.runes = bytes.Runes(p.p)
++// The open span is kept in local variables and appended only when its kind
++// changes, so a run of digits does not write the span arrays.
++func (p *Paragraph) trySpans(b []byte) (int, bool) {
++	p.spanOK = false
++	p.spanFull = false
++	if len(b) > math.MaxInt32 {
++		return 0, false
++	}
++	p.spK = p.spK[:0]
++	p.spR = p.spR[:0]
++	p.spB = p.spB[:0]
++
++	nb := len(b)
++	bytePos := 0
++	pos := 0
++	bytecount := 0
++	var mask uint32
++	ascii := true
++	recording := true
++	hasL := false
++	hasR := false
++	seen := false
++	first := unknownClass
++	var spanKind uint8
++	spanning := false
++
++	// openKind starts a span of kind, closing the previous one at atRune/atByte.
++	openKind := func(kind uint8, atRune, atByte int) {
++		if !recording {
++			return
++		}
++		if spanning && spanKind == kind {
++			return
++		}
++		if spanning {
++			p.spK = append(p.spK, spanKind)
++			p.spR = append(p.spR, int32(atRune))
++			p.spB = append(p.spB, int32(atByte))
++		}
++		spanning = true
++		spanKind = kind
++	}
++	flush := func(atRune, atByte int) {
++		if spanning {
++			p.spK = append(p.spK, spanKind)
++			p.spR = append(p.spR, int32(atRune))
++			p.spB = append(p.spB, int32(atByte))
++			spanning = false
++		}
++	}
++
++	for bytePos < nb {
++		c := b[bytePos]
++		if c >= '0' && c <= '9' {
++			startB := bytePos
++			bytePos++
++			for bytePos < nb && b[bytePos] >= '0' && b[bytePos] <= '9' {
++				bytePos++
++			}
++			openKind(kindNum, pos, startB)
++			pos += bytePos - startB
++			bytecount += bytePos - startB
++			mask |= uint32(1) << EN
++			continue
++		}
++		if c == ' ' {
++			openKind(kindN, pos, bytePos)
++			bytePos++
++			pos++
++			bytecount++
++			mask |= uint32(1) << WS
++			continue
++		}
++		// ASCII separators that W4 may absorb into a number.
++		if c == '.' || c == ',' || c == ':' || c == '/' || c == '+' || c == '-' {
++			clsBit := uint32(1) << CS
++			if c == '+' || c == '-' {
++				clsBit = uint32(1) << ES
++			}
++			join := spanning && spanKind == kindNum && bytePos+1 < nb && b[bytePos+1] >= '0' && b[bytePos+1] <= '9'
++			if !join {
++				openKind(kindN, pos, bytePos)
++			}
++			bytePos++
++			pos++
++			bytecount++
++			mask |= clsBit
++			continue
++		}
++
++		var cls Class
++		var size, propSize int
++		if c < utf8.RuneSelf {
++			e := bidiValues[c]
++			if e&0xF0 != 0 {
++				return 0, false
++			}
++			cls = Class(e & 0x0F)
++			size, propSize = 1, 1
++		} else {
++			ascii = false
++			r, sz := utf8.DecodeRune(b[bytePos:])
++			if r == utf8.RuneError && sz == 1 {
++				return 0, false
++			}
++			props, psz := Lookup(b[bytePos : bytePos+sz])
++			if props.IsBracket() {
++				return 0, false
++			}
++			cls = props.Class()
++			size, propSize = sz, psz
++		}
++
++		switch cls {
++		case L, R, EN, ES, CS, WS, ON:
++		case B:
++			bytecount += propSize
++			nt := pos
++			i := bytePos
++			nr := pos
++			for i < nb {
++				r, sz := utf8.DecodeRune(b[i:])
++				if r == utf8.RuneError && sz == 1 {
++					return 0, false
++				}
++				if sz != 1 {
++					ascii = false
++				}
++				i += sz
++				nr++
++			}
++			flush(nr, nb)
++			return p.finishSpans(bytecount, nt, nr, mask, seen, first, ascii, recording)
++		default:
++			return 0, false
++		}
++
++		if cls == R {
++			if hasL {
++				return 0, false
++			}
++			hasR = true
++			if !seen {
++				seen = true
++				first = R
++			}
++			openKind(kindR, pos, bytePos)
++		} else if cls == L {
++			if hasR {
++				return 0, false
++			}
++			hasL = true
++			flush(pos, bytePos)
++			recording = false
++			if !seen {
++				seen = true
++				first = L
++			}
++		} else if cls == EN {
++			openKind(kindNum, pos, bytePos)
++		} else if (cls == ES || cls == CS) && spanning && spanKind == kindNum && nextIsEN(b, bytePos+size) {
++			// Stays inside the number. Nothing to open.
++		} else {
++			openKind(kindN, pos, bytePos)
++		}
++
++		bytePos += size
++		pos++
++		bytecount += propSize
++		mask |= uint32(1) << cls
++	}
++	flush(pos, bytePos)
++	return p.finishSpans(bytecount, pos, pos, mask, seen, first, ascii, recording)
++}
++
++// finishSpans commits a successful trySpans classification.
++func (p *Paragraph) finishSpans(bytecount, nt, nr int, mask uint32, seen bool, first Class, ascii, recording bool) (int, bool) {
++	if !seen {
++		first = unknownClass
++	}
++	p.classMask = mask
++	p.seenStrong = seen
++	p.firstStrong = first
++	p.ascii = ascii
++	p.spanFull = recording
++	p.spanOK = true
++	p.canSlice = true
++	p.hasFormat = false
++	p.hasBracket = false
++	p.hasSeg = false
++	p.off = p.off[:0]
++	p.types = growSlice(p.types, nt)
++	p.runes = growSlice(p.runes, nr)
++	return bytecount, true
++}
++
++// nextIsEN reports whether the rune at byte i is EN. Used for W4 lookahead.
++func nextIsEN(b []byte, i int) bool {
++	if i >= len(b) {
++		return false
++	}
++	c := b[i]
++	if c >= '0' && c <= '9' {
++		return true
++	}
++	if c < utf8.RuneSelf {
++		return false
++	}
++	r, sz := utf8.DecodeRune(b[i:])
++	if r == utf8.RuneError && sz == 1 {
++		return false
++	}
++	props, _ := Lookup(b[i : i+sz])
++	return props.Class() == EN
++}
++
++// materialize fills real class values for a paragraph that trySpans accepted
++// but whose embedding the span kinds cannot resolve.
++func (p *Paragraph) materialize() {
++	p.classifyBytes(p.srcBytes())
++}
++
++func (p *Paragraph) srcBytes() []byte {
++	if len(p.p) > 0 {
++		return p.p
++	}
++	if p.src == "" {
++		return nil
++	}
++	return unsafe.Slice(unsafe.StringData(p.src), len(p.src))
++}
++
++// substr is the original text of runes [r0, r1).
++func (p *Paragraph) substr(r0, r1 int) string {
++	if r0 == 0 && r1 == len(p.runes) {
++		return p.src
++	}
++	return p.src[p.runeOff(r0):p.runeOff(r1)]
++}
++
++// runeOff is the byte offset of rune pos.
++func (p *Paragraph) runeOff(pos int) int {
++	if pos <= 0 {
++		return 0
++	}
++	if p.ascii {
++		if pos > len(p.src) {
++			return len(p.src)
++		}
++		return pos
++	}
++	if len(p.off) == len(p.runes)+1 && pos < len(p.off) {
++		return int(p.off[pos])
++	}
++	if p.spanFull && len(p.spR) > 0 {
++		return p.spanByte(pos)
++	}
++	b := p.srcBytes()
++	i := 0
++	for r := 0; r < pos && i < len(b); r++ {
++		_, sz := utf8.DecodeRune(b[i:])
++		i += sz
++	}
++	return i
++}
++
++// spanSearch returns the first span whose exclusive rune end is past pos.
++func spanSearch(sp []int32, pos int) int {
++	lo, hi := 0, len(sp)
++	for lo < hi {
++		mid := (lo + hi) >> 1
++		if int(sp[mid]) <= pos {
++			lo = mid + 1
++		} else {
++			hi = mid
++		}
++	}
++	return lo
++}
++
++// spanByte is the byte offset of rune pos. Spans must cover the paragraph.
++func (p *Paragraph) spanByte(pos int) int {
++	sp := p.spR
++	if len(sp) == 0 || pos <= 0 {
++		return 0
++	}
++	if pos >= int(sp[len(sp)-1]) {
++		return int(p.spB[len(sp)-1])
++	}
++	i := spanSearch(sp, pos)
++	var r0, b0 int
++	if i > 0 {
++		r0 = int(sp[i-1])
++		b0 = int(p.spB[i-1])
++	}
++	delta := pos - r0
++	if delta == 0 {
++		return b0
++	}
++	b1 := int(p.spB[i])
++	r1 := int(sp[i])
++	if b1-b0 == r1-r0 {
++		return b0 + delta
++	}
++	sb := p.srcBytes()
++	off := b0
++	for d := 0; d < delta; d++ {
++		_, sz := utf8.DecodeRune(sb[off:])
++		off += sz
++	}
++	return off
++}
++
++// rangeHasR reports whether rune range [start, end) contains an R.
++func (p *Paragraph) rangeHasR(start, end int) bool {
++	if p.classMask&(1<<R) == 0 || len(p.spK) == 0 {
++		return false
++	}
++	i := spanSearch(p.spR, start)
++	for ; i < len(p.spK); i++ {
++		var s0 int
++		if i > 0 {
++			s0 = int(p.spR[i-1])
++		}
++		if s0 >= end {
++			break
++		}
++		if p.spK[i] == kindR {
++			return true
++		}
++	}
++	return false
++}
++
++// lineSpans orders a line of a span-encoded paragraph. Positions are relative
++// to the line, matching Line on the general path.
++func (p *Paragraph) lineSpans(start, end int) Ordering {
++	if p.spanFull && p.classMask&(1<<L) == 0 && p.rangeHasR(start, end) {
++		if start == 0 && end == int(p.spR[len(p.spR)-1]) {
++			return p.orderSpanFull()
++		}
++		return p.orderSpanClip(start, end)
++	}
++	return p.orderSingle(p.runes[start:end], start, LeftToRight)
++}
++
++// orderSpanFull emits runs for an odd embedding level and no L. Numbers are
++// left-to-right; R and neutrals are right-to-left and merge across each other.
++func (p *Paragraph) orderSpanFull() Ordering {
++	spK := p.spK
++	n := len(spK)
++	if n == 0 {
++		return Ordering{}
++	}
++	nruns := 1
++	prevNum := spK[0] == kindNum
++	for i := 1; i < n; i++ {
++		num := spK[i] == kindNum
++		if num != prevNum {
++			nruns++
++			prevNum = num
++		}
++	}
++	o := p.takeSpanOrder(nruns)
++	spR := p.spR
++	spB := p.spB
++	k := 0
++	runR := 0
++	runB := 0
++	prevNum = spK[0] == kindNum
++	for i := 1; i < n; i++ {
++		num := spK[i] == kindNum
++		if num == prevNum {
++			continue
++		}
++		re := int(spR[i-1])
++		be := int(spB[i-1])
++		if prevNum {
++			o.directions[k] = LeftToRight
++		} else {
++			o.directions[k] = RightToLeft
++		}
++		o.byte0[k] = int32(runB)
++		o.byte1[k] = int32(be)
++		o.startpos[k] = runR
++		o.endpos[k] = re - 1
++		k++
++		runR = re
++		runB = be
++		prevNum = num
++	}
++	re := int(spR[n-1])
++	be := int(spB[n-1])
++	if prevNum {
++		o.directions[k] = LeftToRight
++	} else {
++		o.directions[k] = RightToLeft
++	}
++	o.byte0[k] = int32(runB)
++	o.byte1[k] = int32(be)
++	o.startpos[k] = runR
++	o.endpos[k] = re - 1
++	return o
++}
++
++// takeSpanOrder returns an Ordering whose run text is src sliced by byte
++// offsets. The backing arrays are reused once SetBytes or SetString has
++// invalidated the previous Ordering.
++func (p *Paragraph) takeSpanOrder(n int) Ordering {
++	if n <= 0 {
++		return Ordering{}
++	}
++	if !p.ordLive && cap(p.ordDir) >= n && cap(p.ordStart) >= n && cap(p.ordEnd) >= n && cap(p.ordB0) >= n && cap(p.ordB1) >= n {
++		p.ordDir = p.ordDir[:n]
++		p.ordStart = p.ordStart[:n]
++		p.ordEnd = p.ordEnd[:n]
++		p.ordB0 = p.ordB0[:n]
++		p.ordB1 = p.ordB1[:n]
++		p.ordLive = true
++		return Ordering{
++			directions: p.ordDir,
++			startpos:   p.ordStart,
++			endpos:     p.ordEnd,
++			full:       p.src,
++			byte0:      p.ordB0,
++			byte1:      p.ordB1,
++		}
++	}
++	o := Ordering{
++		directions: make([]Direction, n),
++		startpos:   make([]int, n),
++		endpos:     make([]int, n),
++		full:       p.src,
++		byte0:      make([]int32, n),
++		byte1:      make([]int32, n),
++	}
++	if !p.ordLive {
++		p.ordDir = o.directions
++		p.ordStart = o.startpos
++		p.ordEnd = o.endpos
++		p.ordB0 = o.byte0
++		p.ordB1 = o.byte1
++		p.ordLive = true
++	}
++	return o
++}
++
++// takeTextOrder is takeSpanOrder for Orderings that store one string per run.
++func (p *Paragraph) takeTextOrder(n int) Ordering {
++	if n <= 0 {
++		return Ordering{}
++	}
++	if !p.ordLive && cap(p.ordDir) >= n && cap(p.ordStart) >= n && cap(p.ordEnd) >= n && cap(p.ordText) >= n {
++		if n < len(p.ordText) {
++			clear(p.ordText[n:len(p.ordText)])
++		}
++		p.ordDir = p.ordDir[:n]
++		p.ordStart = p.ordStart[:n]
++		p.ordEnd = p.ordEnd[:n]
++		p.ordText = p.ordText[:n]
++		p.ordLive = true
++		return Ordering{
++			directions: p.ordDir,
++			startpos:   p.ordStart,
++			endpos:     p.ordEnd,
++			texts:      p.ordText,
++		}
++	}
++	o := Ordering{
++		directions: make([]Direction, n),
++		startpos:   make([]int, n),
++		endpos:     make([]int, n),
++		texts:      make([]string, n),
++	}
++	if !p.ordLive {
++		p.ordDir = o.directions
++		p.ordStart = o.startpos
++		p.ordEnd = o.endpos
++		p.ordText = o.texts
++		p.ordLive = true
++	}
++	return o
++}
++
++// orderSpanClip is orderSpanFull restricted to runes [r0, r1), with positions
++// relative to r0.
++func (p *Paragraph) orderSpanClip(r0, r1 int) Ordering {
++	rf := p.rf[:0]
++	rt := p.rt[:0]
++	bf := p.bf[:0]
++	bt := p.bt[:0]
++	rd := p.rd[:0]
++	for i := range p.spK {
++		var s0, b0 int
++		if i > 0 {
++			s0 = int(p.spR[i-1])
++			b0 = int(p.spB[i-1])
++		}
++		s1 := int(p.spR[i])
++		b1 := int(p.spB[i])
++		if s1 <= r0 {
++			continue
++		}
++		if s0 >= r1 {
++			break
++		}
++		cs0, cs1 := s0, s1
++		cb0, cb1 := b0, b1
++		if cs0 < r0 {
++			cs0 = r0
++			cb0 = p.spanByte(cs0)
++		}
++		if cs1 > r1 {
++			cs1 = r1
++			cb1 = p.spanByte(cs1)
++		}
++		dir := RightToLeft
++		if p.spK[i] == kindNum {
++			dir = LeftToRight
++		}
++		rel0 := cs0 - r0
++		rel1 := cs1 - r0
++		if n := len(rd); n > 0 && rd[n-1] == dir {
++			rt[n-1] = rel1
++			bt[n-1] = cb1
++		} else {
++			rf = append(rf, rel0)
++			rt = append(rt, rel1)
++			bf = append(bf, cb0)
++			bt = append(bt, cb1)
++			rd = append(rd, dir)
++		}
++	}
++	p.rf, p.rt, p.rd = rf, rt, rd
++	p.bf, p.bt = bf, bt
++	return p.emitByteRuns(rf, rt, bf, bt, rd)
++}
++
++// emitByteRuns copies run metadata into a fresh Ordering. Byte ranges index src.
++func (p *Paragraph) emitByteRuns(from, to, bfrom, bto []int, dirs []Direction) Ordering {
++	nruns := len(dirs)
++	o := p.takeSpanOrder(nruns)
++	copy(o.directions, dirs)
++	for k := 0; k < nruns; k++ {
++		o.byte0[k] = int32(bfrom[k])
++		o.byte1[k] = int32(bto[k])
++		o.startpos[k] = from[k]
++		o.endpos[k] = to[k] - 1
++	}
++	return o
++}
++
++// prepareBytes classifies b. n is the sum of LookupRune sizes over the runes
++// bytes.Runes would produce, including the first paragraph separator and
++// excluding anything after it — the same count SetBytes/SetString have always
++// returned. For valid UTF-8 that equals the byte length of the first paragraph.
++func (p *Paragraph) prepareBytes(b []byte) (n int, err error) {
++	if n, ok := p.trySpans(b); ok {
++		return n, nil
++	}
++	return p.classifyBytes(b)
++}
++
++func (p *Paragraph) classifyBytes(b []byte) (n int, err error) {
++	p.spanOK = false
++	p.spanFull = false
++	p.ascii = false
++	p.hasFormat = false
++	p.hasBracket = false
++	p.hasSeg = false
++	p.seenStrong = false
++	p.firstStrong = unknownClass
++	p.classMask = 0
++	p.canSlice = len(b) <= math.MaxInt32
++
++	nb := len(b)
++	runes := growSlice(p.runes, nb)
++	types := growSlice(p.types, nb)
++	// Bracket pairs are recorded only when a bracket actually occurs. Formatting
++	// without brackets still needs a zero pair slice for the general algorithm.
++	var pts []bracketType
++	var pvs []rune
++	var off []int32
++	if p.canSlice {
++		off = growSlice(p.off, nb+1)
++	}
++
+ 	bytecount := 0
+-	// clear slices from previous SetString or SetBytes
+-	p.pairTypes = nil
+-	p.pairValues = nil
+-	p.types = nil
+-
+-	for _, r := range p.runes {
+-		props, i := LookupRune(r)
+-		bytecount += i
++	bytePos := 0
++	nr := 0
++	nt := 0 // classified runes; the separator and everything after it are excluded
++
++	for bytePos < nb {
++		c := b[bytePos]
++		// Digit runs are the bulk of long numeric paragraphs. Every ASCII digit
++		// is EN and not a bracket, so the class is known without touching the trie.
++		if c >= '0' && c <= '9' {
++			start := bytePos
++			bytePos++
++			for bytePos < nb {
++				c2 := b[bytePos]
++				if c2 < '0' || c2 > '9' {
++					break
++				}
++				bytePos++
++			}
++			count := bytePos - start
++			bytecount += count
++			if p.canSlice {
++				for k := 0; k < count; k++ {
++					off[nr+k] = int32(start + k)
++				}
++			}
++			for k := 0; k < count; k++ {
++				types[nt+k] = EN
++			}
++			if p.hasBracket {
++				for k := 0; k < count; k++ {
++					pts[nt+k] = bpNone
++					pvs[nt+k] = 0
++				}
++			}
++			p.classMask |= uint32(1) << EN
++			nt += count
++			nr += count
++			continue
++		}
++		if c < utf8.RuneSelf {
++			// ASCII bidi controls do not exist; the class is the low nibble.
++			// Brackets carry extra bits above that.
++			e := bidiValues[c]
++			cls := Class(e & 0x0F)
++			bytecount++
++			if cls == B {
++				nr, bytePos = p.appendTail(b, bytePos, 1, runes, off, nr)
++				break
++			}
++			if p.canSlice {
++				off[nr] = int32(bytePos)
++			}
++			// Rune values are unused when the original string can be sliced.
++			// Ill-formed input is redecoded once at the end.
++			types[nt] = cls
++			// ASCII only adds L, S, or BN on top of the class bit. R, AL, NSM,
++			// ET and the bidi controls are all multibyte.
++			p.classMask |= uint32(1) << cls
++			switch cls {
++			case L:
++				if !p.seenStrong && !p.hasFormat {
++					p.firstStrong = L
++					p.seenStrong = true
++				}
++			case S:
++				p.hasSeg = true
++			case BN:
++				p.hasFormat = true
++			}
++			if e&0xF0 != 0 {
++				pts, pvs = p.noteBracket(pts, pvs, nb, nt, e&openMask != 0, rune(c))
++			} else if p.hasBracket {
++				pts[nt] = bpNone
++				pvs[nt] = 0
++			}
++			nt++
++			nr++
++			bytePos++
++			continue
++		}
++
++		r, size := utf8.DecodeRune(b[bytePos:])
++		var propSize int
++		var props Properties
++		if r == utf8.RuneError && size == 1 {
++			props = fffdProps
++			propSize = fffdSize
++			p.canSlice = false
++		} else {
++			props, propSize = Lookup(b[bytePos : bytePos+size])
++		}
+ 		cls := props.Class()
++		bytecount += propSize
+ 		if cls == B {
+-			return bytecount, nil
++			nr, bytePos = p.appendTail(b, bytePos, size, runes, off, nr)
++			break
++		}
++		if p.canSlice {
++			off[nr] = int32(bytePos)
+ 		}
+-		p.types = append(p.types, cls)
++		runes[nr] = r
++		types[nt] = cls
++		p.noteClass(cls)
+ 		if props.IsOpeningBracket() {
+-			p.pairTypes = append(p.pairTypes, bpOpen)
+-			p.pairValues = append(p.pairValues, r)
++			pts, pvs = p.noteBracket(pts, pvs, nb, nt, true, r)
+ 		} else if props.IsBracket() {
+-			// this must be a closing bracket,
+-			// since IsOpeningBracket is not true
+-			p.pairTypes = append(p.pairTypes, bpClose)
+-			p.pairValues = append(p.pairValues, r)
+-		} else {
+-			p.pairTypes = append(p.pairTypes, bpNone)
+-			p.pairValues = append(p.pairValues, 0)
++			// Closing bracket. The pair value is the rune itself, matching
++			// the historical classifier (not the canonical opening rune).
++			pts, pvs = p.noteBracket(pts, pvs, nb, nt, false, r)
++		} else if p.hasBracket {
++			pts[nt] = bpNone
++			pvs[nt] = 0
+ 		}
++		nt++
++		nr++
++		bytePos += size
++	}
++
++	if p.hasFormat {
++		// An isolate or embedding anywhere can hide the first strong type.
++		p.seenStrong = false
++		p.firstStrong = unknownClass
++	}
++	if p.canSlice {
++		off[nr] = int32(bytePos)
++		p.off = off[:nr+1]
++	} else {
++		// ASCII classification skipped rune stores. Rebuild them the same way
++		// utf8.DecodeRune (and bytes.Runes) does, including U+FFFD.
++		nr = 0
++		for i := 0; i < len(b); {
++			r, size := utf8.DecodeRune(b[i:])
++			runes[nr] = r
++			nr++
++			i += size
++		}
++		p.off = off[:0]
++		p.src = ""
++	}
++
++	p.runes = runes[:nr]
++	p.types = types[:nt]
++	if p.hasBracket {
++		p.pairTypes = pts[:nt]
++		p.pairValues = pvs[:nt]
++	} else if p.hasFormat && nt > 0 {
++		pts = growSlice(p.pairTypes, nt)
++		pvs = growSlice(p.pairValues, nt)
++		clear(pts)
++		clear(pvs)
++		p.pairTypes = pts
++		p.pairValues = pvs
+ 	}
+ 	return bytecount, nil
+ }
+ 
++// noteClass records cls for the fast-path mask and for P2/L1.
++func (p *Paragraph) noteClass(cls Class) {
++	p.classMask |= uint32(1) << cls
++	if cls == S {
++		p.hasSeg = true
++	}
++	// Rule P2's first strong type, valid only when no isolate or embedding can
++	// hide or precede it. A formatting code anywhere drops Order onto the
++	// general algorithm, which recomputes this.
++	if !p.hasFormat && !p.seenStrong && (cls == L || cls == R || cls == AL) {
++		p.firstStrong = cls
++		p.seenStrong = true
++	}
++	if isIsolatingOrEmbedding(cls) {
++		p.hasFormat = true
++	}
++}
++
++// noteBracket records a bracket at classified index nt, back-filling earlier
++// positions (which are not brackets) the first time one is seen.
++func (p *Paragraph) noteBracket(pts []bracketType, pvs []rune, nb, nt int, opening bool, r rune) ([]bracketType, []rune) {
++	if !p.hasBracket {
++		p.hasBracket = true
++		pts = growSlice(p.pairTypes, nb)
++		pvs = growSlice(p.pairValues, nb)
++		for j := 0; j < nt; j++ {
++			pts[j] = bpNone
++			pvs[j] = 0
++		}
++	}
++	if opening {
++		pts[nt] = bpOpen
++	} else {
++		pts[nt] = bpClose
++	}
++	pvs[nt] = r
++	return pts, pvs
++}
++
++// appendTail records a paragraph separator at bytePos and every rune after it.
++// size is the separator's encoding length. Those runes are not classified.
++// The returned bytePos is the end of b, so the offset sentinel stays correct.
++func (p *Paragraph) appendTail(b []byte, bytePos, size int, runes []rune, off []int32, nr int) (int, int) {
++	if p.canSlice {
++		off[nr] = int32(bytePos)
++	}
++	// The separator itself was already decoded by the caller; recover it cheaply.
++	r, _ := utf8.DecodeRune(b[bytePos:])
++	runes[nr] = r
++	nr++
++	bytePos += size
++	nb := len(b)
++	for bytePos < nb {
++		r, size = utf8.DecodeRune(b[bytePos:])
++		if r == utf8.RuneError && size == 1 {
++			p.canSlice = false
++		}
++		if p.canSlice {
++			off[nr] = int32(bytePos)
++		}
++		runes[nr] = r
++		nr++
++		bytePos += size
++	}
++	return nr, bytePos
++}
++
++// growSlice returns a slice of length n, reusing s when it has room.
++func growSlice[T any](s []T, n int) []T {
++	if cap(s) >= n {
++		return s[:n]
++	}
++	// Keep the old capacity available for the next, possibly larger, input
++	// only when n is positive; a zero-length make would drop it.
++	if n == 0 {
++		return s[:0]
++	}
++	return make([]T, n)
++}
++
++// isIsolatingOrEmbedding reports whether c is removed by X9 or is an isolate
++// initiator or PDI. Any of these makes the single-run fast path invalid.
++func isIsolatingOrEmbedding(c Class) bool {
++	switch c {
++	case LRE, RLE, LRO, RLO, PDF, BN, LRI, RLI, FSI, PDI:
++		return true
++	}
++	return false
++}
++
+ // SetBytes configures p for the given paragraph text. It replaces text
+ // previously set by SetBytes or SetString. If b contains a paragraph separator
+ // it will only process the first paragraph and report the number of bytes
+ // consumed from b including this separator. Error may be non-nil if options are
+ // given.
+ func (p *Paragraph) SetBytes(b []byte, opts ...Option) (n int, err error) {
++	p.ordLive = false
+ 	p.p = b
+ 	p.opts = opts
+-	return p.prepareInput()
++	// Own the bytes so a later Run.String can substring them. prepareBytes
++	// clears src if b is not valid UTF-8.
++	p.src = string(b)
++	return p.prepareBytes(b)
+ }
+ 
+ // SetString configures s for the given paragraph text. It replaces text
+@@ -142,9 +1008,18 @@ func (p *Paragraph) SetBytes(b []byte, opts ...Option) (n int, err error) {
+ // consumed from s including this separator. Error may be non-nil if options are
+ // given.
+ func (p *Paragraph) SetString(s string, opts ...Option) (n int, err error) {
+-	p.p = []byte(s)
++	p.ordLive = false
+ 	p.opts = opts
+-	return p.prepareInput()
++	p.src = s
++	if len(s) == 0 {
++		p.p = nil
++		return p.prepareBytes(nil)
++	}
++	// Read-only view of s. prepareBytes does not retain this slice.
++	b := unsafe.Slice(unsafe.StringData(s), len(s))
++	n, err = p.prepareBytes(b)
++	p.p = nil
++	return n, err
+ }
+ 
+ // IsLeftToRight reports whether the principle direction of rendering for this
+@@ -169,8 +1044,19 @@ func (p *Paragraph) Direction() Direction {
+ func (p *Paragraph) RunAt(pos int) Run {
+ 	c := 0
+ 	runNumber := 0
+-	for i, r := range p.o.runes {
+-		c += len(r)
++	// The original loop does not stop at the first run containing pos; a later
++	// run whose end is still past pos overwrites runNumber. Keep that.
++	if p.o.runes != nil {
++		for i, r := range p.o.runes {
++			c += len(r)
++			if pos < c {
++				runNumber = i
++			}
++		}
++		return p.o.Run(runNumber)
++	}
++	for i := range p.o.startpos {
++		c += p.o.endpos[i] - p.o.startpos[i] + 1
+ 		if pos < c {
+ 			runNumber = i
+ 		}
+@@ -179,36 +1065,92 @@ func (p *Paragraph) RunAt(pos int) Run {
+ }
+ 
+ func calculateOrdering(levels []level, runes []rune) Ordering {
+-	var curDir Direction
++	return calculateOrderingAt(levels, runes, "", nil, 0)
++}
++
++// calculateOrderingAt groups levels into directional runs.
++//
++// When src is non-empty, off holds the byte offset of every rune of the
++// original paragraph (plus a sentinel at the end) and base is the rune index
++// of runes[0] in that paragraph. Each run then carries the corresponding
++// substring so String does not re-encode the runes. A nil src keeps the
++// historical string([]rune) result, which differs for ill-formed UTF-8.
++func calculateOrderingAt(levels []level, runes []rune, src string, off []int32, base int) Ordering {
++	nruns := 1
++	if len(levels) > 0 {
++		prev := levels[0] & 1
++		for i := 1; i < len(levels); i++ {
++			lv := levels[i] & 1
++			if lv != prev {
++				nruns++
++				prev = lv
++			}
++		}
++	}
++
++	// Even levels are left-to-right, odd levels right-to-left, and those are
++	// Direction values 0 and 1. Index assignment avoids append's capacity check.
++	withText := src != ""
++	o := Ordering{
++		directions: make([]Direction, nruns),
++		startpos:   make([]int, nruns),
++		endpos:     make([]int, nruns),
++	}
++	if withText {
++		o.texts = make([]string, nruns)
++	} else {
++		o.runes = make([][]rune, nruns)
++	}
+ 
+ 	prevDir := Neutral
++	if len(levels) > 0 {
++		prevDir = Direction(levels[0] & 1)
++	}
+ 	prevI := 0
+-
+-	o := Ordering{}
+-	// lvl = 0,2,4,...: left to right
+-	// lvl = 1,3,5,...: right to left
+-	for i, lvl := range levels {
+-		if lvl%2 == 0 {
+-			curDir = LeftToRight
+-		} else {
+-			curDir = RightToLeft
++	k := 0
++	for i := 1; i < len(levels); i++ {
++		d := Direction(levels[i] & 1)
++		if d == prevDir {
++			continue
+ 		}
+-		if curDir != prevDir {
+-			if i > 0 {
+-				o.runes = append(o.runes, runes[prevI:i])
+-				o.directions = append(o.directions, prevDir)
+-				o.startpos = append(o.startpos, prevI)
+-			}
+-			prevI = i
+-			prevDir = curDir
++		if withText {
++			o.texts[k] = src[off[base+prevI]:off[base+i]]
++		} else {
++			o.runes[k] = runes[prevI:i]
+ 		}
++		o.directions[k] = prevDir
++		o.startpos[k] = prevI
++		o.endpos[k] = i - 1
++		k++
++		prevI = i
++		prevDir = d
++	}
++	// The final run extends through runes past the last level. A paragraph
++	// separator and the text after it are not classified, but they have always
++	// belonged to this run.
++	if withText {
++		o.texts[k] = src[off[base+prevI]:off[base+len(runes)]]
++	} else {
++		o.runes[k] = runes[prevI:]
++	}
++	o.directions[k] = prevDir
++	o.startpos[k] = prevI
++	if len(runes) == 0 {
++		o.endpos[k] = -1
++	} else {
++		o.endpos[k] = len(runes) - 1
+ 	}
+-	o.runes = append(o.runes, runes[prevI:])
+-	o.directions = append(o.directions, prevDir)
+-	o.startpos = append(o.startpos, prevI)
+ 	return o
+ }
+ 
++// ordering builds an Ordering for levels over runes, which are p.runes[base:base+len(runes)].
++func (p *Paragraph) ordering(levels []level, runes []rune, base int) Ordering {
++	if p.canSlice && p.src != "" {
++		return calculateOrderingAt(levels, runes, p.src, p.off, base)
++	}
++	return calculateOrderingAt(levels, runes, "", nil, 0)
++}
++
+ // Order computes the visual ordering of all the runs in a Paragraph.
+ func (p *Paragraph) Order() (Ordering, error) {
+ 	if len(p.types) == 0 {
+@@ -222,6 +1164,29 @@ func (p *Paragraph) Order() (Ordering, error) {
+ 	if p.options.defaultDirection == RightToLeft {
+ 		lvl = 1
+ 	}
++	if p.spanOK {
++		embOdd := lvl == 1 || (lvl < 0 && p.seenStrong && p.firstStrong != L)
++		// Forced RTL embedding with an L changes neutral resolution; the span
++		// kinds are not enough, so classify for the general algorithm.
++		if p.classMask&(1<<L) != 0 && embOdd {
++			p.materialize()
++		} else if embOdd {
++			p.o = p.orderSpanFull()
++			return p.o, nil
++		} else {
++			p.o = p.orderSingle(p.runes, 0, LeftToRight)
++			return p.o, nil
++		}
++	}
++	if !p.hasFormat {
++		if !p.hasBracket && !p.hasSeg && p.classMask&^fastMask == 0 {
++			p.o = p.orderPlain(p.types, lvl, p.runes, 0, true)
++			return p.o, nil
++		}
++		levels := p.implicitLevels(p.types, p.pairTypes, p.pairValues, lvl, true, p.hasBracket)
++		p.o = p.ordering(levels, p.runes, 0)
++		return p.o, nil
++	}
+ 	para, err := newParagraph(p.types, p.pairTypes, p.pairValues, lvl)
+ 	if err != nil {
+ 		return Ordering{}, err
+@@ -229,7 +1194,7 @@ func (p *Paragraph) Order() (Ordering, error) {
+ 
+ 	levels := para.getLevels([]int{len(p.types)})
+ 
+-	p.o = calculateOrdering(levels, p.runes)
++	p.o = p.ordering(levels, p.runes, 0)
+ 	return p.o, nil
+ }
+ 
+@@ -237,22 +1202,538 @@ func (p *Paragraph) Order() (Ordering, error) {
+ // ending at the given positions in the original text.
+ func (p *Paragraph) Line(start, end int) (Ordering, error) {
+ 	lineTypes := p.types[start:end]
+-	para, err := newParagraph(lineTypes, p.pairTypes[start:end], p.pairValues[start:end], -1)
+-	if err != nil {
+-		return Ordering{}, err
++	if p.spanOK && len(lineTypes) > 0 {
++		return p.lineSpans(start, end), nil
++	}
++	// Pair slices are absent when the paragraph has neither brackets nor
++	// formatting. An empty line fails in newParagraph on the types, before pairs.
++	needGeneral := len(lineTypes) == 0
++	if !needGeneral && p.hasFormat {
++		needGeneral = sliceHasFormat(lineTypes)
++	}
++	if needGeneral {
++		var linePairs []bracketType
++		var lineValues []rune
++		if len(lineTypes) > 0 {
++			linePairs = p.pairTypes[start:end]
++			lineValues = p.pairValues[start:end]
++		}
++		para, err := newParagraph(lineTypes, linePairs, lineValues, -1)
++		if err != nil {
++			return Ordering{}, err
++		}
++		levels := para.getLevels([]int{len(lineTypes)})
++		return p.ordering(levels, p.runes[start:end], start), nil
++	}
++	var linePairs []bracketType
++	var lineValues []rune
++	brackets := false
++	if p.hasBracket {
++		linePairs = p.pairTypes[start:end]
++		lineValues = p.pairValues[start:end]
++		brackets = sliceHasBracket(linePairs)
++	}
++	if !brackets && !p.hasSeg && p.classMask&^fastMask == 0 {
++		return p.orderPlain(lineTypes, implicitLevel, p.runes[start:end], start, false), nil
++	}
++	levels := p.implicitLevels(lineTypes, linePairs, lineValues, implicitLevel, false, brackets)
++	return p.ordering(levels, p.runes[start:end], start), nil
++}
++
++// orderPlain dispatches the no-format, no-bracket, no-segment fast path.
++//
++// With no L and an odd embedding level, the preceding strong type stays R, so
++// EN and AN both count as R for N1 and every neutral resolves to the embedding
++// direction. Numbers (and W4 separators) are the only left-to-right runs.
++// With no R and no AN and an even embedding level, W7 turns EN into L and
++// every neutral resolves to L, so the paragraph is a single left-to-right run.
++func (p *Paragraph) orderPlain(types []Class, def level, runes []rune, base int, knownStrong bool) Ordering {
++	mask := p.classMask
++	if mask&(1<<L) == 0 || mask&((1<<R)|(1<<AN)) == 0 {
++		emb := def
++		if emb == implicitLevel {
++			emb = 0
++			if knownStrong {
++				if p.seenStrong && p.firstStrong != L {
++					emb = 1
++				}
++			} else {
++				for _, t := range types {
++					if t == L {
++						break
++					}
++					if t == R || t == AL {
++						emb = 1
++						break
++					}
++				}
++			}
++		}
++		if mask&(1<<L) == 0 && emb&1 != 0 {
++			return p.orderRTL(types, runes, base)
++		}
++		if mask&((1<<R)|(1<<AN)) == 0 && emb&1 == 0 {
++			return p.orderSingle(runes, base, LeftToRight)
++		}
++	}
++	return p.orderFast(types, def, runes, base, knownStrong)
++}
++
++// orderRTL builds runs for an odd embedding level and no L. See orderPlain.
++func (p *Paragraph) orderRTL(types []Class, runes []rune, base int) Ordering {
++	n := len(types)
++	from := p.rf[:0]
++	to := p.rt[:0]
++	dirs := p.rd[:0]
++	i := 0
++	for i < n {
++		t := types[i]
++		if t == EN || t == AN {
++			start := i
++			i++
++			for i < n {
++				t = types[i]
++				if t == EN || t == AN {
++					i++
++					continue
++				}
++				// W4: one ES/CS between ENs, or one CS between ANs, joins the number.
++				if i+1 < n {
++					prev := types[i-1]
++					next := types[i+1]
++					if prev == EN && next == EN && (t == ES || t == CS) {
++						i++
++						continue
++					}
++					if t == CS && prev == AN && next == AN {
++						i++
++						continue
++					}
++				}
++				break
++			}
++			from = append(from, start)
++			to = append(to, i)
++			dirs = append(dirs, LeftToRight)
++			continue
++		}
++		start := i
++		i++
++		for i < n && types[i] != EN && types[i] != AN {
++			i++
++		}
++		from = append(from, start)
++		to = append(to, i)
++		dirs = append(dirs, RightToLeft)
++	}
++	// Unclassified tail (paragraph separator and beyond) stays on the last run.
++	if k := len(to); k > 0 {
++		to[k-1] = len(runes)
++	}
++	p.rf, p.rt, p.rd = from, to, dirs
++	return p.emitRuns(from, to, dirs, runes, base)
++}
++
++// orderSingle is the one-run case: every character has the same direction.
++func (p *Paragraph) orderSingle(runes []rune, base int, dir Direction) Ordering {
++	n := len(runes)
++	from := p.rf[:0]
++	to := p.rt[:0]
++	dirs := p.rd[:0]
++	from = append(from, 0)
++	to = append(to, n)
++	dirs = append(dirs, dir)
++	p.rf, p.rt, p.rd = from, to, dirs
++	return p.emitRuns(from, to, dirs, runes, base)
++}
++
++// emitRuns copies run metadata into a fresh Ordering. The scratch slices are
++// reused on the next call, so the result must not alias them.
++func (p *Paragraph) emitRuns(from, to []int, dirs []Direction, runes []rune, base int) Ordering {
++	nruns := len(dirs)
++	if p.canSlice && p.src != "" {
++		o := p.takeTextOrder(nruns)
++		copy(o.directions, dirs)
++		if len(p.off) > 0 {
++			off := p.off
++			src := p.src
++			for k := 0; k < nruns; k++ {
++				o.texts[k] = src[off[base+from[k]]:off[base+to[k]]]
++				o.startpos[k] = from[k]
++				o.endpos[k] = to[k] - 1
++			}
++		} else {
++			for k := 0; k < nruns; k++ {
++				o.texts[k] = p.substr(base+from[k], base+to[k])
++				o.startpos[k] = from[k]
++				o.endpos[k] = to[k] - 1
++			}
++		}
++		return o
++	}
++	o := Ordering{
++		directions: make([]Direction, nruns),
++		startpos:   make([]int, nruns),
++		endpos:     make([]int, nruns),
++		runes:      make([][]rune, nruns),
++	}
++	copy(o.directions, dirs)
++	nr := len(runes)
++	for k := 0; k < nruns; k++ {
++		end := to[k]
++		if end == nr {
++			o.runes[k] = runes[from[k]:]
++		} else {
++			o.runes[k] = runes[from[k]:end]
++		}
++		o.startpos[k] = from[k]
++		o.endpos[k] = end - 1
++	}
++	return o
++}
++
++// orderFast builds runs for classes in fastMask, with no brackets and no
++// segment separator. Run boundaries follow level parity only. Under I1/I2, L,
++// EN and AN are always an even level and R an odd level, and W7 (EN→L) does
++// not change that, so a European number is left-to-right either way. W7 still
++// matters for N1: an EN counts as L only when the preceding strong type is L.
++// Trailing whitespace is already at the embedding parity (its line-end
++// neighbour is sos), and there is no segment separator for L1 to reset, so
++// rule L1 does not move a boundary.
++func (p *Paragraph) orderFast(types []Class, def level, runes []rune, base int, knownStrong bool) Ordering {
++	emb := def
++	if emb == implicitLevel {
++		emb = 0
++		if knownStrong {
++			if p.seenStrong && p.firstStrong != L {
++				emb = 1
++			}
++		} else {
++			for _, t := range types {
++				if t == L {
++					break
++				}
++				if t == R || t == AL {
++					emb = 1
++					break
++				}
++			}
++		}
++	}
++	sos := L
++	if emb&1 != 0 {
++		sos = R
++	}
++	n := len(types)
++	from := p.rf[:0]
++	to := p.rt[:0]
++	dirs := p.rd[:0]
++
++	prevStrong := sos
++	open := false
++	var curDir Direction
++	runStart := 0
++	// extend merges a [start, end) span of dir into the open run.
++	// end is unused: the span always reaches the next call's start, and the
++	// final close uses len(runes), which may include an unclassified tail.
++
++	for i := 0; i < n; {
++		var dir Direction
++		var j int
++		switch types[i] {
++		case R:
++			j = i + 1
++			for j < n && types[j] == R {
++				j++
++			}
++			prevStrong = R
++			dir = RightToLeft
++		case L:
++			j = i + 1
++			for j < n && types[j] == L {
++				j++
++			}
++			prevStrong = L
++			dir = LeftToRight
++		case EN, AN:
++			j = numberEnd(types, i)
++			dir = LeftToRight
++		case ES, CS:
++			if _, ok := fastSep(types, i); ok {
++				j = numberEnd(types, i)
++				dir = LeftToRight
++				break
++			}
++			fallthrough
++		default:
++			j = i + 1
++			for j < n && fastNeutral(types, j) {
++				j++
++			}
++			lead := sos
++			if i > 0 {
++				lead = fastSide(types, i-1, prevStrong)
++			}
++			trail := sos
++			if j < n {
++				trail = fastSide(types, j, prevStrong)
++			}
++			dir = LeftToRight
++			if lead == trail {
++				if lead == R {
++					dir = RightToLeft
++				}
++			} else if sos == R {
++				dir = RightToLeft
++			}
++		}
++		if !open {
++			open = true
++			curDir = dir
++			runStart = i
++		} else if dir != curDir {
++			from = append(from, runStart)
++			to = append(to, i)
++			dirs = append(dirs, curDir)
++			curDir = dir
++			runStart = i
++		}
++		i = j
++	}
++	if open {
++		from = append(from, runStart)
++		to = append(to, len(runes))
++		dirs = append(dirs, curDir)
++	}
++
++	p.rf = from
++	p.rt = to
++	p.rd = dirs
++
++	nruns := len(dirs)
++	withText := p.canSlice && p.src != ""
++	if withText {
++		o := p.takeTextOrder(nruns)
++		copy(o.directions, dirs)
++		off := p.off
++		src := p.src
++		for k := 0; k < nruns; k++ {
++			o.texts[k] = src[off[base+from[k]]:off[base+to[k]]]
++			o.startpos[k] = from[k]
++			o.endpos[k] = to[k] - 1
++		}
++		return o
++	}
++	o := Ordering{
++		directions: make([]Direction, nruns),
++		startpos:   make([]int, nruns),
++		endpos:     make([]int, nruns),
++		runes:      make([][]rune, nruns),
++	}
++	copy(o.directions, dirs)
++	for k := 0; k < nruns; k++ {
++		if to[k] == len(runes) {
++			o.runes[k] = runes[from[k]:]
++		} else {
++			o.runes[k] = runes[from[k]:to[k]]
++		}
++		o.startpos[k] = from[k]
++		o.endpos[k] = to[k] - 1
++	}
++	return o
++}
++
++// numberEnd returns the exclusive end of a run of EN/AN and W4 separators
++// starting at i.
++func numberEnd(types []Class, i int) int {
++	n := len(types)
++	for i < n {
++		t := types[i]
++		if t == EN || t == AN {
++			i++
++			continue
++		}
++		if (t == ES || t == CS) && i > 0 && i+1 < n {
++			prev, next := types[i-1], types[i+1]
++			if (prev == EN && next == EN) || (t == CS && prev == AN && next == AN) {
++				i++
++				continue
++			}
++		}
++		break
++	}
++	return i
++}
++
++// sliceHasFormat reports whether any rune uses explicit directional formatting.
++func sliceHasFormat(types []Class) bool {
++	for _, t := range types {
++		if isIsolatingOrEmbedding(t) {
++			return true
++		}
++	}
++	return false
++}
++
++func sliceHasBracket(pts []bracketType) bool {
++	for _, t := range pts {
++		if t != bpNone {
++			return true
++		}
++	}
++	return false
++}
++
++// implicitLevels runs rules P2–P3, W1–W7, N0–N2, I1–I2 and L1 for a paragraph
++// that contains no explicit directional formatting. knownStrong is true when
++// p.seenStrong/p.firstStrong describe types (the whole paragraph, not a line).
++func (p *Paragraph) implicitLevels(types []Class, pts []bracketType, pvs []rune, def level, knownStrong, brackets bool) []level {
++	n := len(types)
++	emb := def
++	if emb == implicitLevel {
++		emb = 0
++		if knownStrong {
++			if p.seenStrong && p.firstStrong != L {
++				emb = 1
++			}
++		} else {
++			for _, t := range types {
++				if t == L {
++					break
++				}
++				if t == R || t == AL {
++					emb = 1
++					break
++				}
++			}
++		}
++	}
++
++	lv := p.lvls
++	if cap(lv) < n {
++		lv = make([]level, n)
++	}
++	lv = lv[:n]
++	p.lvls = lv
++
++	// No brackets and no classes that W1, W2, W3 or W5 can touch: the forward
++	// scan in fillFast is the whole of W4–W7, N1–N2 and I1–I2.
++	if !brackets && p.classMask&^fastMask == 0 {
++		fillFast(types, emb, lv)
++		p.finishL1(lv, types, emb)
++		return lv
++	}
++
++	cur := p.cur
++	if cap(cur) < n {
++		cur = make([]Class, n)
++	}
++	cur = cur[:n]
++	copy(cur, types)
++	p.cur = cur
++
++	sos := L
++	if emb&1 != 0 {
++		sos = R
++	}
++	resolveWeakTypes(cur, sos, sos)
++	if brackets {
++		para := paragraph{
++			initialTypes: types,
++			pairTypes:    pts,
++			pairValues:   pvs,
++		}
++		seq := isolatingRunSequence{
++			p:     &para,
++			types: cur,
++			level: emb,
++			sos:   sos,
++		}
++		resolvePairedBrackets(&seq)
++	}
++	resolveNeutralTypes(cur, sos, sos, emb)
++
++	if emb&1 == 0 {
++		for i, t := range cur {
++			switch t {
++			case R:
++				lv[i] = emb + 1
++			case L:
++				lv[i] = emb
++			default: // EN, AN
++				lv[i] = emb + 2
++			}
++		}
++	} else {
++		for i, t := range cur {
++			if t == R {
++				lv[i] = emb
++			} else { // L, EN, AN
++				lv[i] = emb + 1
++			}
++		}
++	}
++	p.finishL1(lv, types, emb)
++	return lv
++}
++
++// finishL1 applies rule L1. Without a segment separator the only characters it
++// can touch are trailing whitespace, so the forward scan over the paragraph is
++// skipped. Explicit formatting never reaches this function, and a paragraph
++// separator is not part of types, so whitespace here is only WS.
++func (p *Paragraph) finishL1(levels []level, initial []Class, emb level) {
++	if p.hasSeg {
++		applyL1(levels, initial, emb)
++		return
++	}
++	for j := len(initial) - 1; j >= 0; j-- {
++		if initial[j] != WS {
++			break
++		}
++		levels[j] = emb
++	}
++}
++
++// applyL1 applies rule L1 for a single line covering the whole paragraph,
++// matching paragraph.getLevels([]int{len(initial)}).
++func applyL1(levels []level, initial []Class, emb level) {
++	for i, t := range initial {
++		if t == B || t == S {
++			levels[i] = emb
++			for j := i - 1; j >= 0; j-- {
++				if isWhitespace(initial[j]) {
++					levels[j] = emb
++				} else {
++					break
++				}
++			}
++		}
++	}
++	for j := len(initial) - 1; j >= 0; j-- {
++		if isWhitespace(initial[j]) {
++			levels[j] = emb
++		} else {
++			break
++		}
+ 	}
+-	levels := para.getLevels([]int{len(lineTypes)})
+-	o := calculateOrdering(levels, p.runes[start:end])
+-	return o, nil
+ }
+ 
+ // An Ordering holds the computed visual order of runs of a Paragraph. Calling
+ // SetBytes or SetString on the originating Paragraph invalidates an Ordering.
+ // The methods of an Ordering should only be called by one goroutine at a time.
+ type Ordering struct {
+-	runes      [][]rune
++	runes      [][]rune // nil when texts or full holds the original substrings
++	texts      []string // parallel to directions; empty means String re-encodes runes
+ 	directions []Direction
+ 	startpos   []int
++	endpos     []int // inclusive rune end, parallel to startpos
++
++	// full != "" means run i is full[byte0[i]:byte1[i]]. texts is then unused.
++	// Storing offsets instead of one string per run keeps this value pointer-free
++	// so Order does not allocate or write-barrier on the common span path.
++	full  string
++	byte0 []int32
++	byte1 []int32
+ }
+ 
+ // Direction reports the directionality of the runs.
+@@ -264,15 +1745,28 @@ func (o *Ordering) Direction() Direction {
+ 
+ // NumRuns returns the number of runs.
+ func (o *Ordering) NumRuns() int {
+-	return len(o.runes)
++	return len(o.directions)
+ }
+ 
+ // Run returns the ith run within the ordering.
+ func (o *Ordering) Run(i int) Run {
+ 	r := Run{
+-		runes:     o.runes[i],
+ 		direction: o.directions[i],
+ 		startpos:  o.startpos[i],
++		endpos:    o.endpos[i],
++	}
++	if o.full != "" {
++		r.text = o.full
++		r.lo = int(o.byte0[i])
++		r.hi = int(o.byte1[i])
++		r.sliced = true
++		return r
++	}
++	if i < len(o.runes) {
++		r.runes = o.runes[i]
++	}
++	if i < len(o.texts) {
++		r.text = o.texts[i]
+ 	}
+ 	return r
+ }
+@@ -287,12 +1781,22 @@ func (o *Ordering) Run(i int) Run {
+ // A Run is a continuous sequence of characters of a single direction.
+ type Run struct {
+ 	runes     []rune
++	text      string // original substring, or the whole paragraph when sliced
++	lo, hi    int    // text[lo:hi] when sliced
++	sliced    bool
+ 	direction Direction
+ 	startpos  int
++	endpos    int // inclusive
+ }
+ 
+ // String returns the text of the run in its original order.
+ func (r *Run) String() string {
++	if r.sliced {
++		return r.text[r.lo:r.hi]
++	}
++	if r.text != "" {
++		return r.text
++	}
+ 	return string(r.runes)
+ }
+ 
+@@ -314,7 +1818,7 @@ func (r *Run) Direction() Direction {
+ // Pos returns the position of the Run within the text passed to SetBytes or SetString of the
+ // originating Paragraph value.
+ func (r *Run) Pos() (start, end int) {
+-	return r.startpos, r.startpos + len(r.runes) - 1
++	return r.startpos, r.endpos
+ }
+ 
+ // AppendReverse reverses the order of characters of in, appends them to out,
+diff --git a/unicode/bidi/bracket.go b/unicode/bidi/bracket.go
+index 1853939..bef4ab2 100644
+--- a/unicode/bidi/bracket.go
++++ b/unicode/bidi/bracket.go
+@@ -5,7 +5,6 @@
+ package bidi
+ 
+ import (
+-	"container/list"
+ 	"fmt"
+ 	"sort"
+ )
+@@ -75,7 +74,6 @@ func (b bracketPairs) Less(i, j int) bool { return b[i].opener < b[j].opener }
+ func resolvePairedBrackets(s *isolatingRunSequence) {
+ 	p := bracketPairer{
+ 		sos:              s.sos,
+-		openers:          list.New(),
+ 		codesIsolatedRun: s.types,
+ 		indexes:          s.indexes,
+ 	}
+@@ -109,8 +107,6 @@ type bracketPairer struct {
+ 	// slices contain the rune of the opening bracket after normalization for
+ 	// any opening or closing bracket.
+ 
+-	openers *list.List // list of positions for opening brackets
+-
+ 	// bracket pair positions sorted by location of opening bracket
+ 	pairPositions bracketPairs
+ 
+@@ -119,60 +115,70 @@ type bracketPairer struct {
+ 
+ }
+ 
++// orig maps an index into the isolating run back to the original paragraph.
++// A nil indexes slice means the run is the whole paragraph, in order.
++func (p *bracketPairer) orig(i int) int {
++	if p.indexes == nil {
++		return i
++	}
++	return p.indexes[i]
++}
++
+ // matchOpener reports whether characters at given positions form a matching
+ // bracket pair.
+ func (p *bracketPairer) matchOpener(pairValues []rune, opener, closer int) bool {
+-	return pairValues[p.indexes[opener]] == pairValues[p.indexes[closer]]
++	return pairValues[p.orig(opener)] == pairValues[p.orig(closer)]
+ }
+ 
+ const maxPairingDepth = 63
+ 
+ // locateBrackets locates matching bracket pairs according to BD16.
+ //
+-// This implementation uses a linked list instead of a stack, because, while
+-// elements are added at the front (like a push) they are not generally removed
+-// in atomic 'pop' operations, reducing the benefit of the stack archetype.
++// Openers are kept in a fixed stack (most recent at the high end). A closer
++// walks the stack from the top and, on a match, discards every opener up to
++// and including the match — the same removal the previous linked-list scan
++// performed from the front. Pairs are sorted once at the end (or on the
++// early return when the pairing depth is exceeded); N0 only reads them after
++// this function returns, so sorting on every closer is unnecessary.
+ func (p *bracketPairer) locateBrackets(pairTypes []bracketType, pairValues []rune) {
+-	// traverse the run
+-	// do that explicitly (not in a for-each) so we can record position
+-	for i, index := range p.indexes {
++	var openers [maxPairingDepth]int
++	nOpen := 0
++
++	n := len(p.codesIsolatedRun)
++	for i := 0; i < n; i++ {
++		index := p.orig(i)
+ 
+ 		// look at the bracket type for each character
+ 		if pairTypes[index] == bpNone || p.codesIsolatedRun[i] != ON {
+-			// continue scanning
+ 			continue
+ 		}
+ 		switch pairTypes[index] {
+ 		case bpOpen:
+ 			// check if maximum pairing depth reached
+-			if p.openers.Len() == maxPairingDepth {
+-				p.openers.Init()
++			if nOpen == maxPairingDepth {
++				sort.Sort(p.pairPositions)
+ 				return
+ 			}
+-			// remember opener location, most recent first
+-			p.openers.PushFront(i)
++			// remember opener location, most recent last
++			openers[nOpen] = i
++			nOpen++
+ 
+ 		case bpClose:
+ 			// see if there is a match
+-			count := 0
+-			for elem := p.openers.Front(); elem != nil; elem = elem.Next() {
+-				count++
+-				opener := elem.Value.(int)
+-				if p.matchOpener(pairValues, opener, i) {
++			for j := nOpen - 1; j >= 0; j-- {
++				if p.matchOpener(pairValues, openers[j], i) {
+ 					// if the opener matches, add nested pair to the ordered list
+-					p.pairPositions = append(p.pairPositions, bracketPair{opener, i})
+-					// remove up to and including matched opener
+-					for ; count > 0; count-- {
+-						p.openers.Remove(p.openers.Front())
+-					}
++					// and remove up to and including the matched opener
++					p.pairPositions = append(p.pairPositions, bracketPair{openers[j], i})
++					nOpen = j
+ 					break
+ 				}
+ 			}
+-			sort.Sort(p.pairPositions)
+ 			// if we get here, the closing bracket matched no openers
+ 			// and gets ignored
+ 		}
+ 	}
++	sort.Sort(p.pairPositions)
+ }
+ 
+ // Bracket pairs within an isolating run sequence are processed as units so
+@@ -311,16 +317,14 @@ func (p *bracketPairer) setBracketsToType(loc bracketPair, dirPair Class, initia
+ 	p.codesIsolatedRun[loc.closer] = dirPair
+ 
+ 	for i := loc.opener + 1; i < loc.closer; i++ {
+-		index := p.indexes[i]
+-		if initialTypes[index] != NSM {
++		if initialTypes[p.orig(i)] != NSM {
+ 			break
+ 		}
+ 		p.codesIsolatedRun[i] = dirPair
+ 	}
+ 
+-	for i := loc.closer + 1; i < len(p.indexes); i++ {
+-		index := p.indexes[i]
+-		if initialTypes[index] != NSM {
++	for i := loc.closer + 1; i < len(p.codesIsolatedRun); i++ {
++		if initialTypes[p.orig(i)] != NSM {
+ 			break
+ 		}
+ 		p.codesIsolatedRun[i] = dirPair
+diff --git a/unicode/bidi/core.go b/unicode/bidi/core.go
+index e28ac8c..1cf17bf 100644
+--- a/unicode/bidi/core.go
++++ b/unicode/bidi/core.go
+@@ -201,34 +201,39 @@ func (p *paragraph) run() {
+ //     If there is no matching isolate initiator, or the character is not a PDI,
+ //     it is set to -1.
+ func (p *paragraph) determineMatchingIsolates() {
+-	p.matchingPDI = make([]int, p.Len())
+-	p.matchingIsolateInitiator = make([]int, p.Len())
++	n := p.Len()
++	p.matchingPDI = make([]int, n)
++	p.matchingIsolateInitiator = make([]int, n)
+ 
+ 	for i := range p.matchingIsolateInitiator {
+ 		p.matchingIsolateInitiator[i] = -1
+ 	}
+-
+ 	for i := range p.matchingPDI {
+ 		p.matchingPDI[i] = -1
++	}
+ 
+-		if t := p.resultTypes[i]; t.in(LRI, RLI, FSI) {
+-			depthCounter := 1
+-			for j := i + 1; j < p.Len(); j++ {
+-				if u := p.resultTypes[j]; u.in(LRI, RLI, FSI) {
+-					depthCounter++
+-				} else if u == PDI {
+-					if depthCounter--; depthCounter == 0 {
+-						p.matchingPDI[i] = j
+-						p.matchingIsolateInitiator[j] = i
+-						break
+-					}
+-				}
+-			}
+-			if p.matchingPDI[i] == -1 {
+-				p.matchingPDI[i] = p.Len()
++	// BD9. A single stack walk matches each isolate initiator with its PDI.
++	// This is equivalent to the per-initiator depth scan: nesting is the
++	// same, an unmatched PDI keeps initiator -1, and an initiator with no
++	// PDI is paired with the end of the input.
++	stack := make([]int, 0, 16)
++	for i, t := range p.resultTypes {
++		switch t {
++		case LRI, RLI, FSI:
++			stack = append(stack, i)
++		case PDI:
++			if len(stack) == 0 {
++				continue
+ 			}
++			opener := stack[len(stack)-1]
++			stack = stack[:len(stack)-1]
++			p.matchingPDI[opener] = i
++			p.matchingIsolateInitiator[i] = opener
+ 		}
+ 	}
++	for _, opener := range stack {
++		p.matchingPDI[opener] = n
++	}
+ }
+ 
+ // determineParagraphEmbeddingLevel reports the resolved paragraph direction of
+@@ -476,181 +481,327 @@ func (p *paragraph) isolatingRunSequence(indexes []int) *isolatingRunSequence {
+ // Note that some weak types (EN, AN) remain after this processing is
+ // complete.
+ func (s *isolatingRunSequence) resolveWeakTypes() {
++	resolveWeakTypes(s.types, s.sos, s.eos)
++}
+ 
+-	// on entry, only these types remain
+-	s.assertOnly(L, R, AL, EN, ES, ET, AN, CS, B, S, WS, ON, NSM, LRI, RLI, FSI, PDI)
+-
+-	// Rule W1.
+-	// Changes all NSMs.
+-	precedingCharacterType := s.sos
+-	for i, t := range s.types {
++// resolveWeakTypes applies rules W1–W7 in linear time.
++//
++// W2 and W7 are defined as a backward search from each EN to the nearest
++// preceding strong type. Tracking that type in a forward scan is equivalent:
++// W1 does not change which strong type precedes a character (an NSM takes on
++// the preceding type, which is recorded before it is rewritten), sos is never
++// AL so W2's search correctly ignores it, and W3's AL→R rewrite happens only
++// after the AL has been recorded for W2. W7 runs after that rewrite, so it
++// sees R rather than AL, and uses sos when no strong type precedes the EN.
++func resolveWeakTypes(types []Class, sos, eos Class) {
++	// Rules W1–W3.
++	preceding := sos
++	var lastStrong Class
++	seenStrong := false
++	for i, t := range types {
+ 		if t == NSM {
+-			s.types[i] = precedingCharacterType
++			// W1: NSM inherits the type of the previous character, or sos.
++			// A run of NSMs all inherit the same (original) preceding type.
++			t = preceding
++			types[i] = t
+ 		} else {
+-			// if t.in(LRI, RLI, FSI, PDI) {
+-			// 	precedingCharacterType = ON
+-			// }
+-			precedingCharacterType = t
++			preceding = t
+ 		}
+-	}
+-
+-	// Rule W2.
+-	// EN does not change at the start of the run, because sos != AL.
+-	for i, t := range s.types {
+-		if t == EN {
+-			for j := i - 1; j >= 0; j-- {
+-				if t := s.types[j]; t.in(L, R, AL) {
+-					if t == AL {
+-						s.types[i] = AN
+-					}
+-					break
+-				}
+-			}
++		// W2: EN preceded by AL (with only non-strong types in between) becomes AN.
++		if t == EN && seenStrong && lastStrong == AL {
++			types[i] = AN
++			continue
+ 		}
+-	}
+-
+-	// Rule W3.
+-	for i, t := range s.types {
+-		if t == AL {
+-			s.types[i] = R
++		switch t {
++		case L, R, AL:
++			lastStrong = t
++			seenStrong = true
++			if t == AL {
++				// W3. Recorded as AL above so later W2 checks still see it.
++				types[i] = R
++			}
+ 		}
+ 	}
+ 
+ 	// Rule W4.
+-	// Since there must be values on both sides for this rule to have an
+-	// effect, the scan skips the first and last value.
+-	//
+-	// Although the scan proceeds left to right, and changes the type
+-	// values in a way that would appear to affect the computations
+-	// later in the scan, there is actually no problem. A change in the
+-	// current value can only affect the value to its immediate right,
+-	// and only affect it if it is ES or CS. But the current value can
+-	// only change if the value to its right is not ES or CS. Thus
+-	// either the current value will not change, or its change will have
+-	// no effect on the remainder of the analysis.
+-
+-	for i := 1; i < s.Len()-1; i++ {
+-		t := s.types[i]
+-		if t == ES || t == CS {
+-			prevSepType := s.types[i-1]
+-			succSepType := s.types[i+1]
+-			if prevSepType == EN && succSepType == EN {
+-				s.types[i] = EN
+-			} else if s.types[i] == CS && prevSepType == AN && succSepType == AN {
+-				s.types[i] = AN
++	// A single ES or CS between two ENs becomes EN; a single CS between two
++	// ANs becomes AN. The scan is left to right, but a change at i can only
++	// affect i+1 when i+1 is ES or CS, and i changes only when i+1 is EN or
++	// AN — so the rest of the scan is unaffected.
++	if len(types) > 2 {
++		for i := 1; i < len(types)-1; i++ {
++			t := types[i]
++			if t != ES && t != CS {
++				continue
++			}
++			prev := types[i-1]
++			next := types[i+1]
++			if prev == EN && next == EN {
++				types[i] = EN
++			} else if t == CS && prev == AN && next == AN {
++				types[i] = AN
+ 			}
+ 		}
+ 	}
+ 
+-	// Rule W5.
+-	for i, t := range s.types {
+-		if t == ET {
+-			// locate end of sequence
+-			runStart := i
+-			runEnd := s.findRunLimit(runStart, ET)
+-
+-			// check values at ends of sequence
+-			t := s.sos
+-			if runStart > 0 {
+-				t = s.types[runStart-1]
+-			}
+-			if t != EN {
+-				t = s.eos
+-				if runEnd < len(s.types) {
+-					t = s.types[runEnd]
+-				}
+-			}
+-			if t == EN {
+-				setTypes(s.types[runStart:runEnd], EN)
++	// Rule W5. A run of ET adjacent to an EN becomes EN.
++	// The original loop assigned the range variable, which does not skip the
++	// run; each position was re-scanned. Skipping to the end of the run is
++	// equivalent: a converted run is no longer ET, and an unconverted suffix
++	// still has ET on its left and the same character on its right.
++	for i := 0; i < len(types); {
++		if types[i] != ET {
++			i++
++			continue
++		}
++		runStart := i
++		runEnd := i + 1
++		for runEnd < len(types) && types[runEnd] == ET {
++			runEnd++
++		}
++		t := sos
++		if runStart > 0 {
++			t = types[runStart-1]
++		}
++		if t != EN {
++			t = eos
++			if runEnd < len(types) {
++				t = types[runEnd]
+ 			}
+-			// continue at end of sequence
+-			i = runEnd
+ 		}
++		if t == EN {
++			setTypes(types[runStart:runEnd], EN)
++		}
++		i = runEnd
+ 	}
+ 
+ 	// Rule W6.
+-	for i, t := range s.types {
+-		if t.in(ES, ET, CS) {
+-			s.types[i] = ON
++	for i, t := range types {
++		if t == ES || t == ET || t == CS {
++			types[i] = ON
+ 		}
+ 	}
+ 
+-	// Rule W7.
+-	for i, t := range s.types {
+-		if t == EN {
+-			// set default if we reach start of run
+-			prevStrongType := s.sos
+-			for j := i - 1; j >= 0; j-- {
+-				t = s.types[j]
+-				if t == L || t == R { // AL's have been changed to R
+-					prevStrongType = t
+-					break
+-				}
+-			}
+-			if prevStrongType == L {
+-				s.types[i] = L
++	// Rule W7. EN preceded by L (or sos == L) becomes L.
++	// An EN rewritten to L does not need to update prevStrong: it is rewritten
++	// only when prevStrong is already L, which is exactly what a later EN
++	// would observe when scanning back across it.
++	prevStrong := sos
++	for i, t := range types {
++		switch t {
++		case EN:
++			if prevStrong == L {
++				types[i] = L
+ 			}
++		case L, R:
++			prevStrong = t
+ 		}
+ 	}
+ }
+ 
+ // 6) resolving neutral types Rules N1-N2.
+ func (s *isolatingRunSequence) resolveNeutralTypes() {
++	resolveNeutralTypes(s.types, s.sos, s.eos, s.level)
++}
+ 
+-	// on entry, only these types can be in resultTypes
+-	s.assertOnly(L, R, EN, AN, B, S, WS, ON, RLI, LRI, FSI, PDI)
++// resolveNeutralTypes applies rules N1–N2 in linear time. As with W5, the
++// original range loop's assignment to the iteration variable did not skip a
++// finished run, so each neutral re-scanned the whole run. The resolved type
++// of a run depends only on the characters flanking it, so processing the run
++// once is equivalent.
++func resolveNeutralTypes(types []Class, sos, eos Class, lvl level) {
++	for i := 0; i < len(types); {
++		if !isNeutralType(types[i]) {
++			i++
++			continue
++		}
++		runStart := i
++		runEnd := i + 1
++		for runEnd < len(types) && isNeutralType(types[runEnd]) {
++			runEnd++
++		}
+ 
+-	for i, t := range s.types {
++		// Note that the character found can only be L, R, AN, or EN.
++		leadType := sos
++		if runStart > 0 {
++			leadType = types[runStart-1]
++			if leadType == AN || leadType == EN {
++				leadType = R
++			}
++		}
++		trailType := eos
++		if runEnd < len(types) {
++			trailType = types[runEnd]
++			if trailType == AN || trailType == EN {
++				trailType = R
++			}
++		}
++
++		resolved := typeForLevel(lvl) // Rule N2.
++		if leadType == trailType {
++			resolved = leadType // Rule N1.
++		}
++		setTypes(types[runStart:runEnd], resolved)
++		i = runEnd
++	}
++}
++
++// isNeutralType reports whether t is a neutral for rules N1–N2
++// (after W6 has turned the remaining separators into ON).
++func isNeutralType(t Class) bool {
++	switch t {
++	case WS, ON, B, S, RLI, LRI, FSI, PDI:
++		return true
++	}
++	return false
++}
++
++func setLevels(levels []level, newLevel level) {
++	for i := range levels {
++		levels[i] = newLevel
++	}
++}
++
++// fastMask is the set of classes fillFast can resolve. NSM, AL, ET and the
++// explicit formatting classes are absent: those still take the general rules.
++const fastMask uint32 = 1<<L | 1<<R | 1<<EN | 1<<ES | 1<<AN | 1<<CS | 1<<B | 1<<S | 1<<WS | 1<<ON
++
++// fillFast writes I1/I2 levels for a paragraph whose classes are all in
++// fastMask and that has no brackets and no explicit formatting.
++//
++// W1–W3 do nothing (no NSM or AL). W5 does nothing (no ET). W4 and W6 are
++// applied from the original classes: a single ES or CS between two ENs becomes
++// EN, a single CS between two ANs becomes AN, and any other ES or CS becomes
++// ON. Checking the original neighbours is equivalent to the left-to-right
++// in-place scan, because a separator is rewritten to a number only when the
++// next character is already a number, so a rewritten separator is never the
++// previous character of another separator. W7 then turns an EN into L when the
++// preceding strong type (or sos) is L; AN is unchanged and does not affect
++// that type. N1–N2 resolve maximal runs of the remaining neutrals.
++func fillFast(types []Class, emb level, lv []level) {
++	n := len(types)
++	sos := L
++	lvlL, lvlR, lvlNum := emb, emb+1, emb+2
++	if emb&1 != 0 {
++		sos = R
++		lvlL, lvlR, lvlNum = emb+1, emb, emb+1
++	}
++	n2 := lvlL
++	if sos == R {
++		n2 = lvlR
++	}
++	prevStrong := sos
++	for i := 0; i < n; {
++		t := types[i]
+ 		switch t {
+-		case WS, ON, B, S, RLI, LRI, FSI, PDI:
+-			// find bounds of run of neutrals
+-			runStart := i
+-			runEnd := s.findRunLimit(runStart, B, S, WS, ON, RLI, LRI, FSI, PDI)
+-
+-			// determine effective types at ends of run
+-			var leadType, trailType Class
+-
+-			// Note that the character found can only be L, R, AN, or
+-			// EN.
+-			if runStart == 0 {
+-				leadType = s.sos
++		case L:
++			lv[i] = lvlL
++			prevStrong = L
++			i++
++		case R:
++			lv[i] = lvlR
++			prevStrong = R
++			i++
++		case AN:
++			lv[i] = lvlNum
++			i++
++		case EN:
++			if prevStrong == L {
++				lv[i] = lvlL
+ 			} else {
+-				leadType = s.types[runStart-1]
+-				if leadType.in(AN, EN) {
+-					leadType = R
++				lv[i] = lvlNum
++			}
++			i++
++		case ES, CS:
++			if sepNum, ok := fastSep(types, i); ok {
++				if sepNum == EN && prevStrong == L {
++					lv[i] = lvlL
++				} else {
++					lv[i] = lvlNum
+ 				}
++				i++
++				continue
+ 			}
+-			if runEnd == len(s.types) {
+-				trailType = s.eos
+-			} else {
+-				trailType = s.types[runEnd]
+-				if trailType.in(AN, EN) {
+-					trailType = R
++			// W6: the separator is really ON. Fall through to the neutral run,
++			// whose first character is this one.
++			fallthrough
++		default:
++			start := i
++			i++
++			for i < n && fastNeutral(types, i) {
++				i++
++			}
++			lead := sos
++			if start > 0 {
++				lead = fastSide(types, start-1, prevStrong)
++			}
++			trail := sos
++			if i < n {
++				trail = fastSide(types, i, prevStrong)
++			}
++			resolved := n2
++			if lead == trail {
++				if lead == L {
++					resolved = lvlL
++				} else {
++					resolved = lvlR
+ 				}
+ 			}
+-
+-			var resolvedType Class
+-			if leadType == trailType {
+-				// Rule N1.
+-				resolvedType = leadType
+-			} else {
+-				// Rule N2.
+-				// Notice the embedding level of the run is used, not
+-				// the paragraph embedding level.
+-				resolvedType = typeForLevel(s.level)
++			for j := start; j < i; j++ {
++				lv[j] = resolved
+ 			}
++		}
++	}
++}
+ 
+-			setTypes(s.types[runStart:runEnd], resolvedType)
++// fastSep reports whether types[i] is an ES or CS that W4 rewrites to a number,
++// and which number.
++func fastSep(types []Class, i int) (Class, bool) {
++	if i == 0 || i+1 >= len(types) {
++		return 0, false
++	}
++	prev, next := types[i-1], types[i+1]
++	if prev == EN && next == EN {
++		return EN, true
++	}
++	if types[i] == CS && prev == AN && next == AN {
++		return AN, true
++	}
++	return 0, false
++}
+ 
+-			// skip over run of (former) neutrals
+-			i = runEnd
+-		}
++// fastNeutral reports whether types[i] is a neutral after W4 and W6.
++func fastNeutral(types []Class, i int) bool {
++	switch types[i] {
++	case ON, WS, S, B:
++		return true
++	case ES, CS:
++		_, num := fastSep(types, i)
++		return !num
++	default:
++		return false
+ 	}
+ }
+ 
+-func setLevels(levels []level, newLevel level) {
+-	for i := range levels {
+-		levels[i] = newLevel
++// fastSide is the N1 class of a non-neutral at i: L, or R (AN and an EN that
++// W7 does not turn into L both count as R).
++func fastSide(types []Class, i int, prevStrong Class) Class {
++	t := types[i]
++	if t == ES || t == CS {
++		if num, ok := fastSep(types, i); ok {
++			t = num
++		}
++	}
++	switch t {
++	case L:
++		return L
++	case EN:
++		if prevStrong == L {
++			return L
++		}
++		return R
++	default: // R, AN
++		return R
+ 	}
+ }
+ 
+@@ -662,10 +813,6 @@ func setTypes(types []Class, newType Class) {
+ 
+ // 7) resolving implicit embedding levels Rules I1, I2.
+ func (s *isolatingRunSequence) resolveImplicitLevels() {
+-
+-	// on entry, only these types can be in resultTypes
+-	s.assertOnly(L, R, EN, AN)
+-
+ 	s.resolvedLevels = make([]level, len(s.types))
+ 	setLevels(s.resolvedLevels, s.level)
+ 
+diff --git a/unicode/bidi/gen_trieval.go b/unicode/bidi/gen_trieval.go
+index 15f313c..93d32ab 100644
+--- a/unicode/bidi/gen_trieval.go
++++ b/unicode/bidi/gen_trieval.go
+@@ -7,7 +7,9 @@
+ package main
+ 
+ // Class is the Unicode BiDi class. Each rune has a single class.
+-type Class uint
++// Stored as a uint8: every class value fits in 4 bits (see trieval), and the
++// algorithm streams these arrays repeatedly, so a narrower element is faster.
++type Class uint8
+ 
+ const (
+ 	L       Class = iota // LeftToRight
+diff --git a/unicode/bidi/trieval.go b/unicode/bidi/trieval.go
+index 6a796e2..e8ecf3b 100644
+--- a/unicode/bidi/trieval.go
++++ b/unicode/bidi/trieval.go
+@@ -3,7 +3,9 @@
+ package bidi
+ 
+ // Class is the Unicode BiDi class. Each rune has a single class.
+-type Class uint
++// Stored as a uint8: every class value fits in 4 bits (see trieval), and the
++// algorithm streams these arrays repeatedly, so a narrower element is faster.
++type Class uint8
+ 
+ const (
+ 	L       Class = iota // LeftToRight

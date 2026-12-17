@@ -1,0 +1,575 @@
+diff --git a/src/main/java/org/jsoup/internal/StringUtil.java b/src/main/java/org/jsoup/internal/StringUtil.java
+index cb2ebec..facb23c 100644
+--- a/src/main/java/org/jsoup/internal/StringUtil.java
++++ b/src/main/java/org/jsoup/internal/StringUtil.java
+@@ -155,7 +155,8 @@ public final class StringUtil {
+ 
+         int l = string.length();
+         for (int i = 0; i < l; i++) {
+-            if (!StringUtil.isWhitespace(string.codePointAt(i)))
++            // HTML whitespace is all BMP; charAt avoids codePointAt overhead
++            if (!StringUtil.isWhitespace(string.charAt(i)))
+                 return false;
+         }
+         return true;
+@@ -363,10 +364,12 @@ public final class StringUtil {
+         Validate.notNull(sb);
+         String string = sb.toString();
+ 
+-        if (sb.length() > MaxCachedBuilderSize)
+-            sb = new StringBuilder(MaxCachedBuilderSize); // make sure it hasn't grown too big
++        // Retain grown builders used for large HTML serializations so the next html() call
++        // does not re-grow from 8KB through many array copies. Cap to bound thread-local memory.
++        if (sb.capacity() > MaxRetainedBuilderSize)
++            sb = new StringBuilder(MaxCachedBuilderSize);
+         else
+-            sb.delete(0, sb.length()); // make sure it's emptied on release
++            sb.setLength(0);
+ 
+         Stack<StringBuilder> builders = threadLocalBuilders.get();
+         builders.push(sb);
+@@ -395,5 +398,6 @@ public final class StringUtil {
+     }
+ 
+     private static final int MaxCachedBuilderSize = 8 * 1024;
++    private static final int MaxRetainedBuilderSize = 4 * 1024 * 1024;
+     private static final int MaxIdleBuilders = 8;
+ }
+diff --git a/src/main/java/org/jsoup/nodes/Attribute.java b/src/main/java/org/jsoup/nodes/Attribute.java
+index 3451b23..7897fc4 100644
+--- a/src/main/java/org/jsoup/nodes/Attribute.java
++++ b/src/main/java/org/jsoup/nodes/Attribute.java
+@@ -174,9 +174,7 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+         }
+     }
+ 
+-    private static final Pattern xmlKeyValid = Pattern.compile("[a-zA-Z_:][-a-zA-Z0-9_:.]*");
+     private static final Pattern xmlKeyReplace = Pattern.compile("[^-a-zA-Z0-9_:.]+");
+-    private static final Pattern htmlKeyValid = Pattern.compile("[^\\x00-\\x1f\\x7f-\\x9f \"'/=]+");
+     private static final Pattern htmlKeyReplace = Pattern.compile("[\\x00-\\x1f\\x7f-\\x9f \"'/=]+");
+ 
+     /**
+@@ -186,17 +184,53 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+      * @return the original key if it's valid; a key with invalid characters replaced with "_" otherwise; or null if a valid key could not be created.
+      */
+     @Nullable public static String getValidKey(String key, Syntax syntax) {
+-        if (syntax == Syntax.xml && !xmlKeyValid.matcher(key).matches()) {
+-            key = xmlKeyReplace.matcher(key).replaceAll("_");
+-            return xmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
+-        }
+-        else if (syntax == Syntax.html && !htmlKeyValid.matcher(key).matches()) {
+-            key = htmlKeyReplace.matcher(key).replaceAll("_");
+-            return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++        // Fast path: scan the key without allocating a Matcher. Typical HTML/XML attribute names
++        // (id, class, data-*, href, ...) are already valid and this is on the serialization hot path.
++        if (syntax == Syntax.html) {
++            if (!isValidHtmlKey(key)) {
++                key = htmlKeyReplace.matcher(key).replaceAll("_");
++                return isValidHtmlKey(key) ? key : null; // null if could not be coerced
++            }
++            return key;
++        } else if (syntax == Syntax.xml) {
++            if (!isValidXmlKey(key)) {
++                key = xmlKeyReplace.matcher(key).replaceAll("_");
++                return isValidXmlKey(key) ? key : null; // null if could not be coerced
++            }
++            return key;
+         }
+         return key;
+     }
+ 
++    /** XML 1.0 Name production as implemented: {@code [a-zA-Z_:][-a-zA-Z0-9_:.]*}. */
++    static boolean isValidXmlKey(String key) {
++        final int length = key.length();
++        if (length == 0) return false;
++        char c = key.charAt(0);
++        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'))
++            return false;
++        for (int i = 1; i < length; i++) {
++            c = key.charAt(i);
++            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
++                || c == '-' || c == '_' || c == ':' || c == '.'))
++                return false;
++        }
++        return true;
++    }
++
++    /** HTML attribute name: {@code [^\x00-\x1f\x7f-\x9f "'/=]+}. */
++    static boolean isValidHtmlKey(String key) {
++        final int length = key.length();
++        if (length == 0) return false;
++        for (int i = 0; i < length; i++) {
++            char c = key.charAt(i);
++            // c <= ' ' covers 0x00-0x1f and space; remaining invalids: "'/= and 0x7f-0x9f
++            if (c <= ' ' || c == '"' || c == '\'' || c == '/' || c == '=' || (c >= 0x7f && c <= 0x9f))
++                return false;
++        }
++        return true;
++    }
++
+     /**
+      Get the string representation of this attribute, implemented as {@link #html()}.
+      @return string
+diff --git a/src/main/java/org/jsoup/nodes/Attributes.java b/src/main/java/org/jsoup/nodes/Attributes.java
+index 0de6a9b..cde855d 100644
+--- a/src/main/java/org/jsoup/nodes/Attributes.java
++++ b/src/main/java/org/jsoup/nodes/Attributes.java
+@@ -467,12 +467,32 @@ public class Attributes implements Iterable<Attribute>, Cloneable {
+ 
+     final void html(final Appendable accum, final Document.OutputSettings out) throws IOException {
+         final int sz = size;
++        final String[] keys = this.keys;
++        final Object[] vals = this.vals;
++        final Document.OutputSettings.Syntax syntax = out.syntax();
++        final boolean htmlSyntax = syntax == Document.OutputSettings.Syntax.html;
+         for (int i = 0; i < sz; i++) {
+-            if (isInternalKey(keys[i]))
++            String key = keys[i];
++            if (key == null || (key.length() > 1 && key.charAt(0) == InternalPrefix))
++                continue;
++            // Validate without a Matcher on the already-valid names that dominate HTML.
++            if (htmlSyntax) {
++                if (!Attribute.isValidHtmlKey(key)) {
++                    key = Attribute.getValidKey(key, syntax);
++                    if (key == null) continue;
++                }
++            } else {
++                key = Attribute.getValidKey(key, syntax);
++                if (key == null) continue;
++            }
++            final String val = (String) vals[i];
++            accum.append(' ').append(key);
++            // Same collapse rule as Attribute.shouldCollapseAttribute, with syntax already known.
++            if (htmlSyntax && (val == null || (val.isEmpty() || val.equalsIgnoreCase(key)) && Attribute.isBooleanAttribute(key)))
+                 continue;
+-            final String key = Attribute.getValidKey(keys[i], out.syntax());
+-            if (key != null)
+-                Attribute.htmlNoValidate(key, (String) vals[i], accum.append(' '), out);
++            accum.append("=\"");
++            Entities.escape(accum, val == null ? EmptyString : val, out, Entities.ForAttribute);
++            accum.append('"');
+         }
+     }
+ 
+diff --git a/src/main/java/org/jsoup/nodes/Element.java b/src/main/java/org/jsoup/nodes/Element.java
+index d923bb1..349ef7a 100644
+--- a/src/main/java/org/jsoup/nodes/Element.java
++++ b/src/main/java/org/jsoup/nodes/Element.java
+@@ -1499,9 +1499,12 @@ public class Element extends Node {
+             do {
+                 if (el.tag.preserveWhitespace())
+                     return true;
+-                el = el.parent();
++                Node p = el.parentNode;
++                if (!(p instanceof Element))
++                    return false;
++                el = (Element) p;
+                 i++;
+-            } while (i < 6 && el != null);
++            } while (i < 6);
+         }
+         return false;
+     }
+@@ -1913,13 +1916,16 @@ public class Element extends Node {
+     }
+ 
+     private boolean isFormatAsBlock(Document.OutputSettings out) {
+-        return tag.isBlock() || (parent() != null && parent().tag().formatAsBlock()) || out.outline();
++        if (tag.isBlock() || out.outline()) return true;
++        Element p = parent();
++        return p != null && p.tag.formatAsBlock();
+     }
+ 
+     private boolean isInlineable(Document.OutputSettings out) {
+         if (!tag.isInline())
+             return false;
+-        return (parent() == null || parent().isBlock())
++        Element p = parent();
++        return (p == null || p.isBlock())
+             && !isEffectivelyFirst()
+             && !out.outline()
+             && !nameIs("br");
+diff --git a/src/main/java/org/jsoup/nodes/Entities.java b/src/main/java/org/jsoup/nodes/Entities.java
+index 36720ab..cab6478 100644
+--- a/src/main/java/org/jsoup/nodes/Entities.java
++++ b/src/main/java/org/jsoup/nodes/Entities.java
+@@ -170,28 +170,119 @@ public class Entities {
+     private static @Nullable OutputSettings DefaultOutput; // lazy-init, to break circular dependency with OutputSettings
+ 
+     static void escape(Appendable accum, String string, OutputSettings out, int options) throws IOException {
+-        final EscapeMode escapeMode = out.escapeMode();
+-        final CharsetEncoder encoder = out.encoder();
+-        final CoreCharset coreCharset = out.coreCharset; // init in out.prepareEncoder()
+         final int length = string.length();
++        if (length == 0) return;
++
++        // Hot path: HTML/XML attribute values in UTF. Most values are short ASCII with no
++        // characters that need escaping; scan and bulk-append rather than per-code-point dispatch.
++        if (options == ForAttribute && out.coreCharset == CoreCharset.utf) {
++            escapeUtfAttribute(accum, string, length, out);
++            return;
++        }
+ 
+-        int codePoint;
++        final EscapeMode escapeMode = out.escapeMode();
++        final CoreCharset coreCharset = out.coreCharset; // init in out.prepareEncoder()
++        final CharsetEncoder encoder = coreCharset == CoreCharset.fallback ? out.encoder() : null;
++
++        final boolean normalise = (options & Normalise) != 0;
++        final boolean trimLeading = (options & TrimLeading) != 0;
++        final boolean trimTrailing = (options & TrimTrailing) != 0;
++        final boolean utf = coreCharset == CoreCharset.utf;
++
++        // ASCII chars (< 0x40) that cannot be copied through as-is for this options/syntax combination
++        long specials = 1L << '&';
++        if ((options & ForText) != 0 || escapeMode == EscapeMode.xhtml || out.syntax() == Syntax.xml)
++            specials |= 1L << '<';
++        if ((options & ForText) != 0)
++            specials |= 1L << '>';
++        if ((options & ForAttribute) != 0)
++            specials |= 1L << '"';
++        if ((options & ForAttribute) != 0 && (options & ForText) != 0)
++            specials |= 1L << '\'';
++        if (normalise)
++            specials |= 1L << ' ';
++
++        int start = 0;
+         boolean lastWasWhite = false;
+         boolean reachedNonWhite = false;
+         boolean skipped = false;
+-        for (int offset = 0; offset < length; offset += Character.charCount(codePoint)) {
+-            codePoint = string.codePointAt(offset);
++        for (int offset = 0; offset < length; ) {
++            final char c = string.charAt(offset);
++
++            // Fast scan: append runs of characters that never need escaping or whitespace normalisation.
++            // For UTF, valid surrogate pairs (emoji / supplementary-plane) are included in the run so we
++            // don't allocate a String per code point.
++            int step = 1;
++            boolean pass = !skipped;
++            if (pass) {
++                if (c < 0x40) {
++                    if (c >= 0x20)
++                        pass = (specials & (1L << c)) == 0;
++                    else
++                        pass = !normalise && (c == 0x9 || c == 0xA || c == 0xD);
++                } else if (c < 0x80) {
++                    pass = true;
++                } else if (c == 0xA0) {
++                    pass = false; // always &nbsp; / &#xa0;
++                } else if (c < Character.MIN_HIGH_SURROGATE || c > Character.MAX_LOW_SURROGATE) {
++                    if (utf)
++                        pass = true;
++                    else if (coreCharset == CoreCharset.ascii)
++                        pass = false;
++                    else
++                        pass = canEncode(coreCharset, c, encoder);
++                } else if (utf && c <= Character.MAX_HIGH_SURROGATE && offset + 1 < length) {
++                    final char low = string.charAt(offset + 1);
++                    if (low >= Character.MIN_LOW_SURROGATE && low <= Character.MAX_LOW_SURROGATE) {
++                        pass = true;
++                        step = 2;
++                    } else {
++                        pass = false; // unpaired high surrogate
++                    }
++                } else {
++                    pass = false; // unpaired surrogate, or supplementary in a limited charset
++                }
++            }
++
++            if (pass) {
++                // Characters that we copy through are never whitespace (when Normalise is on we
++                // don't pass those), so record that we have reached non-white content.
++                if (normalise) {
++                    lastWasWhite = false;
++                    reachedNonWhite = true;
++                }
++                offset += step;
++                continue;
++            }
+ 
+-            if ((options & Normalise) != 0) {
++            if (offset > start)
++                accum.append(string, start, offset);
++
++            final int codePoint = string.codePointAt(offset);
++            final int count = Character.charCount(codePoint);
++
++            if (normalise) {
+                 if (StringUtil.isWhitespace(codePoint)) {
+-                    if ((options & TrimLeading) != 0 && !reachedNonWhite) continue;
+-                    if (lastWasWhite) continue;
+-                    if ((options & TrimTrailing) != 0) {
++                    if (trimLeading && !reachedNonWhite) {
++                        offset += count;
++                        start = offset;
++                        continue;
++                    }
++                    if (lastWasWhite) {
++                        offset += count;
++                        start = offset;
++                        continue;
++                    }
++                    if (trimTrailing) {
+                         skipped = true;
++                        offset += count;
++                        start = offset;
+                         continue;
+                     }
+                     accum.append(' ');
+                     lastWasWhite = true;
++                    offset += count;
++                    start = offset;
+                     continue;
+                 } else {
+                     lastWasWhite = false;
+@@ -203,7 +294,73 @@ public class Entities {
+                 }
+             }
+             appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
++            offset += count;
++            start = offset;
++        }
++        if (start < length)
++            accum.append(string, start, length);
++    }
++
++    /**
++     UTF attribute escaper. Copies through runs of characters that never need to be escaped in a
++     quoted attribute, and only dispatches on {@code &}, {@code "}, nbsp, controls, {@code <} (XML /
++     XHTML), and unpaired surrogates.
++     */
++    private static void escapeUtfAttribute(Appendable accum, String string, int length,
++        OutputSettings out) throws IOException {
++        final EscapeMode escapeMode = out.escapeMode();
++        final boolean escapeLt = escapeMode == EscapeMode.xhtml || out.syntax() == Syntax.xml;
++        int start = 0;
++        for (int offset = 0; offset < length; offset++) {
++            final char c = string.charAt(offset);
++            // printable ASCII except & and " (and < in XML/XHTML attributes) can be copied through
++            if (c >= 0x20 && c < 0x80 && c != '&' && c != '"' && (!escapeLt || c != '<'))
++                continue;
++            if (c >= 0x80 && c != 0xA0) {
++                if (c < Character.MIN_HIGH_SURROGATE || c > Character.MAX_LOW_SURROGATE)
++                    continue; // non-ascii BMP (other than nbsp)
++                if (c <= Character.MAX_HIGH_SURROGATE && offset + 1 < length) {
++                    final char low = string.charAt(offset + 1);
++                    if (low >= Character.MIN_LOW_SURROGATE && low <= Character.MAX_LOW_SURROGATE) {
++                        offset++; // include the low surrogate in the run
++                        continue;
++                    }
++                }
++                // unpaired surrogate: encode
++            } else if (c == 0x9 || c == 0xA || c == 0xD) {
++                continue;
++            }
++
++            if (offset > start)
++                accum.append(string, start, offset);
++            switch (c) {
++                case '&':
++                    accum.append("&amp;");
++                    break;
++                case '"':
++                    accum.append("&quot;");
++                    break;
++                case '<':
++                    accum.append("&lt;");
++                    break;
++                case 0xA0:
++                    appendNbsp(accum, escapeMode);
++                    break;
++                default:
++                    if (c >= Character.MIN_HIGH_SURROGATE && c <= Character.MAX_HIGH_SURROGATE
++                        && offset + 1 < length
++                        && Character.isLowSurrogate(string.charAt(offset + 1))) {
++                        appendEncoded(accum, escapeMode, Character.toCodePoint(c, string.charAt(offset + 1)));
++                        offset++;
++                    } else {
++                        appendEncoded(accum, escapeMode, c);
++                    }
++                    break;
++            }
++            start = offset + 1;
+         }
++        if (start < length)
++            accum.append(string, start, length);
+     }
+ 
+     private static void appendEscaped(Appendable accum, OutputSettings out, int options,
+@@ -248,8 +405,9 @@ public class Entities {
+             }
+         } else {
+             if (canEncode(coreCharset, c, encoder)) {
+-                String s = new String(Character.toChars(codePoint));
+-                accum.append(s);
++                // append the surrogate pair directly; avoids allocating a temporary String / char[]
++                accum.append(Character.highSurrogate(codePoint));
++                accum.append(Character.lowSurrogate(codePoint));
+             } else appendEncoded(accum, escapeMode, codePoint);
+         }
+     }
+diff --git a/src/main/java/org/jsoup/nodes/LeafNode.java b/src/main/java/org/jsoup/nodes/LeafNode.java
+index 8e5df5f..c112f58 100644
+--- a/src/main/java/org/jsoup/nodes/LeafNode.java
++++ b/src/main/java/org/jsoup/nodes/LeafNode.java
+@@ -29,6 +29,9 @@ public abstract class LeafNode extends Node {
+     }
+ 
+     String coreValue() {
++        // Fast path: the core value is stored directly until additional attributes are set
++        if (!hasAttributes())
++            return (String) value;
+         return attr(nodeName());
+     }
+ 
+diff --git a/src/main/java/org/jsoup/nodes/Node.java b/src/main/java/org/jsoup/nodes/Node.java
+index b167286..d9ffd36 100644
+--- a/src/main/java/org/jsoup/nodes/Node.java
++++ b/src/main/java/org/jsoup/nodes/Node.java
+@@ -766,7 +766,61 @@ public abstract class Node implements Cloneable {
+     }
+ 
+     protected void outerHtml(Appendable accum) {
+-        NodeTraversor.traverse(new OuterHtmlVisitor(accum, NodeUtils.outputSettings(this)), this);
++        final Document.OutputSettings out = NodeUtils.outputSettings(this);
++        // UTF-8 / ASCII use CoreCharset fast-paths and don't need a CharsetEncoder
++        if (out.coreCharset == Entities.CoreCharset.fallback)
++            out.prepareEncoder();
++        try {
++            Node node = this;
++            final Node root = this;
++            int depth = 0;
++            while (true) {
++                node.outerHtmlHead(accum, depth, out);
++                Node child = firstChildOf(node);
++                if (child != null) {
++                    node = child;
++                    depth++;
++                    continue;
++                }
++                while (true) {
++                    // TextNode.outerHtmlTail is a no-op; skip the virtual call. Use exact
++                    // class so CDataNode still writes its closing marker.
++                    if (node.getClass() != TextNode.class)
++                        node.outerHtmlTail(accum, depth, out);
++                    if (node == root)
++                        return;
++                    Node next = nextSiblingOf(node);
++                    if (next != null) {
++                        node = next;
++                        break;
++                    }
++                    node = node.parentNode;
++                    depth--;
++                }
++            }
++        } catch (IOException e) {
++            throw new SerializationException(e);
++        }
++    }
++
++    /** First child via Element.childNodes when possible, avoiding virtual childNodeSize/childNode. */
++    private static @Nullable Node firstChildOf(Node node) {
++        if (node instanceof Element) {
++            List<Node> kids = ((Element) node).childNodes;
++            return kids.isEmpty() ? null : kids.get(0);
++        }
++        return node.childNodeSize() > 0 ? node.childNode(0) : null;
++    }
++
++    /** Next sibling via the parent's child list; one lookup instead of two nextSibling() calls. */
++    private static @Nullable Node nextSiblingOf(Node node) {
++        Node parent = node.parentNode;
++        if (parent instanceof Element) {
++            List<Node> siblings = ((Element) parent).childNodes;
++            int index = node.siblingIndex + 1;
++            return index < siblings.size() ? siblings.get(index) : null;
++        }
++        return parent != null ? node.nextSibling() : null;
+     }
+ 
+     /**
+@@ -934,33 +988,4 @@ public abstract class Node implements Cloneable {
+ 
+         return clone;
+     }
+-
+-    private static class OuterHtmlVisitor implements NodeVisitor {
+-        private final Appendable accum;
+-        private final Document.OutputSettings out;
+-
+-        OuterHtmlVisitor(Appendable accum, Document.OutputSettings out) {
+-            this.accum = accum;
+-            this.out = out;
+-            out.prepareEncoder();
+-        }
+-
+-        public void head(Node node, int depth) {
+-            try {
+-				node.outerHtmlHead(accum, depth, out);
+-			} catch (IOException exception) {
+-				throw new SerializationException(exception);
+-			}
+-        }
+-
+-        public void tail(Node node, int depth) {
+-            if (!node.nodeName().equals("#text")) { // saves a void hit.
+-				try {
+-					node.outerHtmlTail(accum, depth, out);
+-				} catch (IOException exception) {
+-					throw new SerializationException(exception);
+-				}
+-            }
+-        }
+-    }
+ }
+diff --git a/src/main/java/org/jsoup/nodes/TextNode.java b/src/main/java/org/jsoup/nodes/TextNode.java
+index fe795c9..ab4493c 100644
+--- a/src/main/java/org/jsoup/nodes/TextNode.java
++++ b/src/main/java/org/jsoup/nodes/TextNode.java
+@@ -85,35 +85,36 @@ public class TextNode extends LeafNode {
+         final boolean prettyPrint = out.prettyPrint();
+         final boolean normaliseWhite = prettyPrint && !Element.preserveWhitespace(parentNode);
+         int escape = Entities.ForText;
++        final String text = coreValue();
+ 
+         if (normaliseWhite) {
+             escape |= Entities.Normalise;
+             final Element parent = parentNode instanceof Element ? ((Element) parentNode) : null;
+             final boolean trimLikeBlock = parent != null && (parent.tag().isBlock() || parent.tag().formatAsBlock());
++            final Node next = nextSibling();
++            final Node prev = previousSibling();
+             if ((trimLikeBlock && siblingIndex == 0) || parentNode instanceof Document)
+                 escape |= Entities.TrimLeading;
+-            if (trimLikeBlock && nextSibling() == null)
++            if (trimLikeBlock && next == null)
+                 escape |= Entities.TrimTrailing;
+ 
+             // if this text is just whitespace, and the next node will cause an indent, skip this text:
+-            Node next = nextSibling();
+-            Node prev = previousSibling();
+-            boolean isBlank = isBlank();
++            boolean blank = StringUtil.isBlank(text);
+             boolean couldSkip = (next instanceof Element && ((Element) next).shouldIndent(out)) // next will indent
+                 || (next instanceof TextNode && (((TextNode) next).isBlank())) // next is blank text, from re-parenting
+                 || (prev instanceof Element && (((Element) prev).isBlock() || prev.nameIs("br"))) // br is a bit special - make sure we don't get a dangling blank line, but not a block otherwise wraps in head
+                 ;
+-            if (couldSkip && isBlank) return;
++            if (couldSkip && blank) return;
+ 
+             if (
+-                (prev == null && parent != null && parent.tag().formatAsBlock() && !isBlank) ||
+-                (out.outline() && siblingNodes().size() > 0 && !isBlank) ||
++                (prev == null && parent != null && parent.tag().formatAsBlock() && !blank) ||
++                (out.outline() && siblingNodes().size() > 0 && !blank) ||
+                 (prev != null && prev.nameIs("br")) // special case wrap on inline <br> - doesn't make sense as a block tag
+             )
+                 indent(accum, depth, out);
+         }
+ 
+-        Entities.escape(accum, coreValue(), out, escape);
++        Entities.escape(accum, text, out, escape);
+     }
+ 
+     @Override

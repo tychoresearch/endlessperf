@@ -1,0 +1,663 @@
+diff --git a/src/Chunk.js b/src/Chunk.js
+index 53ce9a5..b5a918e 100644
+--- a/src/Chunk.js
++++ b/src/Chunk.js
+@@ -1,21 +1,46 @@
+ export default class Chunk {
+-	constructor(start, end, content) {
++	constructor(start, end, root) {
+ 		this.start = start;
+ 		this.end = end;
+-		this.original = content;
++		// the string this chunk is a slice of. Usually the MagicString's
++		// original; the empty string for chunks created by `overwrite()` past
++		// the end of the content, whose `original` is always `''`
++		this.root = root;
+ 
+ 		this.intro = '';
+ 		this.outro = '';
+ 
+-		this.content = content;
++		// `null` means "not materialized yet" – derive from root/start/end.
++		// `content` is only lazy while the chunk is unedited; `edit()` always
++		// stores the replacement string directly.
++		this._content = null;
++
+ 		this.storeName = false;
+ 		this.edited = false;
+ 
+ 		// we make these non-enumerable, for sanity while debugging
+-		Object.defineProperties(this, {
+-			previous: { writable: true, value: null },
+-			next: { writable: true, value: null },
+-		});
++		this.previous = null;
++		this.next = null;
++	}
++
++	// `original` is always `root.substring(start, end)` – for the root chunk
++	// and its descendants that is the slice of the original string this chunk
++	// covers, and for `''`-rooted chunks (created by end-of-content inserts)
++	// it is always the empty string, just as it was when it was stored
++	// explicitly
++	get original() {
++		return this.root.substring(this.start, this.end);
++	}
++
++	get content() {
++		const content = this._content;
++		if (content !== null) return content;
++
++		return (this._content = this.root.substring(this.start, this.end));
++	}
++
++	set content(value) {
++		this._content = value;
+ 	}
+ 
+ 	appendLeft(content) {
+@@ -27,11 +52,11 @@ export default class Chunk {
+ 	}
+ 
+ 	clone() {
+-		const chunk = new Chunk(this.start, this.end, this.original);
++		const chunk = new Chunk(this.start, this.end, this.root);
+ 
+ 		chunk.intro = this.intro;
+ 		chunk.outro = this.outro;
+-		chunk.content = this.content;
++		chunk._content = this._content;
+ 		chunk.storeName = this.storeName;
+ 		chunk.edited = this.edited;
+ 
+@@ -59,7 +84,7 @@ export default class Chunk {
+ 	}
+ 
+ 	edit(content, storeName, contentOnly) {
+-		this.content = content;
++		this._content = content;
+ 		if (!contentOnly) {
+ 			this.intro = '';
+ 			this.outro = '';
+@@ -80,25 +105,21 @@ export default class Chunk {
+ 	}
+ 
+ 	split(index) {
+-		const sliceIndex = index - this.start;
+-
+-		const originalBefore = this.original.slice(0, sliceIndex);
+-		const originalAfter = this.original.slice(sliceIndex);
+-
+-		this.original = originalBefore;
+-
+-		const newChunk = new Chunk(index, this.end, originalAfter);
++		const newChunk = new Chunk(index, this.end, this.root);
+ 		newChunk.outro = this.outro;
+ 		this.outro = '';
+ 
+ 		this.end = index;
+ 
+ 		if (this.edited) {
+-			// TODO is this block necessary?...
+-			newChunk.edit('', false);
+-			this.content = '';
++			// zero-length edited chunks are a special case (overlapping
++			// replacements) – mirror what `newChunk.edit('', false)` did
++			newChunk._content = '';
++			newChunk.outro = '';
++			newChunk.edited = true;
++			this._content = '';
+ 		} else {
+-			this.content = originalBefore;
++			this._content = null;
+ 		}
+ 
+ 		newChunk.next = this.next;
+@@ -110,7 +131,11 @@ export default class Chunk {
+ 	}
+ 
+ 	toString() {
+-		return this.intro + this.content + this.outro;
++		const content = this.content;
++
++		// avoid an intermediate string for the common unedited case
++		if (this.intro === '') return this.outro === '' ? content : content + this.outro;
++		return this.intro + content + this.outro;
+ 	}
+ 
+ 	trimEnd(rx) {
+diff --git a/src/MagicString.js b/src/MagicString.js
+index 2a6fe77..8f40fda 100644
+--- a/src/MagicString.js
++++ b/src/MagicString.js
+@@ -6,6 +6,7 @@ import getRelativePath from './utils/getRelativePath.js';
+ import isObject from './utils/isObject.js';
+ import getLocator from './utils/getLocator.js';
+ import Mappings from './utils/Mappings.js';
++import IntMap from './utils/IntMap.js';
+ import Stats from './utils/Stats.js';
+ 
+ const n = '\n';
+@@ -16,32 +17,126 @@ const warned = {
+ 	storeName: false,
+ };
+ 
++// `byStart` and `byEnd` are exposed as plain-object views over the internal
++// integer-keyed tables (`_byStart` / `_byEnd`), which are much faster to
++// update with tens of thousands of boundaries. The views behave like the
++// objects they replace: non-negative canonical numeric keys read/write the
++// table, everything else falls back to the target object, so the prototype
++// chain of an empty object is preserved.
++function isTableKey(prop) {
++	// canonical non-negative integers only ("0", "1", "123") – these are the
++	// only keys magic-string itself ever writes
++	if (typeof prop !== 'string' || prop === '' || prop === '0') return prop === '0';
++	let i = 0;
++	for (; i < prop.length; i++) {
++		const c = prop.charCodeAt(i);
++		if (c < 48 || c > 57) return false;
++	}
++	return i > 0;
++}
++
++function createBoundaryView(table) {
++	const target = {};
++
++	return new Proxy(target, {
++		get(t, prop) {
++			if (isTableKey(prop)) return table.get(+prop);
++			return t[prop];
++		},
++		has(t, prop) {
++			if (isTableKey(prop)) return table.get(+prop) !== undefined;
++			return prop in t;
++		},
++		set(t, prop, value) {
++			if (isTableKey(prop)) {
++				table.set(+prop, value);
++				return true;
++			}
++			t[prop] = value;
++			return true;
++		},
++		deleteProperty(t, prop) {
++			if (isTableKey(prop)) return table.delete(+prop);
++			return delete t[prop];
++		},
++		ownKeys() {
++			const keys = [];
++			for (const key of table.keys()) keys.push(String(key));
++			return keys;
++		},
++		getOwnPropertyDescriptor(t, prop) {
++			if (isTableKey(prop)) {
++				const value = table.get(+prop);
++				if (value === undefined) return undefined;
++				return { value, writable: true, enumerable: true, configurable: true };
++			}
++			return Object.getOwnPropertyDescriptor(t, prop);
++		},
++	});
++}
++
++// the chunk ending at `index` when the chunk starting at `index` is known and
++// the list is contiguous
++function afterEndChunk(chunkStartingAtIndex) {
++	const previous = chunkStartingAtIndex.previous;
++	return previous || undefined;
++}
++
+ export default class MagicString {
+ 	constructor(string, options = {}) {
+ 		const chunk = new Chunk(0, string.length, string);
+ 
+-		Object.defineProperties(this, {
+-			original: { writable: true, value: string },
+-			outro: { writable: true, value: '' },
+-			intro: { writable: true, value: '' },
+-			firstChunk: { writable: true, value: chunk },
+-			lastChunk: { writable: true, value: chunk },
+-			lastSearchedChunk: { writable: true, value: chunk },
+-			byStart: { writable: true, value: {} },
+-			byEnd: { writable: true, value: {} },
+-			filename: { writable: true, value: options.filename },
+-			indentExclusionRanges: { writable: true, value: options.indentExclusionRanges },
+-			sourcemapLocations: { writable: true, value: new BitSet() },
+-			storedNames: { writable: true, value: {} },
+-			indentStr: { writable: true, value: undefined },
+-		});
++		this.original = string;
++		this.outro = '';
++		this.intro = '';
++		this.firstChunk = chunk;
++		this.lastChunk = chunk;
++		this.lastSearchedChunk = chunk;
++		this.filename = options.filename;
++		this.indentExclusionRanges = options.indentExclusionRanges;
++		this.sourcemapLocations = new BitSet();
++		this.storedNames = {};
++		this.indentStr = undefined;
++		// set by `move()`: while false, the chunk list is known to tile the
++		// original string in order, and the boundary tables are known to agree
++		// with the list – several fast paths below rely on this
++		this._moved = false;
+ 
+ 		if (DEBUG) {
+ 			Object.defineProperty(this, 'stats', { value: new Stats() });
+ 		}
+ 
+-		this.byStart[0] = chunk;
+-		this.byEnd[string.length] = chunk;
++		// `_byStart`/`_byEnd` are the real lookup tables. Integer-keyed hash
++		// tables are much cheaper to update than plain objects when there are
++		// thousands of chunk boundaries; the `byStart`/`byEnd` object views
++		// over them are created lazily (see the accessors below)
++		const byStart = new IntMap();
++		const byEnd = new IntMap();
++		this._byStart = byStart;
++		this._byEnd = byEnd;
++
++		byStart.set(0, chunk);
++		byEnd.set(string.length, chunk);
++	}
++
++	get byStart() {
++		const view = createBoundaryView(this._byStart);
++		Object.defineProperty(this, 'byStart', { value: view, writable: true });
++		return view;
++	}
++
++	set byStart(value) {
++		Object.defineProperty(this, 'byStart', { value, writable: true });
++	}
++
++	get byEnd() {
++		const view = createBoundaryView(this._byEnd);
++		Object.defineProperty(this, 'byEnd', { value: view, writable: true });
++		return view;
++	}
++
++	set byEnd(value) {
++		Object.defineProperty(this, 'byEnd', { value, writable: true });
+ 	}
+ 
+ 	addSourcemapLocation(char) {
+@@ -62,7 +157,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this._byEnd.get(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendLeft(content);
+@@ -79,9 +174,7 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('appendRight');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byStart[index];
++		const chunk = this._split(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendRight(content);
+@@ -100,8 +193,8 @@ export default class MagicString {
+ 		let clonedChunk = (cloned.firstChunk = cloned.lastSearchedChunk = originalChunk.clone());
+ 
+ 		while (originalChunk) {
+-			cloned.byStart[clonedChunk.start] = clonedChunk;
+-			cloned.byEnd[clonedChunk.end] = clonedChunk;
++			cloned._byStart.set(clonedChunk.start, clonedChunk);
++			cloned._byEnd.set(clonedChunk.end, clonedChunk);
+ 
+ 			const nextOriginalChunk = originalChunk.next;
+ 			const nextClonedChunk = nextOriginalChunk && nextOriginalChunk.clone();
+@@ -117,6 +210,7 @@ export default class MagicString {
+ 		}
+ 
+ 		cloned.lastChunk = clonedChunk;
++		cloned._moved = this._moved;
+ 
+ 		if (this.indentExclusionRanges) {
+ 			cloned.indentExclusionRanges = this.indentExclusionRanges.slice();
+@@ -316,13 +410,15 @@ export default class MagicString {
+ 		this._split(end);
+ 		this._split(index);
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
++		this._moved = true;
++
++		const first = this._byStart.get(start);
++		const last = this._byEnd.get(end);
+ 
+ 		const oldLeft = first.previous;
+ 		const oldRight = last.next;
+ 
+-		const newRight = this.byStart[index];
++		const newRight = this._byStart.get(index);
+ 		if (!newRight && last === this.lastChunk) return this;
+ 		const newLeft = newRight ? newRight.previous : this.lastChunk;
+ 
+@@ -362,8 +458,8 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('overwrite');
+ 
+-		this._split(start);
+-		this._split(end);
++		const first = this._split(start);
++		const afterLast = this._split(end);
+ 
+ 		if (options === true) {
+ 			if (!warned.storeName) {
+@@ -387,16 +483,28 @@ export default class MagicString {
+ 			});
+ 		}
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
+-
+ 		if (first) {
++			// The chunk ending at `end` is the predecessor of the chunk
++			// starting at `end` whenever the list tiles the string in order
++			// (the boundary tables and the list then agree). Otherwise – after
++			// `move()` – the table is authoritative.
++			let last;
++			if (!this._moved && afterLast) {
++				last = afterEndChunk(afterLast);
++			} else {
++				last = this._byEnd.get(end);
++			}
++
+ 			let chunk = first;
+ 			while (chunk !== last) {
+-				if (chunk.next !== this.byStart[chunk.end]) {
++				const next = chunk.next;
++				// after a `move()` the boundary tables can disagree with the
++				// list, so the check has to run against the table; otherwise
++				// contiguity already guarantees `next` is the right chunk
++				if (next === null || (this._moved && next !== this._byStart.get(chunk.end))) {
+ 					throw new Error('Cannot overwrite across a split point');
+ 				}
+-				chunk = chunk.next;
++				chunk = next;
+ 				chunk.edit('', false);
+ 			}
+ 
+@@ -406,6 +514,7 @@ export default class MagicString {
+ 			const newChunk = new Chunk(start, end, '').edit(content, storeName);
+ 
+ 			// TODO last chunk in the array may not be the last chunk, if it's moved...
++			const last = this._byEnd.get(end);
+ 			last.next = newChunk;
+ 			newChunk.previous = last;
+ 		}
+@@ -428,7 +537,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this._byEnd.get(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependLeft(content);
+@@ -445,9 +554,7 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('insertRight');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byStart[index];
++		const chunk = this._split(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependRight(content);
+@@ -470,17 +577,15 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('remove');
+ 
+-		this._split(start);
++		let chunk = this._split(start);
+ 		this._split(end);
+ 
+-		let chunk = this.byStart[start];
+-
+ 		while (chunk) {
+ 			chunk.intro = '';
+ 			chunk.outro = '';
+ 			chunk.edit('');
+ 
+-			chunk = end > chunk.end ? this.byStart[chunk.end] : null;
++			chunk = end > chunk.end ? this._byStart.get(chunk.end) : null;
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('remove');
+@@ -586,18 +691,57 @@ export default class MagicString {
+ 		return clone;
+ 	}
+ 
++	// Splits the chunk containing `index`, if any. Returns the chunk that
++	// starts at `index` afterwards (or `undefined` if none does) – i.e. exactly
++	// the value `_byStart.get(index)` would return, but without a second hash
++	// lookup.
+ 	_split(index) {
+-		if (this.byStart[index] || this.byEnd[index]) return;
+-
+ 		if (DEBUG) this.stats.time('_split');
+ 
+ 		let chunk = this.lastSearchedChunk;
+-		const searchForward = index > chunk.end;
++
++		// Fast path: chunks normally tile the original string, so the chunk
++		// containing `index` can be found by walking the linked list — pointer
++		// hops and integer comparisons only, no hashing. Every hop verifies
++		// contiguity, and we fall through to the general (table-based) search
++		// as soon as the walk can't proceed, so `move()`d states stay correct.
++		if (chunk) {
++			const searchForward = index > chunk.end;
++
++			while (chunk) {
++				if (chunk.contains(index)) return this._splitChunk(chunk, index);
++
++				if (chunk.start === index || chunk.end === index) {
++					// `index` is already a chunk boundary; the table is
++					// authoritative in case the list was `move()`d
++					return this._byStart.get(index);
++				}
++
++				const next = searchForward ? chunk.next : chunk.previous;
++				if (!next) break;
++				if (searchForward ? next.start !== chunk.end : next.end !== chunk.start) break;
++
++				chunk = next;
++			}
++		}
++
++		// general search
++		const existing = this._byStart.get(index);
++		if (existing !== undefined) return existing;
++		if (this._byEnd.get(index) !== undefined) return undefined;
++
++		chunk = this.lastSearchedChunk;
++		const searchForward = chunk ? index > chunk.end : true;
+ 
+ 		while (chunk) {
+ 			if (chunk.contains(index)) return this._splitChunk(chunk, index);
+ 
+-			chunk = searchForward ? this.byStart[chunk.end] : this.byEnd[chunk.start];
++			if (chunk.start === index || chunk.end === index) {
++				// already a boundary
++				return this._byStart.get(index);
++			}
++
++			chunk = searchForward ? this._byStart.get(chunk.end) : this._byEnd.get(chunk.start);
+ 		}
+ 	}
+ 
+@@ -612,15 +756,15 @@ export default class MagicString {
+ 
+ 		const newChunk = chunk.split(index);
+ 
+-		this.byEnd[index] = chunk;
+-		this.byStart[index] = newChunk;
+-		this.byEnd[newChunk.end] = newChunk;
++		this._byEnd.set(index, chunk);
++		this._byStart.set(index, newChunk);
++		this._byEnd.set(newChunk.end, newChunk);
+ 
+ 		if (chunk === this.lastChunk) this.lastChunk = newChunk;
+ 
+ 		this.lastSearchedChunk = chunk;
+ 		if (DEBUG) this.stats.timeEnd('_split');
+-		return true;
++		return newChunk;
+ 	}
+ 
+ 	toString() {
+@@ -683,9 +827,9 @@ export default class MagicString {
+ 					this.lastChunk = chunk.next;
+ 				}
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._byEnd.set(chunk.end, chunk);
++				this._byStart.set(chunk.next.start, chunk.next);
++				this._byEnd.set(chunk.next.end, chunk.next);
+ 			}
+ 
+ 			if (aborted) return true;
+@@ -715,9 +859,9 @@ export default class MagicString {
+ 				// special case...
+ 				if (chunk === this.lastChunk) this.lastChunk = chunk.next;
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._byEnd.set(chunk.end, chunk);
++				this._byStart.set(chunk.next.start, chunk.next);
++				this._byEnd.set(chunk.next.end, chunk.next);
+ 			}
+ 
+ 			if (aborted) return true;
+diff --git a/src/utils/IntMap.js b/src/utils/IntMap.js
+new file mode 100644
+index 0000000..790c367
+--- /dev/null
++++ b/src/utils/IntMap.js
+@@ -0,0 +1,114 @@
++// Open-addressing hash map for non-negative integer keys, tuned for the
++// chunk-boundary tables in MagicString (`_byStart`/`_byEnd`), which are
++// written once per split and never deleted during normal operation.
++// Keys are stored as `key + 1` so that 0 marks an empty slot.
++const HASH = 2654435761; // Knuth's multiplicative hash
++
++export default class IntMap {
++	constructor() {
++		this._keys = new Int32Array(16);
++		this._vals = new Array(16);
++		this._mask = 15;
++		this._size = 0;
++	}
++
++	set(k, v) {
++		const keys = this._keys;
++		const kk = k + 1;
++		let i = (Math.imul(kk, HASH) & this._mask) >>> 0;
++		while (keys[i] !== 0) {
++			if (keys[i] === kk) {
++				this._vals[i] = v;
++				return this;
++			}
++			i = (i + 1) & this._mask;
++		}
++		keys[i] = kk;
++		this._vals[i] = v;
++		if (++this._size * 2 > this._mask) this._grow();
++		return this;
++	}
++
++	get(k) {
++		const keys = this._keys;
++		const kk = k + 1;
++		let i = (Math.imul(kk, HASH) & this._mask) >>> 0;
++		while (keys[i] !== 0) {
++			if (keys[i] === kk) return this._vals[i];
++			i = (i + 1) & this._mask;
++		}
++	}
++
++	has(k) {
++		return this.get(k) !== undefined;
++	}
++
++	delete(k) {
++		const kk = k + 1;
++		const keys = this._keys;
++		for (let i = (Math.imul(kk, HASH) & this._mask) >>> 0; keys[i] !== 0; i = (i + 1) & this._mask) {
++			if (keys[i] === kk) {
++				// not on any hot path – just rebuild without this entry
++				const entries = [];
++				for (let j = 0; j < keys.length; j++) {
++					if (keys[j] !== 0 && keys[j] !== kk) entries.push([keys[j] - 1, this._vals[j]]);
++				}
++				this._keys = new Int32Array(this._mask + 1);
++				this._vals = new Array(this._mask + 1);
++				this._size = 0;
++				for (const entry of entries) this.set(entry[0], entry[1]);
++				return true;
++			}
++		}
++		return false;
++	}
++
++	_grow() {
++		const oldKeys = this._keys;
++		const oldVals = this._vals;
++		const cap = (this._mask + 1) << 2;
++		this._keys = new Int32Array(cap);
++		this._vals = new Array(cap);
++		this._mask = cap - 1;
++		for (let i = 0; i < oldKeys.length; i++) {
++			const kk = oldKeys[i];
++			if (kk !== 0) {
++				let j = (Math.imul(kk, HASH) & this._mask) >>> 0;
++				while (this._keys[j] !== 0) j = (j + 1) & this._mask;
++				this._keys[j] = kk;
++				this._vals[j] = oldVals[i];
++			}
++		}
++	}
++
++	*keys() {
++		const keys = this._keys;
++		for (let i = 0; i < keys.length; i++) {
++			if (keys[i] !== 0) yield keys[i] - 1;
++		}
++	}
++
++	forEach(fn) {
++		const keys = this._keys;
++		const vals = this._vals;
++		for (let i = 0; i < keys.length; i++) {
++			if (keys[i] !== 0) fn(vals[i], keys[i] - 1);
++		}
++	}
++
++	[Symbol.iterator]() {
++		const keys = this._keys;
++		const vals = this._vals;
++		let i = 0;
++		return {
++			next() {
++				while (i < keys.length && keys[i] === 0) i++;
++				if (i >= keys.length) return { done: true, value: undefined };
++				const value = [keys[i] - 1, vals[i]];
++				i++;
++				return { done: false, value };
++			},
++		};
++	}
++}
++

@@ -1,0 +1,1505 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..0f5fb58 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -114,12 +114,29 @@ func makeTable8(poly uint32) *slicing8Table {
+ type digest struct {
+ 	crc uint32
+ 	tab *Table
++
++	// update is the function that adds bytes to crc; it is chosen once,
++	// when the digest is created, so that Write does not have to look at
++	// tab again. (The compiler of this Go release does not inline functions
++	// that call assembly, so Update cannot be inlined into Write.)
++	update func(crc uint32, p []byte) uint32
+ }
+ 
+ // New creates a new hash.Hash32 computing the CRC-32 checksum
+ // using the polynomial represented by the Table.
+ // Its Sum method will lay the value out in big-endian byte order.
+-func New(tab *Table) hash.Hash32 { return &digest{0, tab} }
++func New(tab *Table) hash.Hash32 {
++	d := &digest{tab: tab}
++	switch tab {
++	case castagnoliTable:
++		d.update = updateCastagnoli
++	case IEEETable:
++		d.update = updateIEEE
++	default:
++		d.update = func(crc uint32, p []byte) uint32 { return update(crc, tab, p) }
++	}
++	return d
++}
+ 
+ // NewIEEE creates a new hash.Hash32 computing the CRC-32 checksum
+ // using the IEEE polynomial.
+@@ -169,7 +186,7 @@ func Update(crc uint32, tab *Table, p []byte) uint32 {
+ }
+ 
+ func (d *digest) Write(p []byte) (n int, err error) {
+-	d.crc = Update(d.crc, d.tab, p)
++	d.crc = d.update(d.crc, p)
+ 	return len(p), nil
+ }
+ 
+@@ -182,7 +199,15 @@ func (d *digest) Sum(in []byte) []byte {
+ 
+ // Checksum returns the CRC-32 checksum of data
+ // using the polynomial represented by the Table.
+-func Checksum(data []byte, tab *Table) uint32 { return Update(0, tab, data) }
++func Checksum(data []byte, tab *Table) uint32 {
++	switch tab {
++	case castagnoliTable:
++		return updateCastagnoli(0, data)
++	case IEEETable:
++		return updateIEEE(0, data)
++	}
++	return update(0, tab, data)
++}
+ 
+ // ChecksumIEEE returns the CRC-32 checksum of data
+ // using the IEEE polynomial.
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..52cb33f 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -13,23 +13,24 @@ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
+-// castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
++// updateCastagnoli is defined in crc32_amd64.s. It uses the SSE4.2 CRC32
++// instruction, three streams of it at a time for larger inputs, which also
++// needs PCLMULQDQ; without those it falls back to updateCastagnoliSlow.
+ //go:noescape
+-func castagnoliSSE42(crc uint32, p []byte) uint32
++func updateCastagnoli(crc uint32, p []byte) uint32
+ 
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
+-var sse42 = haveSSE42()
++// useFastCastagnoli tells the assembly routine whether it can use its fast
++// path, useFastIEEE whether the IEEE one can be used.
++var useFastCastagnoli = haveSSE42() && haveCLMUL()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
+-func updateCastagnoli(crc uint32, p []byte) uint32 {
+-	if sse42 {
+-		return castagnoliSSE42(crc, p)
+-	}
++// updateCastagnoliSlow is the portable fallback of updateCastagnoli.
++func updateCastagnoliSlow(crc uint32, p []byte) uint32 {
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+ 		return updateSlicingBy8(crc, castagnoliTable8, p)
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..28d3fc4 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -4,14 +4,311 @@
+ 
+ #include "textflag.h"
+ 
+-// func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
++// The CRC32 instruction of SSE4.2 computes the CRC-32C (Castagnoli) checksum
++// of 8 bytes at a time, but its 3-cycle latency limits a single stream of
++// them to 8 bytes every 3 cycles, while the CPU can execute one per cycle.
++// updateCastagnoli therefore splits inputs of at least largeCutoff bytes into
++// three consecutive pieces that are checksummed by three independent
++// streams, which covers the latency, and recombines the three results with
++// carry-less multiplications.
++//
++// With P the Castagnoli polynomial, the CRC32 instruction computes
++//
++//	crc' = (crc*x^32 + data) * x^32 mod P
++//
++// (the CRC value is xored into the low half of the data word). If the three
++// pieces of n words each have checksums c0, c1, c2, the checksum of their
++// concatenation is
++//
++//	c0*x^(128n) + c1*x^(64n) + c2.
++//
++// The code keeps in X2 a value congruent to crc*x^-32 mod P, so that the
++// three terms enter as c0*x^(128n-32), c1*x^(64n-32) and c2*x^-32, each a
++// single PCLMULQDQ of the checksum (placed in the high half of a register,
++// which makes the product c*k*x^33) with a constant, and so that the final
++// reduction to 32 bits is just a multiplication by x^32, which the CRC32
++// instruction itself performs. Whole blocks of blockWords words per stream
++// use fixed constants; the first, partial block looks its two constants up
++// in castagnoliShift (crc32_amd64_table.go).
++//
++// blockWords is the number of 8-byte words per stream in a whole block;
++// largeCutoff is the input size from which the three-stream loop is used
++// instead of a single stream; prefetchBlocks is the number of whole blocks
++// that are processed without software prefetch before the prefetching loop
++// takes over.
++#define blockWords 1024
++#define largeCutoff 232
++#define prefetchBlocks 5
++// func updateCastagnoli(crc uint32, p []byte) uint32
++TEXT ·updateCastagnoli(SB),NOSPLIT,$0-36
++	// The fast path needs the CRC32 and PCLMULQDQ instructions.
++	CMPB ·useFastCastagnoli(SB), $1
++	JNE  slow
++
+ 	MOVL crc+0(FP), AX  // CRC value
+ 	MOVQ p+8(FP), SI  // data pointer
+ 	MOVQ p_len+16(FP), CX  // len(p)
+ 
+ 	NOTL AX
+ 
++	// Inputs of at least largeCutoff bytes are processed with three
++	// independent CRC32 instruction streams that are recombined with
++	// carry-less multiplies.
++	CMPQ CX, $largeCutoff
++	JLT  small
++
++	// Process the first few bytes to 8-byte align the input.
++	MOVQ SI, BX
++	ANDQ $7, BX
++	JZ   large_aligned
++
++	// BX = 8 - BX. We need to process this many bytes to align.
++	SUBQ $1, BX
++	XORQ $7, BX
++
++	BTQ $0, BX
++	JNC large_align_2
++
++	CRC32B (SI), AX
++	DECQ CX
++	INCQ SI
++
++large_align_2:
++	BTQ $1, BX
++	JNC large_align_4
++
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++
++	SUBQ $2, CX
++	ADDQ $2, SI
++
++large_align_4:
++	BTQ $2, BX
++	JNC large_aligned
++
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++
++	SUBQ $4, CX
++	ADDQ $4, SI
++
++large_aligned:
++	// The input is now 8-byte aligned. It is cut into blocks of 3*n 8-byte
++	// words that are checksummed as three independent streams of n words
++	// each, so that the 3-cycle latency of the CRC32 instruction is covered.
++	// The streams are recombined in X2, which holds a polynomial congruent to
++	// crc*x^-32 mod P (the CRC32 instruction itself multiplies by x^32).
++	//
++	// The first block is a partial one of n < blockWords words per stream,
++	// whose shift constants are looked up in a table; it is followed by whole
++	// blocks of blockWords words per stream.
++	MOVQ AX, R11
++	MOVQ CX, AX
++	SHRQ $3, AX
++	MOVQ $0xAAAAAAAAAAAAAAAB, R9
++	MULQ R9                  // DX:AX = (CX/8) * (2^64/3)
++	MOVQ R11, AX
++	SHRQ $1, DX              // n = CX/24 words per stream
++	MOVQ DX, R9
++	TESTQ R9, R9
++	JZ   aligned             // fewer than 24 bytes left
++
++	SHRQ $10, R9             // n / blockWords
++	LEAQ (R9)(R9*2), R10
++	SHLQ $13, R10
++	ADDQ SI, R10             // end of the whole blocks
++	MOVQ DX, R9
++	ANDQ $blockWords-1, R9   // words per stream in the partial block
++	LEAQ (DX)(DX*2), R11
++	SHLQ $3, R11
++	SUBQ R11, CX             // bytes after the last block
++
++	MOVOU ctopfold<>+0(SB), X8
++	MOVOU ctopc<>+0(SB), X9
++	MOVQ  ck65<>+0(SB), X10
++	PXOR  X2, X2
++
++	TESTQ R9, R9
++	JZ    blocks
++
++	// The partial block comes first: its streams start the computation.
++	LEAQ (SI)(R9*8), DI
++	LEAQ (DI)(R9*8), R8
++	// The second and third stream start on lines that are probably not in
++	// the cache yet.
++	PREFETCHT0 (DI)
++	PREFETCHT0 64(DI)
++	PREFETCHT0 (R8)
++	PREFETCHT0 64(R8)
++	LEAQ ·castagnoliShift(SB), R11
++	// X5 = {x^(D-65), x^(2D-65)}: the two halves of the table entry.
++	MOVL  (R11)(R9*8), X5
++	MOVL  4(R11)(R9*8), X6
++	PSLLDQ $8, X6
++	POR   X6, X5
++	XORL  BX, BX
++	XORL  DX, DX
++	MOVQ  R9, R11
++	SHRQ  $2, R11
++	JZ    partial_single
++
++partial_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), BX
++	CRC32Q 8(R8), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), BX
++	CRC32Q 16(R8), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), BX
++	CRC32Q 24(R8), DX
++	ADDQ  $32, SI
++	ADDQ  $32, DI
++	ADDQ  $32, R8
++	DECQ  R11
++	JNZ   partial_loop
++
++partial_single:
++	ANDQ  $3, R9
++	JZ    partial_done
++
++partial_loop_single:
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	ADDQ  $8, SI
++	ADDQ  $8, DI
++	ADDQ  $8, R8
++	DECQ  R9
++	JNZ   partial_loop_single
++
++partial_done:
++	MOVQ  AX, X0
++	PSLLDQ $12, X0
++	PCLMULQDQ $0x01, X5, X0
++	MOVQ  BX, X1
++	PSLLDQ $12, X1
++	PCLMULQDQ $0x11, X5, X1
++	MOVQ  DX, X3
++	PSLLDQ $12, X3
++	PCLMULQDQ $0x01, X10, X3
++	PXOR  X0, X3
++	PXOR  X1, X3
++	PXOR  X3, X2
++
++	XORL AX, AX
++	MOVQ R8, SI
++
++blocks:
++	CMPQ SI, R10
++	JGE  reduce
++
++	// The first few blocks run without software prefetch: their data is
++	// likely to be in the caches already.
++	LEAQ prefetchBlocks*3*blockWords*8(SI), R9
++	CMPQ R9, R10
++	JLT  blocks_plain
++	MOVQ R10, R9
++
++blocks_plain:
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ $blockWords/4, R11
++	MOVQ SI, DI
++
++block_inner:
++	CRC32Q (DI), AX
++	CRC32Q blockWords*8(DI), BX
++	CRC32Q 2*blockWords*8(DI), DX
++	CRC32Q 8(DI), AX
++	CRC32Q blockWords*8+8(DI), BX
++	CRC32Q 2*blockWords*8+8(DI), DX
++	CRC32Q 16(DI), AX
++	CRC32Q blockWords*8+16(DI), BX
++	CRC32Q 2*blockWords*8+16(DI), DX
++	CRC32Q 24(DI), AX
++	CRC32Q blockWords*8+24(DI), BX
++	CRC32Q 2*blockWords*8+24(DI), DX
++	ADDQ  $32, DI
++	DECQ  R11
++	JNZ   block_inner
++	JMP   block_fold
++
++blocks_prefetch:
++	XORL BX, BX
++	XORL DX, DX
++	MOVQ $blockWords/4, R11
++	MOVQ SI, DI
++
++block_inner_prefetch:
++	CRC32Q (DI), AX
++	CRC32Q blockWords*8(DI), BX
++	CRC32Q 2*blockWords*8(DI), DX
++	CRC32Q 8(DI), AX
++	CRC32Q blockWords*8+8(DI), BX
++	CRC32Q 2*blockWords*8+8(DI), DX
++	CRC32Q 16(DI), AX
++	CRC32Q blockWords*8+16(DI), BX
++	CRC32Q 2*blockWords*8+16(DI), DX
++	CRC32Q 24(DI), AX
++	CRC32Q blockWords*8+24(DI), BX
++	CRC32Q 2*blockWords*8+24(DI), DX
++	PREFETCHT0 512(DI)
++	PREFETCHT0 512+blockWords*8(DI)
++	PREFETCHT0 512+2*blockWords*8(DI)
++	ADDQ  $32, DI
++	DECQ  R11
++	JNZ   block_inner_prefetch
++
++block_fold:
++	// X2 = X2*x^(3D) + AX*x^(2D-32) + BX*x^(D-32) + DX*x^-32, with D = 64*blockWords.
++	// The first two products shift the three streams to their place in the
++	// block, the last two fold in what has been accumulated so far.
++	MOVQ  AX, X0
++	PSLLDQ $12, X0
++	PCLMULQDQ $0x01, X9, X0
++	MOVQ  BX, X1
++	PSLLDQ $12, X1
++	PCLMULQDQ $0x11, X9, X1
++	MOVQ  DX, X3
++	PSLLDQ $12, X3
++	PCLMULQDQ $0x01, X10, X3
++	MOVOA X2, X4
++	PCLMULQDQ $0x01, X8, X4
++	PCLMULQDQ $0x10, X8, X2
++	PXOR  X4, X2
++	PXOR  X0, X2
++	PXOR  X1, X2
++	PXOR  X3, X2
++
++	XORL AX, AX
++	ADDQ $3*blockWords*8, SI
++	CMPQ SI, R9
++	JLT  blocks_plain
++	CMPQ SI, R10
++	JLT  blocks_prefetch
++	JMP  reduce
++
++
++reduce:
++	// AX = X2*x^32 mod P, done with the CRC32 instruction itself.
++	MOVQ   X2, DX
++	PEXTRQ $1, X2, BX
++	XORL   AX, AX
++	XORL   R8, R8
++	CRC32Q DX, AX
++	CRC32Q R8, AX
++	CRC32Q BX, R8
++	XORL   R8, AX
++
++	// Less than 24 bytes are left; finish them with a single stream.
++	JMP aligned
++
++small:
+ 	// If there are fewer than 8 bytes to process, skip alignment.
+ 	CMPQ CX, $8
+ 	JL less_than_8
+@@ -91,6 +388,12 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++// updateCastagnoliSlow is the portable fallback for CPUs without the CRC32
++// instruction.
++
++slow:
++	JMP ·updateCastagnoliSlow(SB)
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX
+@@ -268,3 +571,21 @@ finish:
+ 	MOVL        AX, ret+32(FP)
+ 
+ 	RET
++
++// Constants of the three-stream CRC-32C loop, for the Castagnoli polynomial P
++// (x^n mod P is given in the reflected 32-bit representation, as used by the
++// CRC32 instruction).
++//
++// ck65:     x^-65
++// ctopc:    x^(2D-65), x^(D-65)          with D = 64*blockWords
++// ctopfold: 2*x^(3D-32), 2*x^(3D+32)
++DATA ck65<>+0(SB)/8, $0xc915ea3b
++GLOBL ck65<>(SB),RODATA,$8
++
++DATA ctopc<>+0(SB)/8, $0x9764c94f
++DATA ctopc<>+8(SB)/8, $0x37f89de2
++GLOBL ctopc<>(SB),RODATA,$16
++
++DATA ctopfold<>+0(SB)/8, $0x16ffb4950
++DATA ctopfold<>+8(SB)/8, $0x5d0c7db8
++GLOBL ctopfold<>(SB),RODATA,$16
+diff --git a/crc32_amd64_table.go b/crc32_amd64_table.go
+new file mode 100644
+index 0000000..b65acc4
+--- /dev/null
++++ b/crc32_amd64_table.go
+@@ -0,0 +1,1048 @@
++// Copyright 2017 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++// Constants for the three-stream CRC-32C loop on amd64 (see crc32_amd64.s).
++//
++// castagnoliShift[n] holds x^(128n-65) mod P and x^(64n-65) mod P, where P is
++// the Castagnoli polynomial and n is the number of 8-byte words per stream.
++// They shift the checksums of the first two of three streams of n words to
++// their place in the result: the carry-less product of a checksum c in the
++// high half of a register with x^k in the low half of another one is
++// c*x^(k+33) mod P.
++//
++// Values are in the reflected 32-bit representation used by the CRC32
++// instruction, bit i being the coefficient of x^(31-i). To regenerate the
++// table, compute rev32(x^(128n-65) mod P) and rev32(x^(64n-65) mod P) for
++// n = 1..1023, where rev32 reverses the bits of a 32-bit value. P is (x+1)
++// times a primitive polynomial of degree 31, so the order of x modulo P is
++// 2^31-1 and negative exponents are reduced modulo that.
++
++package crc32
++
++var castagnoliShift = [1024][2]uint32{
++	{0, 0},
++	{0xdd45aab8, 0x05ec76f1},
++	{0x3743f7bd, 0xdd45aab8},
++	{0x33ccbbbc, 0x3171d430},
++	{0xa46ef4aa, 0x3743f7bd},
++	{0x1c19243b, 0xa2158b34},
++	{0x1c42da43, 0x33ccbbbc},
++	{0xc92f998d, 0x6051243f},
++	{0x169472b6, 0xa46ef4aa},
++	{0x6577b245, 0x75bba45b},
++	{0xcf23ab10, 0x1c19243b},
++	{0x3207b4fe, 0x6d883e38},
++	{0xacecf924, 0x1c42da43},
++	{0x7ccbbbf2, 0x3365346a},
++	{0xe6040d5a, 0xc92f998d},
++	{0x0d62d3a3, 0x963e61cd},
++	{0xce937661, 0x169472b6},
++	{0xe9a5d8be, 0x7417153f},
++	{0x5022883e, 0x6577b245},
++	{0x8f2b7ed1, 0xcf519517},
++	{0xab37b192, 0xcf23ab10},
++	{0x35f98786, 0x3fc16b86},
++	{0xa769f8fb, 0x3207b4fe},
++	{0xf1b1c6e4, 0xc54608cd},
++	{0xf331dfab, 0xacecf924},
++	{0x3dc0a1c4, 0x31c94608},
++	{0x09232f23, 0x7ccbbbf2},
++	{0x1c498bd0, 0x57060022},
++	{0xbed4d93f, 0xe6040d5a},
++	{0x06d53151, 0xad327462},
++	{0x5055faad, 0x0d62d3a3},
++	{0xdc6b096d, 0x048dc5cc},
++	{0x75c7fca7, 0xce937661},
++	{0x75bda454, 0x1426a815},
++	{0xcc6e5462, 0xe9a5d8be},
++	{0x16547084, 0x6a921b66},
++	{0xa624e864, 0x5022883e},
++	{0xb9b03417, 0x25605e40},
++	{0x374e20dc, 0x8f2b7ed1},
++	{0xf53653f7, 0xd1ca2377},
++	{0xb41cbe7b, 0xab37b192},
++	{0x6b1caedb, 0x258d3fc9},
++	{0x9457c2de, 0x35f98786},
++	{0x4d0b3fee, 0xfbf3ec2a},
++	{0xec2c2530, 0xa769f8fb},
++	{0x0783ad17, 0x87466f21},
++	{0x1a66ff3c, 0xf1b1c6e4},
++	{0x91dc520a, 0xbb8bd1cb},
++	{0x04eb5688, 0xf331dfab},
++	{0x784d05fe, 0xcfb65894},
++	{0xeccc4a38, 0x3dc0a1c4},
++	{0xa21a10dd, 0x349f9c8e},
++	{0x081213e0, 0x09232f23},
++	{0x70abb14f, 0xf4e995fd},
++	{0x84c7030a, 0x1c498bd0},
++	{0x655a2669, 0x82032e02},
++	{0x77997415, 0xbed4d93f},
++	{0x2f8cf855, 0xcb65cf95},
++	{0x2b6b5388, 0x06d53151},
++	{0x09e67b24, 0x01eb0bf7},
++	{0x77350f62, 0x5055faad},
++	{0xf8f3eec0, 0x8857e0fd},
++	{0xb4d929dc, 0xdc6b096d},
++	{0x887a7d66, 0x378d7103},
++	{0x845dd03d, 0x75c7fca7},
++	{0x3076054e, 0xe986c148},
++	{0x49240533, 0x75bda454},
++	{0x9b984f35, 0xcd02b251},
++	{0x326353f0, 0xcc6e5462},
++	{0xf9ab5813, 0x382aa4f6},
++	{0x0fbb6bdd, 0x16547084},
++	{0xac069f9b, 0xad1336f1},
++	{0xd1d4955d, 0xa624e864},
++	{0xb6a7e371, 0x18de7bbf},
++	{0x64cf0c66, 0xb9b03417},
++	{0xe640428a, 0x246144fa},
++	{0x7ca3b490, 0x374e20dc},
++	{0x30df43e5, 0xcf8d5f68},
++	{0x4c520fcb, 0xf53653f7},
++	{0x89b3bf00, 0x3a6bb796},
++	{0xbd77c2cf, 0xb41cbe7b},
++	{0xb8f15f3f, 0x6d3e926f},
++	{0x7f57f65e, 0x6b1caedb},
++	{0x0aa78a5d, 0x73a440c0},
++	{0x51e1eb1b, 0x9457c2de},
++	{0x7a0dd8bc, 0x4d72e542},
++	{0x6e23c8f5, 0x4d0b3fee},
++	{0x1bc76e2c, 0x5e4f1311},
++	{0xf4ea73e2, 0xec2c2530},
++	{0x1406ea59, 0x49b080e8},
++	{0x8150dcd7, 0x0783ad17},
++	{0x6d98e87c, 0xb516e7fb},
++	{0x72691963, 0x1a66ff3c},
++	{0x285daac5, 0x4fafb81d},
++	{0xf3d17d15, 0x91dc520a},
++	{0x471ca9b4, 0x3fcb7290},
++	{0xc9c5395e, 0x04eb5688},
++	{0x6980102a, 0xc63764e6},
++	{0x0399101e, 0x784d05fe},
++	{0xba91a46c, 0xceb10eba},
++	{0x200417e3, 0xeccc4a38},
++	{0xd200ac26, 0x8857b79f},
++	{0x3771f524, 0xa21a10dd},
++	{0x7e58af53, 0x62986265},
++	{0x233e21fe, 0x081213e0},
++	{0x2469f608, 0xd9b82c5d},
++	{0x1ecd9189, 0x70abb14f},
++	{0xbc916ae3, 0xf0925d7f},
++	{0xb4bd6f1c, 0x84c7030a},
++	{0x1e014e5a, 0x72e4f0b0},
++	{0xa150412e, 0x655a2669},
++	{0x43032e9c, 0xd5951546},
++	{0xe651eb62, 0x77997415},
++	{0x804f690b, 0xca9f09ce},
++	{0xc6c701c7, 0x2f8cf855},
++	{0x93fbb09b, 0x2ee19836},
++	{0x86191a96, 0x2b6b5388},
++	{0x0ea65309, 0x61658aab},
++	{0xc2ab55c7, 0x09e67b24},
++	{0x2f18ded1, 0x027518a7},
++	{0x5cdff3f6, 0x77350f62},
++	{0x8443dcb9, 0xc520d38c},
++	{0xeae22a51, 0xf8f3eec0},
++	{0xa37d4e80, 0xcc1ed7c4},
++	{0x1e8d912b, 0xb4d929dc},
++	{0x8d5780cd, 0x957f901e},
++	{0xa087f376, 0x887a7d66},
++	{0xd01f58ff, 0xa7afa7ea},
++	{0x0929e60d, 0x845dd03d},
++	{0x75c513a1, 0xcdc220dd},
++	{0x8fbdb135, 0x3076054e},
++	{0x216d4e1e, 0x90b260ba},
++	{0x3cbb712a, 0x49240533},
++	{0x67aecd03, 0x62f72d34},
++	{0x9089d570, 0x9b984f35},
++	{0x390cc4f0, 0x18fe49da},
++	{0xbd6596f8, 0x326353f0},
++	{0xc5e733d5, 0xa27a349f},
++	{0xf3989f74, 0xf9ab5813},
++	{0xc88aa41d, 0x0abaf387},
++	{0xddf8a26e, 0x0fbb6bdd},
++	{0x1b8d9733, 0x51f2e4cb},
++	{0xb5c42653, 0xac069f9b},
++	{0xacbbdd01, 0x2aa4e775},
++	{0x80cab3d3, 0xd1d4955d},
++	{0x0fe89b1b, 0x9e8f7ea4},
++	{0x914e4293, 0xb6a7e371},
++	{0xdc2a8bb3, 0xa5371895},
++	{0xd80b4b9f, 0x64cf0c66},
++	{0x354c9bdf, 0x775787cc},
++	{0x323c1da3, 0xe640428a},
++	{0x48eea667, 0x92cb06bc},
++	{0xbc516985, 0x7ca3b490},
++	{0x98daee94, 0x6a404c64},
++	{0x6da5a0c0, 0x30df43e5},
++	{0x4f0a0126, 0x29575992},
++	{0x72c1e929, 0x4c520fcb},
++	{0x9d87b6f1, 0xe34187a6},
++	{0xaaa20b2f, 0x89b3bf00},
++	{0x800aacb8, 0xf93ed1eb},
++	{0x53708379, 0xbd77c2cf},
++	{0x7e80ecfe, 0xe3125636},
++	{0x12d05808, 0xb8f15f3f},
++	{0xaf9c7410, 0x03bb762b},
++	{0x8efc1861, 0x7f57f65e},
++	{0x368e7ee5, 0xb29c7e2c},
++	{0xc64f8796, 0x0aa78a5d},
++	{0x60fd85ea, 0x75d91a1e},
++	{0xfa61e0e0, 0x51e1eb1b},
++	{0xff017717, 0xa1097d47},
++	{0x9e7b5457, 0x7a0dd8bc},
++	{0x25073f2f, 0xa8a35c17},
++	{0x809551a2, 0x6e23c8f5},
++	{0x398fce3d, 0xc613523b},
++	{0x72e9ae57, 0x1bc76e2c},
++	{0xfa605daa, 0x8432ccdd},
++	{0xd21d4e91, 0xf4ea73e2},
++	{0x2a0ebfc9, 0xd3855e12},
++	{0xa62582eb, 0x1406ea59},
++	{0xa33b6cca, 0xbfc6dd5c},
++	{0x98a45d53, 0x8150dcd7},
++	{0x93c05acb, 0x30da4b69},
++	{0xe09222cd, 0x6d98e87c},
++	{0x20278e59, 0x8137cc4b},
++	{0x725a1dda, 0x72691963},
++	{0x4948c2e5, 0xa10e5ded},
++	{0xda5a8520, 0x285daac5},
++	{0x13b744c3, 0x3d3a1af4},
++	{0x610e4e51, 0xf3d17d15},
++	{0x2171db20, 0x0c54f04d},
++	{0xb6234825, 0x471ca9b4},
++	{0x5ac53cba, 0xffa95f4a},
++	{0xdce1cabb, 0xc9c5395e},
++	{0x21ac7b67, 0x034a7d63},
++	{0xf7a53cc9, 0x6980102a},
++	{0x2a84accc, 0x8c9f6db9},
++	{0xc74b08df, 0x0399101e},
++	{0x0dab420d, 0xf272cbf1},
++	{0xfcc59bc9, 0xba91a46c},
++	{0xc1dbd38c, 0x65aa5964},
++	{0x79143158, 0x200417e3},
++	{0xb04d77f6, 0xd0a677a9},
++	{0x07d171a3, 0xd200ac26},
++	{0x90b6fcc0, 0x3b6ea908},
++	{0xdaf42ab1, 0x3771f524},
++	{0xcc76af0f, 0x5717b2f9},
++	{0xac08a97b, 0x7e58af53},
++	{0xbb6dbf3d, 0x861a22e5},
++	{0x8d88e13e, 0x233e21fe},
++	{0xde2a044f, 0x1c6d4e4c},
++	{0x0e897a12, 0x2469f608},
++	{0x741b1981, 0xe62fdd89},
++	{0xbd98d23a, 0x1ecd9189},
++	{0x4a275b6d, 0xcbdd94e5},
++	{0x43b49f21, 0xbc916ae3},
++	{0xf5ffd407, 0xcdbcc7aa},
++	{0x56ada990, 0xb4bd6f1c},
++	{0x28a9981e, 0x8d2a2c62},
++	{0x808db1db, 0x1e014e5a},
++	{0xada701b8, 0x3a5b3ac9},
++	{0x9c775b6a, 0xa150412e},
++	{0x3c302ac0, 0x6df956a0},
++	{0x6e8fda06, 0x43032e9c},
++	{0xb0ba3df5, 0x9e1fea48},
++	{0xf6d11553, 0xe651eb62},
++	{0xa7574201, 0x32d63d5c},
++	{0x90d1d6a3, 0x804f690b},
++	{0xc96d4199, 0x7e54bcea},
++	{0xc8c61e6c, 0xc6c701c7},
++	{0x848c8ad3, 0xe18aba10},
++	{0x8456c40f, 0x93fbb09b},
++	{0x4352cd59, 0xd79b76bc},
++	{0xacfa1d20, 0x86191a96},
++	{0xfa366d3a, 0xb09d4e1a},
++	{0x3a19ea19, 0x0ea65309},
++	{0xae45028e, 0xf06badef},
++	{0xa3874028, 0xc2ab55c7},
++	{0x4ed9f328, 0x1bc05ea3},
++	{0x4a95192f, 0x2f18ded1},
++	{0x66dac2c2, 0x1db1235c},
++	{0x543e4ab1, 0x5cdff3f6},
++	{0x7f991a64, 0x2bd0ca78},
++	{0x047cb2e6, 0x8443dcb9},
++	{0x2ced1092, 0xfa60b3c3},
++	{0xbdebff8f, 0xeae22a51},
++	{0xb55c6152, 0xcf501cc0},
++	{0x995122ed, 0xa37d4e80},
++	{0x9d784b77, 0x3e7b19da},
++	{0xc1b5c9ef, 0x1e8d912b},
++	{0x38e362be, 0x6ea0c6bd},
++	{0xbd65212c, 0x8d5780cd},
++	{0x48a0558a, 0xcaa5309b},
++	{0x67e7650c, 0xa087f376},
++	{0xaf77a2aa, 0x5984f181},
++	{0xc4644264, 0xd01f58ff},
++	{0x81797724, 0x47463a87},
++	{0x8fc9e4a3, 0x0929e60d},
++	{0x40652ee7, 0x1acaec54},
++	{0x5b29df4e, 0x75c513a1},
++	{0xa80c6d6b, 0x6025de41},
++	{0x1dd19380, 0x8fbdb135},
++	{0xf52867f9, 0xbabacddd},
++	{0x2860cff7, 0x216d4e1e},
++	{0xd6810eea, 0xa1dec0c9},
++	{0xb0fa9eb9, 0x3cbb712a},
++	{0xe77ac60a, 0xd215eaa1},
++	{0xb90107fa, 0x67aecd03},
++	{0x72bf4c3e, 0xc35f65e0},
++	{0xac211d80, 0x9089d570},
++	{0xb5588c1e, 0x3fa9cd71},
++	{0x613aa43d, 0x390cc4f0},
++	{0x306b8287, 0x364162f5},
++	{0x3a1f2793, 0xbd6596f8},
++	{0xf974c45c, 0xc8b197ef},
++	{0x6bc9412e, 0xc5e733d5},
++	{0x826cb810, 0x4b45cf18},
++	{0xcdfc44bb, 0xf3989f74},
++	{0xa6df3726, 0xb1ded88f},
++	{0xaeeba8bf, 0xc88aa41d},
++	{0x1d62c096, 0xf8af01d5},
++	{0x0ff352c3, 0xddf8a26e},
++	{0x0ade29d2, 0x027dd0b6},
++	{0xb387a6de, 0x1b8d9733},
++	{0x99ce4159, 0x055f868e},
++	{0xece3bb0d, 0xb5c42653},
++	{0x7dc23283, 0x8f0a519d},
++	{0xc603d5d1, 0xacbbdd01},
++	{0x62a9ee8d, 0x84120dcf},
++	{0xb451b0f4, 0x80cab3d3},
++	{0x07e6a128, 0x5a7c5081},
++	{0x3d69838c, 0x0fe89b1b},
++	{0x1f6553e2, 0x18fb1124},
++	{0x854fc26a, 0x914e4293},
++	{0xca5b349d, 0x1f684930},
++	{0x9217c335, 0xdc2a8bb3},
++	{0x9ade39ba, 0xa8f83e8e},
++	{0x319f6b16, 0xd80b4b9f},
++	{0x0abae54a, 0xc386170a},
++	{0x35fa133c, 0x354c9bdf},
++	{0x6d78b742, 0x1d21587e},
++	{0x67e136d4, 0x323c1da3},
++	{0x7f00c44f, 0x8e73987f},
++	{0x3a84c997, 0x48eea667},
++	{0xb25c8dba, 0x3c3bae83},
++	{0x9a026b83, 0xbc516985},
++	{0x379beb92, 0xc3d08847},
++	{0xa091144d, 0x98daee94},
++	{0x980213ca, 0x554e2d5d},
++	{0x7d71ac15, 0x6da5a0c0},
++	{0xfe07ed76, 0x13c7285e},
++	{0x6655dea7, 0x4f0a0126},
++	{0x4175b345, 0x37ace6d5},
++	{0xc5c5278f, 0x72c1e929},
++	{0x26396bf8, 0xbc6ea19a},
++	{0x3352550c, 0x9d87b6f1},
++	{0xa3ef5b31, 0xa931828b},
++	{0x9fbc4dbd, 0xaaa20b2f},
++	{0xf742f3fa, 0xc1755916},
++	{0x659c9dff, 0x800aacb8},
++	{0xc00911df, 0x099c26d8},
++	{0x4b9fba33, 0x53708379},
++	{0x47bedd46, 0x6ea6639f},
++	{0xcc99f37c, 0x7e80ecfe},
++	{0xf67c36f0, 0xe5b59cb6},
++	{0xdc961986, 0x12d05808},
++	{0xc5046d52, 0xc7fa66dd},
++	{0x8d25ace8, 0xaf9c7410},
++	{0xcb620c49, 0xeccd7f5a},
++	{0x0d1ad82a, 0x8efc1861},
++	{0x8e4fbad0, 0x32ef8eba},
++	{0xf3250090, 0x368e7ee5},
++	{0x421b193c, 0xbac655e7},
++	{0x2cfbd6aa, 0xc64f8796},
++	{0x488de524, 0xca4638cd},
++	{0xdd42dc65, 0x60fd85ea},
++	{0xb26fd693, 0x8d0170b0},
++	{0xae769016, 0xfa61e0e0},
++	{0x069d40ea, 0x8d7f2b3c},
++	{0xfa4c6445, 0xff017717},
++	{0xe9e52905, 0xf725c7e2},
++	{0x7bdafba7, 0x9e7b5457},
++	{0x9f54cd0d, 0x8ce58fe4},
++	{0x8e7964f7, 0x25073f2f},
++	{0xbee8b63c, 0x021fc860},
++	{0x42baeace, 0x809551a2},
++	{0xcce9cc17, 0xcaf5d67d},
++	{0x0f0fce4b, 0x398fce3d},
++	{0x0aa1255d, 0x84c51cfc},
++	{0x4e17f25c, 0x72e9ae57},
++	{0x0820e9a0, 0x5ce6c31d},
++	{0x9b655509, 0xfa605daa},
++	{0x558d48bf, 0x7fac1626},
++	{0xbeace5bd, 0xd21d4e91},
++	{0x42db1d98, 0xe30bf1a9},
++	{0x3b8558dd, 0x2a0ebfc9},
++	{0xcf0bb1db, 0x8532f0ab},
++	{0xd7d8c679, 0xa62582eb},
++	{0x5bf2e49d, 0xa24aa718},
++	{0xa13369c3, 0xa33b6cca},
++	{0xd5523766, 0x7e183a0e},
++	{0x9eeb0612, 0x98a45d53},
++	{0xbd4c10c4, 0x2ffe854b},
++	{0x9511fbb2, 0x93c05acb},
++	{0x0e1ac945, 0x74066fbc},
++	{0xf4fcf9f5, 0xe09222cd},
++	{0xaf565d74, 0xac955165},
++	{0x74d05ccf, 0x20278e59},
++	{0xa080032d, 0x43c18bea},
++	{0xbd3b2f9b, 0x725a1dda},
++	{0x39f40a00, 0xc3daf6e1},
++	{0x3f90bf99, 0x4948c2e5},
++	{0x86bcdcb2, 0xb0dadafc},
++	{0x32e831ae, 0xda5a8520},
++	{0x45937b84, 0x239b5b95},
++	{0x1ce1d450, 0x13b744c3},
++	{0x68bff007, 0x32baa47b},
++	{0x2270efdf, 0x610e4e51},
++	{0x0ad48099, 0x8ba1e637},
++	{0xc42d4e7d, 0x2171db20},
++	{0xf7880d9d, 0x6fdfd200},
++	{0x667e9ee8, 0xb6234825},
++	{0x21b9561d, 0x8abcdd9d},
++	{0xa98feaa7, 0x5ac53cba},
++	{0xf49a38f8, 0x65062aa3},
++	{0xdc2082a7, 0xdce1cabb},
++	{0x5e08ac8f, 0xbec12e1e},
++	{0x228a3afc, 0x21ac7b67},
++	{0x320e3e12, 0xa870090d},
++	{0x0e50fdbc, 0xf7a53cc9},
++	{0x242993bd, 0xcefdfd35},
++	{0x4e72c2b1, 0x2a84accc},
++	{0x354bec12, 0x6ecf8f15},
++	{0xc6b8e933, 0xc74b08df},
++	{0x79aa7ae3, 0xf70391f7},
++	{0x96d77c28, 0x0dab420d},
++	{0xa302bc58, 0x50de0d69},
++	{0x0ea9e6ce, 0xfcc59bc9},
++	{0x87351a27, 0x1d8936f6},
++	{0x1d61cc3a, 0xc1dbd38c},
++	{0x88f2cbad, 0x1bf8493b},
++	{0x15d6e07b, 0x79143158},
++	{0x049c1c62, 0x391a4ed1},
++	{0xadded2e7, 0xb04d77f6},
++	{0xbbe21d67, 0x1baf99f2},
++	{0x1fb10921, 0x07d171a3},
++	{0xa138aac8, 0xc4b79f63},
++	{0x0dc38323, 0x90b6fcc0},
++	{0xe61abb20, 0x3a1ca71f},
++	{0xd0f68558, 0xdaf42ab1},
++	{0xdaa4c411, 0xd1ae5701},
++	{0x5c1c5273, 0xcc76af0f},
++	{0xae23e8bf, 0x7dcb2172},
++	{0xf6a7dd82, 0xac08a97b},
++	{0x63aaa6ea, 0xd43cb54b},
++	{0x7c16d5f3, 0xbb6dbf3d},
++	{0x039755ca, 0x65851e22},
++	{0xbea99856, 0x8d88e13e},
++	{0xe8b35a05, 0xad361637},
++	{0x3b7fe327, 0xde2a044f},
++	{0x4bc4cb9b, 0xba2d1534},
++	{0x46580d7d, 0x0e897a12},
++	{0x0b309090, 0x95ac87f1},
++	{0xcde0d75b, 0x741b1981},
++	{0x291757a4, 0x1060231f},
++	{0xd51da7c8, 0xbd98d23a},
++	{0xac53b894, 0xc1a87ca3},
++	{0x691523a7, 0x4a275b6d},
++	{0xc31c5e3d, 0xac7774ab},
++	{0xfbd6bed5, 0x43b49f21},
++	{0x915764c3, 0xeaa6dd7e},
++	{0xa29e5eaa, 0xf5ffd407},
++	{0x810ce5a3, 0xe8ada7ab},
++	{0xd05c3521, 0x56ada990},
++	{0x791585b2, 0xd2474cbd},
++	{0x55e1d4ec, 0x28a9981e},
++	{0x13f6b742, 0x9a3510d7},
++	{0x8397a967, 0x808db1db},
++	{0x3f6a77c4, 0x400caa8d},
++	{0xd81dbd1c, 0xada701b8},
++	{0x7ce7d8c3, 0xe0c3352b},
++	{0x8249cab2, 0x9c775b6a},
++	{0xe1b38744, 0xde90a5b3},
++	{0x352c6fca, 0x3c302ac0},
++	{0x72a41923, 0x79213d3e},
++	{0x0d018dab, 0x6e8fda06},
++	{0xc799c470, 0xbd72c92c},
++	{0xf559e7e6, 0xb0ba3df5},
++	{0xa76d63c8, 0xf5ca8b01},
++	{0x5987c4b2, 0xf6d11553},
++	{0xc30f89d1, 0x74a4ebd4},
++	{0x35c5aab6, 0xa7574201},
++	{0x927e2e7d, 0x76b0dafa},
++	{0xe7bb43f3, 0x90d1d6a3},
++	{0x44a68f18, 0x58911868},
++	{0xb8e293cb, 0xc96d4199},
++	{0xd0d1778b, 0xbb721f47},
++	{0xe418d102, 0xc8c61e6c},
++	{0x7740c831, 0x34577c42},
++	{0x91c52bf9, 0x848c8ad3},
++	{0x06ac0916, 0x5a6a8aee},
++	{0x062a47c6, 0x8456c40f},
++	{0x6fbbc397, 0xbbcd5a0c},
++	{0x47b02513, 0x4352cd59},
++	{0xc20e0b56, 0xf380b7f3},
++	{0xd0c31ed4, 0xacfa1d20},
++	{0x07ae47f8, 0xaec32c0d},
++	{0x04786851, 0xfa366d3a},
++	{0x0397e8ff, 0xc9aa0c8c},
++	{0xf959cc94, 0x3a19ea19},
++	{0x378339c1, 0xcd2d1dcc},
++	{0x127218c4, 0xae45028e},
++	{0x08e3819d, 0x6692befa},
++	{0x5b82b881, 0xa3874028},
++	{0x1927a31b, 0x92f4fdbd},
++	{0x7ab7b8d1, 0x4ed9f328},
++	{0x96ea56eb, 0xe680cb5c},
++	{0x316d4458, 0x4a95192f},
++	{0xbd9a866a, 0x0cc22a9b},
++	{0xc431f148, 0x66dac2c2},
++	{0xd35e3e33, 0x36b22dc8},
++	{0xed6f563b, 0x543e4ab1},
++	{0x8ee575b9, 0x04663802},
++	{0x7dc95b12, 0x7f991a64},
++	{0xcfc4a12f, 0xa9953db2},
++	{0x73533d7f, 0x047cb2e6},
++	{0xe60791eb, 0x6d468213},
++	{0x6f2da0d5, 0x2ced1092},
++	{0x3dfd98de, 0x2ae5218f},
++	{0xd33fdb74, 0xbdebff8f},
++	{0x55b2fb84, 0xd52b58d5},
++	{0xc5a3c45c, 0xb55c6152},
++	{0x02c5a33f, 0x1d6604be},
++	{0x9a6c49b8, 0x995122ed},
++	{0x2eff4451, 0xd988c90c},
++	{0xb49ed181, 0x9d784b77},
++	{0xbda22b5a, 0x32f9262f},
++	{0x8ed4ae84, 0xc1b5c9ef},
++	{0x1b9224fc, 0x5743fc51},
++	{0x7f5dc736, 0x38e362be},
++	{0x3e7f6cfd, 0x296ab598},
++	{0x04c4c3b5, 0xbd65212c},
++	{0xeb5da837, 0x0a508606},
++	{0x4b69a364, 0x48a0558a},
++	{0x31e1c544, 0xa487bc51},
++	{0xcd5c39ca, 0x67e7650c},
++	{0xfc89fc99, 0x7c173cc9},
++	{0x518709e2, 0xaf77a2aa},
++	{0x7d22fe2e, 0x24df3d9b},
++	{0x8172bc44, 0xc4644264},
++	{0x8bd29fab, 0x1c1f097f},
++	{0xafa71172, 0x81797724},
++	{0x18ed68b8, 0x78369db2},
++	{0x37f89de2, 0x8fc9e4a3},
++	{0xb9c2ed31, 0x6bae74c4},
++	{0xa375ae34, 0x40652ee7},
++	{0x8cc9cecd, 0x3eaca4c2},
++	{0xff813e7e, 0x5b29df4e},
++	{0xc9e3c275, 0x94f1dcaa},
++	{0x0cd06f87, 0xa80c6d6b},
++	{0xfefd44bf, 0x28c3f967},
++	{0x6093a1e1, 0x1dd19380},
++	{0x8da54e15, 0x4a101b2a},
++	{0x84374910, 0xf52867f9},
++	{0x506d94dc, 0x06a6c830},
++	{0x297dba2a, 0x2860cff7},
++	{0x9a2804a9, 0xd400838b},
++	{0x8b86339a, 0xd6810eea},
++	{0x67cdbb75, 0x7d07c44f},
++	{0xae2aedea, 0xb0fa9eb9},
++	{0x8fad9bb4, 0xf2d8657e},
++	{0x042bba38, 0xe77ac60a},
++	{0xf9abf420, 0x3027aa3e},
++	{0x6cb3e5ce, 0xb90107fa},
++	{0x15b4366f, 0x82bf719a},
++	{0x181689fe, 0x72bf4c3e},
++	{0x2da58c17, 0x85143b89},
++	{0x09bc4a0b, 0xac211d80},
++	{0xd1eeedd6, 0x1178d036},
++	{0x6021b894, 0xb5588c1e},
++	{0x2efcda28, 0xe7f9e035},
++	{0x798090d6, 0x613aa43d},
++	{0xb6afbaf7, 0x2423f11f},
++	{0xff5049af, 0x306b8287},
++	{0x1ca75949, 0xa0f08e23},
++	{0x51d946ed, 0x3a1f2793},
++	{0xfeb1a192, 0x4c01ff4c},
++	{0xcace7e21, 0xf974c45c},
++	{0xf545b340, 0x1e6fcd0a},
++	{0xd97da12c, 0x6bc9412e},
++	{0x5253efb0, 0xd27dc975},
++	{0x7324cf8d, 0x826cb810},
++	{0x199cb288, 0xd9b6eb02},
++	{0xf65d3aff, 0xcdfc44bb},
++	{0xd94dacbb, 0x3a983bc8},
++	{0x18db49ff, 0xa6df3726},
++	{0x1f9940f1, 0xd3a2ed7a},
++	{0x933eb038, 0xaeeba8bf},
++	{0xdebaaca3, 0x6045a88a},
++	{0x9d77846f, 0x1d62c096},
++	{0xe09fe7e1, 0x4ea6b886},
++	{0xa83356e8, 0x0ff352c3},
++	{0x7c2078c7, 0xcdf67af2},
++	{0xd96b685a, 0x0ade29d2},
++	{0x50bf4fcb, 0x4d407beb},
++	{0x84f36f1f, 0xb387a6de},
++	{0x1392547e, 0xcea0c344},
++	{0x96999e69, 0x99ce4159},
++	{0xa9203cac, 0x804023ed},
++	{0xdfebe376, 0xece3bb0d},
++	{0xbbb2f5d6, 0x4c618a9a},
++	{0x3f3ba9eb, 0x7dc23283},
++	{0x5cd399bb, 0xe92b19df},
++	{0x3c813f10, 0xc603d5d1},
++	{0x313ef58c, 0xc0022634},
++	{0x87790df8, 0x62a9ee8d},
++	{0x5a6974e0, 0xdd435429},
++	{0x9f272e3b, 0xb451b0f4},
++	{0x08b634a5, 0xe9517b5d},
++	{0x8d4d0d35, 0x07e6a128},
++	{0x4f7cf0d3, 0xb9faa382},
++	{0xa4325417, 0x3d69838c},
++	{0x28d5fe34, 0x97335b16},
++	{0x8bc5045c, 0x1f6553e2},
++	{0x861d5e54, 0xdb963f0b},
++	{0x5f2a9635, 0x854fc26a},
++	{0xad9887ef, 0xc621bb38},
++	{0x8d9f5f6b, 0xca5b349d},
++	{0xbe4d817a, 0xe8890ba1},
++	{0x9c258537, 0x9217c335},
++	{0xc7f1479d, 0x016c48f5},
++	{0x4d3d54d3, 0x9ade39ba},
++	{0xa4070604, 0x65a09fb3},
++	{0xe6e83935, 0x319f6b16},
++	{0x9e6149cf, 0x1007a529},
++	{0xf0ad839d, 0x0abae54a},
++	{0x1d6d1299, 0xe21dabfc},
++	{0x479f72b3, 0x35fa133c},
++	{0x390dfb62, 0x6eae12ae},
++	{0x030d1f43, 0x6d78b742},
++	{0xd583ab06, 0xdbc39629},
++	{0xdcd15017, 0x67e136d4},
++	{0xb692225e, 0xa3cb73c1},
++	{0x396f7afc, 0x7f00c44f},
++	{0x069200e4, 0x4691bd4c},
++	{0xc1b4ff5c, 0x3a84c997},
++	{0x0d06399f, 0x6cebc22d},
++	{0x8e50cf75, 0xb25c8dba},
++	{0xcc476c20, 0x8d65845e},
++	{0x6b44060a, 0x9a026b83},
++	{0xfc1c386d, 0xd1c8dd44},
++	{0xab225503, 0x379beb92},
++	{0xdc1262d6, 0xd2e7e94b},
++	{0xe47853d9, 0xa091144d},
++	{0x1ed279f0, 0x4f9f832f},
++	{0xb3020a5e, 0x980213ca},
++	{0xf90cc265, 0x257733e1},
++	{0x6e54bd49, 0x7d71ac15},
++	{0x0b962e27, 0xd58b31d3},
++	{0xb177f0ea, 0xfe07ed76},
++	{0x82162b41, 0x0f6fbce7},
++	{0x2f82fd94, 0x6655dea7},
++	{0x9a8a0831, 0xc442ed69},
++	{0x9a20ff78, 0x4175b345},
++	{0xa748acc5, 0x873312fb},
++	{0xfd3e7ce2, 0xc5c5278f},
++	{0x76a7ff5b, 0x62b37a33},
++	{0xf96497fe, 0x26396bf8},
++	{0x1e8aceec, 0x1589b867},
++	{0xea8c8900, 0x3352550c},
++	{0xeb510749, 0x81143d14},
++	{0x9b946281, 0xa3ef5b31},
++	{0x8638679a, 0x9c00aa20},
++	{0x4577bfb5, 0x9fbc4dbd},
++	{0xd4d403bc, 0x69861dbe},
++	{0x689bb566, 0xf742f3fa},
++	{0x3ea6513d, 0x516f5438},
++	{0xf4e15d2a, 0x659c9dff},
++	{0x8c255de2, 0x0fb476d8},
++	{0xe450e5d7, 0xc00911df},
++	{0x6c36da47, 0x30884fa6},
++	{0xe889dc1c, 0x4b9fba33},
++	{0xddecddb4, 0x18398af9},
++	{0xb0b1f280, 0x47bedd46},
++	{0x4b336504, 0xf6812e57},
++	{0xb0808d15, 0xcc99f37c},
++	{0x4129c571, 0x496fda58},
++	{0xb66940ea, 0xf67c36f0},
++	{0x93953561, 0xb7808c8f},
++	{0x5492bc96, 0xdc961986},
++	{0x024120fe, 0x7b9fbe26},
++	{0xcc370a41, 0xc5046d52},
++	{0x5c9a3a9e, 0xfb7ef1dc},
++	{0xddf22f86, 0x8d25ace8},
++	{0xb078457c, 0xe962ccec},
++	{0x4be8db79, 0xcb620c49},
++	{0x5c8da6ad, 0x7e11637f},
++	{0xe8a1aeb9, 0x0d1ad82a},
++	{0x8e4be32e, 0xe659c719},
++	{0x7dbed578, 0x8e4fbad0},
++	{0x8d45f5b1, 0xb3db87b2},
++	{0xb19743d9, 0xf3250090},
++	{0xf71ef3cc, 0xed0c0eb1},
++	{0x99722b13, 0x421b193c},
++	{0xed3bb809, 0x83e097aa},
++	{0x0d9dab66, 0x2cfbd6aa},
++	{0x38bea3f9, 0xb2e27b3d},
++	{0x5f08adce, 0x488de524},
++	{0xdf42509a, 0x80811646},
++	{0xdf8680ee, 0xdd42dc65},
++	{0x2023c282, 0x990465cf},
++	{0x7c5aa19b, 0xb26fd693},
++	{0xec513877, 0xeae20084},
++	{0x3159800d, 0xae769016},
++	{0x42874355, 0x5ca9655b},
++	{0x1b4d3cd3, 0x069d40ea},
++	{0xde2f3611, 0xf8556350},
++	{0x8d42b867, 0xfa4c6445},
++	{0x99fd7361, 0x34e6be52},
++	{0x378ac986, 0xe9e52905},
++	{0x708c0a64, 0x0644652a},
++	{0x2267c7c8, 0x7bdafba7},
++	{0xc990fe3f, 0x5cac6ff7},
++	{0x7f793375, 0x9f54cd0d},
++	{0x0f179394, 0xd6610bac},
++	{0x6d96b3ae, 0x8e7964f7},
++	{0x53ae0965, 0x404ac412},
++	{0x23ffe73a, 0xbee8b63c},
++	{0x612d6033, 0x930e883a},
++	{0x438d8f4f, 0x42baeace},
++	{0x42243619, 0x56ff9310},
++	{0x08d68c4e, 0xcce9cc17},
++	{0x8e606676, 0x7e24bed9},
++	{0x9f05eff9, 0x0f0fce4b},
++	{0xd6ce5f01, 0xbc33c17a},
++	{0x34a89a5d, 0x0aa1255d},
++	{0x13d5959e, 0x875d4d39},
++	{0x6db1de1e, 0x4e17f25c},
++	{0x45bc357f, 0x279ba170},
++	{0x020a89df, 0x0820e9a0},
++	{0xbe1095a9, 0xed3eb549},
++	{0x3a701531, 0x9b655509},
++	{0x0c6f9771, 0x9ae973da},
++	{0x460eb113, 0x558d48bf},
++	{0x1d751f51, 0x70632878},
++	{0x100308f8, 0xbeace5bd},
++	{0x977b2070, 0x0c2b8761},
++	{0xceb36973, 0x42db1d98},
++	{0xdfa77f7d, 0x2c10cfd6},
++	{0x75e2f0e7, 0x3b8558dd},
++	{0x21167343, 0x70bf2ba4},
++	{0x40a473ac, 0xcf0bb1db},
++	{0x2710d73f, 0x6f3de594},
++	{0x4a7dd75c, 0xd7d8c679},
++	{0x14ce37fd, 0xaeef5f54},
++	{0xb17339d4, 0x5bf2e49d},
++	{0xaba15538, 0x3450f1f7},
++	{0x1af38c43, 0xa13369c3},
++	{0xf49901c8, 0xa8d86dad},
++	{0xe205a0ec, 0xd5523766},
++	{0x1b92f08e, 0x0381db31},
++	{0xbefe514f, 0x9eeb0612},
++	{0xdbda2c20, 0x142a9838},
++	{0x0f39b339, 0xbd4c10c4},
++	{0x7647d96b, 0xa8ab8a4b},
++	{0x2d481ce1, 0x9511fbb2},
++	{0x6a9f2e85, 0xe116c62d},
++	{0x08bbec1a, 0x0e1ac945},
++	{0x1b2a32e9, 0xf5500ef6},
++	{0xaa3bbb3a, 0xf4fcf9f5},
++	{0x12fe6960, 0x6f9a5f1f},
++	{0x6ae443f3, 0xaf565d74},
++	{0x3184f829, 0x6823555b},
++	{0x8f1c756f, 0x74d05ccf},
++	{0x4b28c0ae, 0x0adc454f},
++	{0x5f7883cf, 0xa080032d},
++	{0x39fc02be, 0xf61d3c8c},
++	{0x837f59a8, 0xbd3b2f9b},
++	{0x42c61cb8, 0xb1c2fc27},
++	{0x887b3c8a, 0x39f40a00},
++	{0xaa27a3e5, 0x12d6e983},
++	{0x4b964da7, 0x3f90bf99},
++	{0xfa73e558, 0x99498aa1},
++	{0xfbc04824, 0x86bcdcb2},
++	{0x5bfa91ef, 0xa286c114},
++	{0x4ff223a6, 0x32e831ae},
++	{0x4fab627d, 0x120a33a4},
++	{0x3ac2895e, 0x45937b84},
++	{0x075bbc8e, 0x3f3e15e3},
++	{0xeb8aa1fd, 0x1ce1d450},
++	{0xb31c19c9, 0xfadcb124},
++	{0x43c7b5ed, 0x68bff007},
++	{0x20db922a, 0x82a1d42e},
++	{0x11f86ae7, 0x2270efdf},
++	{0x0a330cda, 0xd3298582},
++	{0xd6a34d59, 0x0ad48099},
++	{0x1b62737f, 0x9baed764},
++	{0x3c08d0c4, 0xc42d4e7d},
++	{0x1831dd09, 0xf9916959},
++	{0x4e957aa9, 0xf7880d9d},
++	{0xc53a820e, 0x00a2baf1},
++	{0x59e01e24, 0x667e9ee8},
++	{0x2722b3f9, 0xcdd9e5b7},
++	{0x1f7ef07d, 0x21b9561d},
++	{0x301f6c93, 0xc819ab21},
++	{0x168a9b7e, 0xa98feaa7},
++	{0x203a4b78, 0x9dca8f5b},
++	{0x158bb20c, 0xf49a38f8},
++	{0x3a8da2d7, 0x40d35b1b},
++	{0xd10b6b8f, 0xdc2082a7},
++	{0x59c8f2b0, 0x9037dc10},
++	{0x94efbe25, 0x5e08ac8f},
++	{0x5039b005, 0x22ee5b6a},
++	{0xb55750c8, 0x228a3afc},
++	{0xcbb962c3, 0x37720f11},
++	{0x3e5a03f3, 0x320e3e12},
++	{0x508b7dd9, 0x61126f84},
++	{0xb23fd2e3, 0x0e50fdbc},
++	{0x4834a32e, 0xe84e198d},
++	{0xe56d36b0, 0x242993bd},
++	{0xd0404285, 0xb772eebf},
++	{0x876fe134, 0x4e72c2b1},
++	{0x8e9b1910, 0x59b50a3c},
++	{0x8118e80b, 0x354bec12},
++	{0x0d07d8d3, 0x5921ccfd},
++	{0xde59cee4, 0xc6b8e933},
++	{0x0e7c8b43, 0x36fce78c},
++	{0x9f07c452, 0x79aa7ae3},
++	{0x2a7d16ab, 0xc102a694},
++	{0xc2f99321, 0x96d77c28},
++	{0x935a554c, 0x5aefd269},
++	{0x4e036e81, 0xa302bc58},
++	{0xaa8acfee, 0x855bf90d},
++	{0xb23f3545, 0x0ea9e6ce},
++	{0xb5047b5e, 0x5bf18ff9},
++	{0xfbede32c, 0x87351a27},
++	{0xa5846fc8, 0x2bc09f3d},
++	{0x1dd31147, 0x1d61cc3a},
++	{0x846db6c8, 0xcbf03e94},
++	{0x2bf46bd3, 0x88f2cbad},
++	{0x8820a21c, 0x4d573d68},
++	{0x4a409ad5, 0x15d6e07b},
++	{0xdb968898, 0x548455e7},
++	{0xc602b383, 0x049c1c62},
++	{0x93d40637, 0x1c5c80f1},
++	{0x218c1c89, 0xadded2e7},
++	{0x55ba316b, 0xa99a7e5d},
++	{0xb7171b58, 0xbbe21d67},
++	{0x4d6276da, 0xc9c4a58d},
++	{0xc483e3b2, 0x1fb10921},
++	{0x07ff78d1, 0x36e1575f},
++	{0xb431f8f7, 0xa138aac8},
++	{0x58b43de6, 0x52c1410d},
++	{0x34a583e3, 0x0dc38323},
++	{0xadc41e37, 0xa0ac6436},
++	{0x01c973b3, 0xe61abb20},
++	{0x12ab01a4, 0x06fc79d2},
++	{0x3761451d, 0xd0f68558},
++	{0xea7b8de7, 0x0c9ca2aa},
++	{0xe8ce9ced, 0xdaa4c411},
++	{0x8f63ef20, 0xafee2408},
++	{0x455e474a, 0x5c1c5273},
++	{0x228683b3, 0xf1762530},
++	{0x1ad91509, 0xae23e8bf},
++	{0x78e53c65, 0x68f85bd2},
++	{0xbcac5ed9, 0xf6a7dd82},
++	{0x8cf7c6da, 0x749edc20},
++	{0xae7c6c8a, 0x63aaa6ea},
++	{0x546cdc01, 0x082da1d9},
++	{0x59e4d243, 0x7c16d5f3},
++	{0xc79b1aee, 0x8dde00a2},
++	{0xebae67bc, 0x039755ca},
++	{0x01165bf5, 0xc7337cb6},
++	{0x116f0b82, 0xbea99856},
++	{0x12d48335, 0xb3e90a58},
++	{0x3e4876ae, 0xe8b35a05},
++	{0x9fdb91f6, 0xfa96fdde},
++	{0x05c7f0ac, 0x3b7fe327},
++	{0x4f5148a7, 0x49b369fd},
++	{0xbb4a13f4, 0x4bc4cb9b},
++	{0x58fb9d4b, 0x4a059767},
++	{0xb86e77cc, 0x46580d7d},
++	{0x8e8ff2f1, 0x339a3049},
++	{0x5f0175cd, 0x0b309090},
++	{0xd86ef35a, 0x11eef654},
++	{0xb5ce398c, 0xcde0d75b},
++	{0x69400c00, 0xda569d5b},
++	{0x5d06a07d, 0x291757a4},
++	{0xbe42bec2, 0x438e213c},
++	{0x300dd16f, 0xd51da7c8},
++	{0x391c59b8, 0x4aa01f3e},
++	{0xbeafa20c, 0xac53b894},
++	{0x6336b84a, 0x21b5e224},
++	{0xd5c0968b, 0x691523a7},
++	{0x02dad107, 0x0a40d788},
++	{0x8cb0438b, 0xc31c5e3d},
++	{0x202371e6, 0x7d741b23},
++	{0xe1917908, 0xfbd6bed5},
++	{0x58fc73e0, 0x56a726f1},
++	{0x048673b7, 0x915764c3},
++	{0x68607cea, 0x8699d772},
++	{0x5e0d5a91, 0xa29e5eaa},
++	{0xdffa9c0a, 0xe43626b7},
++	{0xabf533aa, 0x810ce5a3},
++	{0x1cb69fa2, 0x19648226},
++	{0xe1302f2d, 0xd05c3521},
++	{0x8dca73c5, 0xe2f51220},
++	{0xf32d5ae0, 0x791585b2},
++	{0x852404d5, 0xd4e651ad},
++	{0x4ad20ef1, 0x55e1d4ec},
++	{0x8435cffe, 0xeeaac349},
++	{0xed5ab4bf, 0x13f6b742},
++	{0xb5bb931e, 0x386f7a07},
++	{0x8b330d69, 0x8397a967},
++	{0x01e43eef, 0x7f9ee990},
++	{0x445c293a, 0x3f6a77c4},
++	{0xe0dbe3ce, 0x00af3538},
++	{0x5b0fd610, 0xd81dbd1c},
++	{0x44c4fc3c, 0xde894d59},
++	{0x815566ad, 0x7ce7d8c3},
++	{0x1c5b0e24, 0x3fa2d952},
++	{0x876f6d9f, 0x8249cab2},
++	{0x0a6c190f, 0xa14f8fa3},
++	{0x98864b34, 0xe1b38744},
++	{0x0efba3b6, 0xc490c894},
++	{0xb0e5bf9c, 0x352c6fca},
++	{0x018f65a8, 0xf1bf56a2},
++	{0x1e6ce2ce, 0x72a41923},
++	{0xc9d347d1, 0x94c13e93},
++	{0x778a0942, 0x0d018dab},
++	{0xee89700d, 0x24dddb64},
++	{0xd1b0fe8a, 0xc799c470},
++	{0xe411f469, 0x1bf82e18},
++	{0x5338d56b, 0xf559e7e6},
++	{0xc8440dd3, 0x6b10d8ef},
++	{0xad4a3926, 0xa76d63c8},
++	{0xd328f695, 0xf89ccf4b},
++	{0x9e9ca5f5, 0x5987c4b2},
++	{0xf4064f13, 0xda72e863},
++	{0xbc4480a8, 0xc30f89d1},
++	{0x7b91b8de, 0xc7841d1e},
++	{0xa38ff67e, 0x35c5aab6},
++	{0x5f370751, 0x5b1b1e2b},
++	{0xce7fa13a, 0x927e2e7d},
++	{0x5aa2181d, 0x6cdd2704},
++	{0x865ce190, 0xe7bb43f3},
++	{0xef406d2d, 0x59e68271},
++	{0x4f87db33, 0x44a68f18},
++	{0x44485d11, 0x477aacb1},
++	{0xf0f8615e, 0xb8e293cb},
++	{0x4249fbd5, 0x15750fd5},
++	{0x9e7af091, 0xd0d1778b},
++	{0xc780a8b1, 0x80cdb204},
++	{0xb45f3576, 0xe418d102},
++	{0xd764923d, 0xebedb99a},
++	{0x3f3d28ee, 0x7740c831},
++	{0xd8a9e669, 0x04170e52},
++	{0x7aabd1b0, 0x91c52bf9},
++	{0xb73e99a6, 0xf15b2840},
++	{0x8e1eb641, 0x06ac0916},
++	{0x44caae71, 0xca554fd7},
++	{0x0e5176c9, 0x062a47c6},
++	{0x96076268, 0x542f5d3f},
++	{0x7c6dbec4, 0x6fbbc397},
++	{0xc4f6960c, 0x31507e8e},
++	{0x5e54ff5b, 0x47b02513},
++	{0xa197587b, 0x695d11f6},
++	{0x76d6052a, 0xc20e0b56},
++	{0x6b8a6be8, 0xfb95ddaf},
++	{0xc920b7e8, 0xd0c31ed4},
++	{0xfbd67c50, 0xdc9bb4fd},
++	{0x66873ea6, 0x07ae47f8},
++	{0xea76d16b, 0xbaeba2e6},
++	{0xe6ef9255, 0x04786851},
++	{0x3a9374b9, 0x15341dc2},
++	{0x82479b65, 0x0397e8ff},
++	{0x0922bf4e, 0xf1c48c74},
++	{0xcff2efb3, 0xf959cc94},
++	{0x615db4ab, 0x844f3b29},
++	{0x94ec753c, 0x378339c1},
++	{0xe6db753b, 0xf45b2e3d},
++	{0x04674cfc, 0x127218c4},
++	{0x21ef5e76, 0xb21abbde},
++	{0x979dc67f, 0x08e3819d},
++	{0x3ce7b57d, 0x61237c87},
++	{0x3bbb43ec, 0x5b82b881},
++	{0x595f9282, 0x95ddc6f2},
++	{0x70c48a90, 0x1927a31b},
++	{0xfb0e8b32, 0x1cd09dd8},
++	{0xfe864167, 0x7ab7b8d1},
++	{0x067d1ecb, 0x302fa452},
++	{0xc2757d73, 0x96ea56eb},
++	{0x4aec7279, 0x74e14dea},
++	{0x8f6d55f4, 0x316d4458},
++	{0x501ee34d, 0x19b2b6c8},
++	{0x3261fc86, 0xbd9a866a},
++	{0xf6ae7866, 0xc75e26eb},
++	{0x80f9b7d4, 0xc431f148},
++	{0x4bb321c3, 0x0d9fdf5d},
++	{0x1a6aed9f, 0xd35e3e33},
++	{0x4ad15e70, 0x916c79e6},
++	{0xc870702d, 0xed6f563b},
++	{0x8772a9a8, 0xb1d4f7ff},
++	{0x3be5a281, 0x8ee575b9},
++	{0xca6b3e92, 0x51bb0d37},
++	{0xc529a2ec, 0x7dc95b12},
++	{0x1add0fa0, 0x25187db1},
++	{0x525846fc, 0xcfc4a12f},
++	{0x8575be70, 0x814fa4ab},
++	{0xd2118d34, 0x73533d7f},
++	{0x680f2de8, 0x18866541},
++	{0xc002387c, 0xe60791eb},
++	{0x0e313428, 0xef3df406},
++	{0x101aacc8, 0x6f2da0d5},
++	{0x7805564a, 0xf3bcae31},
++	{0x1cdc0181, 0x3dfd98de},
++	{0x1c7ad588, 0x9fbfa1ec},
++	{0xe6078b9d, 0xd33fdb74},
++	{0xb3f7d521, 0x6a94f285},
++	{0x3fcd6789, 0x55b2fb84},
++	{0xced87e27, 0x2fb60750},
++	{0xbe2ae302, 0xc5a3c45c},
++	{0xa6331446, 0xfb8e8c01},
++	{0x3633b22c, 0x02c5a33f},
++	{0x869deae7, 0x7ecffae9},
++	{0x4149efb9, 0x9a6c49b8},
++	{0x0b68acb3, 0xae132a3a},
++	{0x42ce1040, 0x2eff4451},
++	{0xd02b3b54, 0xf70e8c18},
++	{0x5ba8b00f, 0xb49ed181},
++	{0x93fd64cd, 0xc9aa8388},
++	{0x500df81f, 0xbda22b5a},
++	{0xcd5c8f79, 0x202ded69},
++	{0xb768585d, 0x8ed4ae84},
++	{0xff223d4e, 0xbdb5ac03},
++	{0x99dd969d, 0x1b9224fc},
++	{0x8759d137, 0x59140c3d},
++	{0x3b6ed123, 0x7f5dc736},
++	{0xe9791b3b, 0x952e3952},
++	{0xbb9706db, 0x3e7f6cfd},
++	{0x9f9dca0f, 0x4d7551b9},
++	{0x74fc2a77, 0x04c4c3b5},
++	{0x96ca3a26, 0xa2361c2f},
++	{0x36160c6f, 0xeb5da837},
++	{0x895b27f8, 0xc9f38757},
++	{0x43f44d34, 0x4b69a364},
++	{0x8cf196b6, 0xf8ee3b7c},
++	{0x9bc79dbe, 0x31e1c544},
++	{0x125df063, 0xad748349},
++	{0xa093cba5, 0xcd5c39ca},
++	{0xa479744a, 0x21572a80},
++	{0x082f1d94, 0xfc89fc99},
++	{0xeeb9f7f7, 0x0501b4bd},
++	{0x855c06cf, 0x518709e2},
++	{0xeb2c41ee, 0x8d743cb0},
++	{0x010a85e6, 0x7d22fe2e},
++	{0x077177f0, 0x09dcda0e},
++	{0xa7f4bb67, 0x8172bc44},
++	{0x44802e27, 0x427d6159},
++	{0x03bfe934, 0x8bd29fab},
++	{0xe2d02c3d, 0x70f9db3f},
++	{0x11885293, 0xafa71172},
++	{0x8a3bba17, 0xf2f8b317},
++	{0xe2ff71ab, 0x18ed68b8},
++	{0x0a4f9399, 0x16f35384},
++}

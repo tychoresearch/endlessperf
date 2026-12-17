@@ -1,0 +1,208 @@
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..71ce072 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -80,17 +80,74 @@ impl<I: Interval> IntervalSet<I> {
+     }
+ 
+     /// Add a new interval to this set.
++    ///
++    /// The canonical ordering invariant is preserved. That is, after this
++    /// returns, the set remains sorted with no two ranges overlapping or
++    /// adjacent. This is done without re-canonicalizing the entire set, which
++    /// makes adding many ranges to a set dramatically faster.
+     pub fn push(&mut self, interval: I) {
+-        // TODO: This could be faster. e.g., Push the interval such that
+-        // it preserves canonicalization.
+-        self.ranges.push(interval);
+-        self.canonicalize();
++        self.push_canonical(interval);
+         // We don't know whether the new interval added here is considered
+         // case folded, so we conservatively assume that the entire set is
+         // no longer case folded if it was previously.
+         self.folded = false;
+     }
+ 
++    /// Add a new interval to this set while preserving the canonical ordering
++    /// invariant.
++    ///
++    /// This works by finding the contiguous slice of ranges that overlap
++    /// (or are adjacent to) the new interval via binary search. If the slice
++    /// is empty, then the new interval is inserted as-is. Otherwise, the
++    /// new interval subsumes the entire slice, so the slice is replaced by
++    /// the union of the new interval with the first range in the slice, and
++    /// the rest of the slice is removed.
++    ///
++    /// Since both binary searches are `O(log n)`, the only linear part of
++    /// this is the `Vec` mutation, which is a simple memmove in practice.
++    fn push_canonical(&mut self, mut interval: I) {
++        if interval.lower() > interval.upper() {
++            let (lower, upper) = (interval.lower(), interval.upper());
++            interval.set_lower(upper);
++            interval.set_upper(lower);
++        }
++        let (lower, upper) = (interval.lower(), interval.upper());
++        // Find the first range that isn't completely below `interval`. That
++        // is, the first range that is either overlapping or adjacent to it.
++        let start = self.ranges.partition_point(|probe| {
++            probe.upper().next_u64() < u64::from(lower.as_u32())
++        });
++        if start == self.ranges.len() {
++            // Everything in this set is below the interval, so we can just
++            // append it. Since ranges are ordered and non-adjacent, this
++            // preserves canonical ordering.
++            self.ranges.push(interval);
++            return;
++        }
++        // Find the first range that is completely above `interval`. That is,
++        // the first range that is neither overlapping nor adjacent to it.
++        let end = self.ranges.partition_point(|probe| {
++            u64::from(probe.lower().as_u32()) <= upper.next_u64()
++        });
++        if start == end {
++            // No ranges overlap or are adjacent to the new interval, so we
++            // just insert it at its canonical position.
++            self.ranges.insert(start, interval);
++            return;
++        }
++        // Otherwise, the ranges in self.ranges[start..end] all overlap or are
++        // adjacent to the new interval. Since they are ordered and not
++        // overlapping or adjacent to each other, they must all be connected
++        // through the new interval. So we can replace the entire slice with
++        // the union of the new interval and the slice's bounds.
++        let merged = I::create(
++            core::cmp::min(lower, self.ranges[start].lower()),
++            core::cmp::max(upper, self.ranges[end - 1].upper()),
++        );
++        self.ranges[start] = merged;
++        self.ranges.drain(start + 1..end);
++    }
++
+     /// Return an iterator over all intervals in this set.
+     ///
+     /// The iterator yields intervals in ascending order.
+@@ -130,13 +187,104 @@ impl<I: Interval> IntervalSet<I> {
+     }
+ 
+     /// Union this set with the given set, in place.
++    ///
++    /// This is a standard linear merge of the two canonical sequences, with
++    /// merging of overlapping or adjacent ranges as we go. Since both sets
++    /// are canonically ordered, no sorting is necessary. This is dramatically
++    /// faster than the previous approach of concatenating the two sequences
++    /// and re-canonicalizing them from scratch.
+     pub fn union(&mut self, other: &IntervalSet<I>) {
+         if other.ranges.is_empty() || self.ranges == other.ranges {
+             return;
+         }
+-        // This could almost certainly be done more efficiently.
+-        self.ranges.extend(&other.ranges);
+-        self.canonicalize();
++        if self.ranges.is_empty() {
++            self.ranges.extend_from_slice(&other.ranges);
++            self.folded = self.folded && other.folded;
++            return;
++        }
++
++        // Merge the two sorted sequences using the same "append the result
++        // and then drain the original" idiom used elsewhere in this module.
++        // This avoids both a separate scratch allocation and a full
++        // re-canonicalization. The extra memory is at most 2x and it is
++        // reclaimed when the merge is complete.
++        let drain_end = self.ranges.len();
++        let (mut i, mut j) = (0, 0);
++        let b = &other.ranges;
++        while i < drain_end && j < b.len() {
++            // If the next range from `a` is entirely below the next range
++            // from `b` (i.e., not overlapping and not adjacent), then take
++            // it as-is.
++            if self.ranges[i].upper().next_u64()
++                < u64::from(b[j].lower().as_u32())
++            {
++                let range = self.ranges[i];
++                self.ranges.push(range);
++                i += 1;
++                continue;
++            }
++            // ... and same for `b` being entirely below `a`.
++            if b[j].upper().next_u64()
++                < u64::from(self.ranges[i].lower().as_u32())
++            {
++                let range = b[j];
++                self.ranges.push(range);
++                j += 1;
++                continue;
++            }
++            // Otherwise, the two ranges overlap or are adjacent. So merge
++            // both of them into a single range.
++            let lower = if self.ranges[i].lower() < b[j].lower() {
++                self.ranges[i].lower()
++            } else {
++                b[j].lower()
++            };
++            let upper = if self.ranges[i].upper() > b[j].upper() {
++                self.ranges[i].upper()
++            } else {
++                b[j].upper()
++            };
++            let mut range = I::create(lower, upper);
++            i += 1;
++            j += 1;
++            // Now keep swallowing up any further ranges (from either
++            // sequence) that overlap or are adjacent to our merged range.
++            // Since the sequences are ordered, this is just a matter of
++            // repeatedly checking the front of each.
++            loop {
++                if i < drain_end
++                    && u64::from(self.ranges[i].lower().as_u32())
++                        <= range.upper().next_u64()
++                {
++                    if self.ranges[i].upper() > range.upper() {
++                        range.set_upper(self.ranges[i].upper());
++                    }
++                    i += 1;
++                } else if j < b.len()
++                    && u64::from(b[j].lower().as_u32())
++                        <= range.upper().next_u64()
++                {
++                    if b[j].upper() > range.upper() {
++                        range.set_upper(b[j].upper());
++                    }
++                    j += 1;
++                } else {
++                    break;
++                }
++            }
++            self.ranges.push(range);
++        }
++        while i < drain_end {
++            let range = self.ranges[i];
++            self.ranges.push(range);
++            i += 1;
++        }
++        while j < b.len() {
++            let range = b[j];
++            self.ranges.push(range);
++            j += 1;
++        }
++        self.ranges.drain(..drain_end);
+         self.folded = self.folded && other.folded;
+     }
+ 
+@@ -515,6 +663,16 @@ pub trait Bound:
+     fn as_u32(self) -> u32;
+     fn increment(self) -> Self;
+     fn decrement(self) -> Self;
++
++    /// Returns the successor of this bound as a `u64` without overflowing.
++    ///
++    /// This is used to check for adjacency between bounds. For example, with
++    /// `Bound = u8`, the bounds 5 and 6 are adjacent even though 5 < 6. The
++    /// `u64` representation ensures that the successor of the maximum bound
++    /// (e.g., 255 for `u8`) is representable.
++    fn next_u64(self) -> u64 {
++        u64::from(self.as_u32()) + 1
++    }
+ }
+ 
+ impl Bound for u8 {

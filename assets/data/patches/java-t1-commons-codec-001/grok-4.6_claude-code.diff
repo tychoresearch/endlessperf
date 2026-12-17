@@ -1,0 +1,354 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..2e48ad5 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -93,6 +93,20 @@ public class Base58 extends BaseNCodec {
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+ 
++    /** 58^5 fits in a signed 32-bit int and (2^32-1)*58^5 fits in a signed 64-bit long. */
++    private static final int BASE_5 = 58 * 58 * 58 * 58 * 58;
++
++    /**
++     * Super-digit (groups of 5 Base58 chars) count at which divide-and-conquer conversion is used.
++     * Below this the quadratic Horner loop is faster because it allocates almost nothing.
++     */
++    private static final int SUPER_DIGIT_DC = 4500;
++
++    /** Leaf size (in super-digits) of the divide-and-conquer conversion. */
++    private static final int SUPER_DIGIT_LEAF = 48;
++
++    private static final BigInteger BIG_BASE_5 = BigInteger.valueOf(BASE_5);
++
+     /**
+      * Base58 alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+      * (excludes: 0, I, O, l).
+@@ -186,6 +200,12 @@ public class Base58 extends BaseNCodec {
+         this(new Builder());
+     }
+ 
++    /**
++     * 256-entry map from unsigned byte value to Base58 digit (0-57), or -1 if invalid.
++     * Always length 256 so lookups need no bounds check beyond the byte itself.
++     */
++    private final int[] decodeMap;
++
+     /**
+      * Constructs a Base58 codec used for encoding and decoding with custom configuration.
+      *
+@@ -193,6 +213,15 @@ public class Base58 extends BaseNCodec {
+      */
+     public Base58(final Builder builder) {
+         super(builder);
++        this.decodeMap = new int[DECODING_TABLE_LENGTH];
++        Arrays.fill(this.decodeMap, -1);
++        final byte[] table = this.decodeTable;
++        if (table != null) {
++            final int n = Math.min(table.length, DECODING_TABLE_LENGTH);
++            for (int i = 0; i < n; i++) {
++                decodeMap[i] = table[i];
++            }
++        }
+     }
+ 
+     private void code(final byte[] array, final int offset, final int length, final Context context, final BiConsumer<byte[], Context> consumer) {
+@@ -219,8 +248,8 @@ public class Base58 extends BaseNCodec {
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * Uses 32-bit limb arithmetic (processing 5 digits at a time) to convert the Base58 string to binary data. Leading
++     * characters that match the first Base58 alphabet entry represent leading zero bytes in the binary data.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+@@ -228,31 +257,270 @@ public class Base58 extends BaseNCodec {
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+     private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
+-        int leadingZeros = 0;
++        final byte[] result = decodeToBytes(base58);
++        final byte[] buffer = ensureBufferSize(result.length, context);
++        System.arraycopy(result, 0, buffer, context.pos, result.length);
++        context.pos += result.length;
++    }
++
++    /**
++     * Decodes a byte[] containing characters in the Base58 alphabet.
++     * <p>
++     * Fast path that skips the streaming accumulator used by {@link BaseNCodec#decode(byte[])}.
++     * </p>
++     *
++     * @param array A byte array containing Base58 character data.
++     * @return A byte array containing binary data.
++     */
++    @Override
++    public byte[] decode(final byte[] array) {
++        if (BinaryCodec.isEmpty(array)) {
++            return array;
++        }
++        return decodeToBytes(array);
++    }
++
++    /**
++     * Decodes a complete Base58 payload to binary, preserving leading zeros and the original error behaviour.
++     *
++     * @param base58 The Base58 encoded data.
++     * @return The decoded bytes.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private byte[] decodeToBytes(final byte[] base58) {
++        final int length = base58.length;
+         final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        int leadingZeros = 0;
++        while (leadingZeros < length && (base58[leadingZeros] & 0xff) == zero) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
+-        for (int i = base58.length - 1; i >= leadingZeros; i--) {
++        final int remaining = length - leadingZeros;
++        if (remaining == 0) {
++            return new byte[leadingZeros];
++        }
++
++        final int[] map = decodeMap;
++        // Validate from the end so that, with several invalid characters, the reported one
++        // matches the original right-to-left BigInteger decoder.
++        for (int i = length - 1; i >= leadingZeros; i--) {
+             final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
++            if (map[b] < 0) {
+                 throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++
++        // Values of up to 10 digits always fit in a signed 64-bit long (58^10 < 2^63).
++        if (remaining <= 10) {
++            long value = 0L;
++            for (int i = leadingZeros; i < length; i++) {
++                value = value * 58 + map[base58[i] & 0xff];
++            }
++            return longToDecodedBytes(value, leadingZeros);
++        }
++
++        final int leftover = remaining % 5;
++        final int nSuper = remaining / 5 + (leftover == 0 ? 0 : 1);
++        if (nSuper >= SUPER_DIGIT_DC) {
++            return decodeLarge(base58, leadingZeros, leftover, nSuper, map);
++        }
++
++        // Quadratic Horner loop: 32-bit little-endian limbs, leftover 1..4 digit prefix then groups of 5.
++        final int[] limbs = new int[(remaining + 3) / 4 + 1];
++        int limbCount = 0;
++        int index = leadingZeros;
++        if (leftover != 0) {
++            int acc = 0;
++            final int leftoverEnd = index + leftover;
++            while (index < leftoverEnd) {
++                acc = acc * 58 + map[base58[index++] & 0xff];
++            }
++            limbs[0] = acc;
++            limbCount = 1;
++        }
++        while (index < length) {
++            int acc = map[base58[index] & 0xff];
++            acc = acc * 58 + map[base58[index + 1] & 0xff];
++            acc = acc * 58 + map[base58[index + 2] & 0xff];
++            acc = acc * 58 + map[base58[index + 3] & 0xff];
++            acc = acc * 58 + map[base58[index + 4] & 0xff];
++            index += 5;
++            limbCount = mulAddBase5(limbs, limbCount, acc);
++        }
++        return limbsToBytes(limbs, limbCount, leadingZeros);
++    }
++
++    /**
++     * Divide-and-conquer conversion used for multi-kilobyte payloads.
++     * Super-digits are groups of 5 Base58 characters (value in {@code [0, 58^5)}).
++     */
++    private static byte[] decodeLarge(final byte[] base58, final int leadingZeros, final int leftover, final int nSuper,
++            final int[] map) {
++        final int[] superDigits = new int[nSuper];
++        int index = leadingZeros;
++        int di = 0;
++        if (leftover != 0) {
++            int acc = 0;
++            final int leftoverEnd = index + leftover;
++            while (index < leftoverEnd) {
++                acc = acc * 58 + map[base58[index++] & 0xff];
++            }
++            superDigits[di++] = acc;
++        }
++        final int length = base58.length;
++        while (index < length) {
++            int acc = map[base58[index] & 0xff];
++            acc = acc * 58 + map[base58[index + 1] & 0xff];
++            acc = acc * 58 + map[base58[index + 2] & 0xff];
++            acc = acc * 58 + map[base58[index + 3] & 0xff];
++            acc = acc * 58 + map[base58[index + 4] & 0xff];
++            index += 5;
++            superDigits[di++] = acc;
++        }
++        final BigInteger[] powCache = new BigInteger[nSuper + 1];
++        final BigInteger value = convertSuperDigits(superDigits, 0, nSuper, powCache);
++        return bigIntegerToDecodedBytes(value, leadingZeros);
++    }
++
++    /**
++     * Converts {@code superDigits[off, off+len)} (most-significant first, base {@code 58^5}) to a {@link BigInteger}.
++     */
++    private static BigInteger convertSuperDigits(final int[] superDigits, final int off, final int len, final BigInteger[] powCache) {
++        if (len <= SUPER_DIGIT_LEAF) {
++            final int[] limbs = new int[len + 2];
++            int limbCount = 0;
++            for (int i = 0; i < len; i++) {
++                limbCount = mulAddBase5(limbs, limbCount, superDigits[off + i]);
++            }
++            return limbsToBigInteger(limbs, limbCount);
++        }
++        // Split so the low part has power-of-two length; then (58^5)^loLen is a single
++        // chain of squares and the power cache stays O(log n) instead of O(n).
++        int loLen = Integer.highestOneBit(len >> 1);
++        if (loLen == 0) {
++            loLen = 1;
++        }
++        final int hiLen = len - loLen;
++        return convertSuperDigits(superDigits, off, hiLen, powCache).multiply(powBase5(loLen, powCache))
++                .add(convertSuperDigits(superDigits, off + hiLen, loLen, powCache));
++    }
++
++    /**
++     * {@code (58^5)^n}, memoized in {@code powCache}.
++     */
++    private static BigInteger powBase5(final int n, final BigInteger[] powCache) {
++        final BigInteger cached = powCache[n];
++        if (cached != null) {
++            return cached;
++        }
++        final BigInteger result;
++        if (n == 0) {
++            result = BigInteger.ONE;
++        } else if (n == 1) {
++            result = BIG_BASE_5;
++        } else if ((n & 1) == 0) {
++            result = powBase5(n >> 1, powCache).pow(2);
++        } else {
++            result = powBase5(n - 1, powCache).multiply(BIG_BASE_5);
++        }
++        powCache[n] = result;
++        return result;
++    }
++
++    private static BigInteger limbsToBigInteger(final int[] limbs, final int limbCount) {
++        final byte[] mag = limbsToBytes(limbs, limbCount, 0);
++        return mag.length == 0 ? BigInteger.ZERO : new BigInteger(1, mag);
++    }
++
++    private static byte[] bigIntegerToDecodedBytes(final BigInteger value, final int leadingZeros) {
++        if (value.signum() == 0) {
++            return new byte[leadingZeros];
++        }
++        final byte[] mag = value.toByteArray();
++        final int skip = mag[0] == 0 ? 1 : 0;
++        final byte[] out = new byte[leadingZeros + mag.length - skip];
++        System.arraycopy(mag, skip, out, leadingZeros, mag.length - skip);
++        return out;
++    }
++
++    /**
++     * Multiplies the little-endian 32-bit limb number by {@code 58^5} and adds {@code addend}.
++     *
++     * @return The updated limb count.
++     */
++    private static int mulAddBase5(final int[] limbs, final int limbCount, final int addend) {
++        long carry = addend;
++        int i = 0;
++        for (; i < limbCount; i++) {
++            carry += (limbs[i] & 0xFFFFFFFFL) * BASE_5;
++            limbs[i] = (int) carry;
++            carry >>>= 32;
++        }
++        if (carry != 0L) {
++            limbs[i] = (int) carry;
++            return i + 1;
++        }
++        return limbCount;
++    }
++
++    /**
++     * Converts a non-negative long to a big-endian byte array, prefixed with {@code leadingZeros} zero bytes.
++     */
++    private static byte[] longToDecodedBytes(final long value, final int leadingZeros) {
++        if (value == 0L) {
++            return new byte[leadingZeros];
++        }
++        final int decodedLen = 8 - (Long.numberOfLeadingZeros(value) >> 3);
++        final byte[] out = new byte[leadingZeros + decodedLen];
++        long v = value;
++        for (int i = out.length - 1; v != 0L; i--) {
++            out[i] = (byte) v;
++            v >>>= 8;
++        }
++        return out;
++    }
++
++    /**
++     * Converts little-endian 32-bit limbs to a big-endian byte array, prefixed with {@code leadingZeros} zero bytes.
++     */
++    private static byte[] limbsToBytes(final int[] limbs, final int limbCount, final int leadingZeros) {
++        if (limbCount == 0) {
++            return new byte[leadingZeros];
++        }
++        int last = limbCount - 1;
++        // Top limb is non-zero when limbCount is maintained correctly; still guard for zeros.
++        while (last > 0 && limbs[last] == 0) {
++            last--;
++        }
++        final int top = limbs[last];
++        if (last == 0 && top == 0) {
++            return new byte[leadingZeros];
++        }
++        final int topBytes = 4 - (Integer.numberOfLeadingZeros(top) >> 3);
++        final int decodedLen = last * 4 + topBytes;
++        final byte[] out = new byte[leadingZeros + decodedLen];
++        int pos = leadingZeros;
++        switch (topBytes) {
++        case 4:
++            out[pos++] = (byte) (top >>> 24);
++            // fall through
++        case 3:
++            out[pos++] = (byte) (top >>> 16);
++            // fall through
++        case 2:
++            out[pos++] = (byte) (top >>> 8);
++            // fall through
++        default:
++            out[pos++] = (byte) top;
++            break;
++        }
++        for (int j = last - 1; j >= 0; j--) {
++            final int v = limbs[j];
++            out[pos++] = (byte) (v >>> 24);
++            out[pos++] = (byte) (v >>> 16);
++            out[pos++] = (byte) (v >>> 8);
++            out[pos++] = (byte) v;
++        }
++        return out;
+     }
+ 
+     /**

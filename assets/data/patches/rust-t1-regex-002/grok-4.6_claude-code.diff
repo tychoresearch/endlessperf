@@ -1,0 +1,754 @@
+diff --git a/regex-syntax/src/ast/parse.rs b/regex-syntax/src/ast/parse.rs
+index bdaab72..525dfa7 100644
+--- a/regex-syntax/src/ast/parse.rs
++++ b/regex-syntax/src/ast/parse.rs
+@@ -148,6 +148,8 @@ impl ParserBuilder {
+     pub fn build(&self) -> Parser {
+         Parser {
+             pos: Cell::new(Position { offset: 0, line: 1, column: 1 }),
++            cur_offset: Cell::new(usize::MAX),
++            cur_char: Cell::new('\0'),
+             capture_index: Cell::new(0),
+             nest_limit: self.nest_limit,
+             octal: self.octal,
+@@ -249,6 +251,10 @@ impl ParserBuilder {
+ pub struct Parser {
+     /// The current position of the parser.
+     pos: Cell<Position>,
++    /// Cached scalar at `cur_offset`. `cur_offset == usize::MAX` means unset.
++    /// Avoids re-decoding UTF-8 on every `char()`/`bump()`/`span_char()` call.
++    cur_offset: Cell<usize>,
++    cur_char: Cell<char>,
+     /// The current capture index.
+     capture_index: Cell<u32>,
+     /// The maximum number of open parens/brackets allowed. If the parser
+@@ -381,6 +387,7 @@ impl Parser {
+         // These settings should be in line with the construction
+         // in `ParserBuilder::build`.
+         self.pos.set(Position { offset: 0, line: 1, column: 1 });
++        self.cur_offset.set(usize::MAX);
+         self.ignore_whitespace.set(self.initial_ignore_whitespace);
+         self.comments.borrow_mut().clear();
+         self.stack_group.borrow_mut().clear();
+@@ -420,6 +427,7 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+     /// Return the current line number of the parser.
+     ///
+     /// The line number starts at `1`.
++    #[allow(dead_code)]
+     fn line(&self) -> usize {
+         self.parser().pos.get().line
+     }
+@@ -427,6 +435,7 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+     /// Return the current column of the parser.
+     ///
+     /// The column number starts at `1` and is reset whenever a `\n` is seen.
++    #[allow(dead_code)]
+     fn column(&self) -> usize {
+         self.parser().pos.get().column
+     }
+@@ -474,7 +483,14 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+     ///
+     /// This panics if the current position does not point to a valid char.
+     fn char(&self) -> char {
+-        self.char_at(self.offset())
++        let off = self.offset();
++        if self.parser().cur_offset.get() == off {
++            return self.parser().cur_char.get();
++        }
++        let c = self.char_at(off);
++        self.parser().cur_offset.set(off);
++        self.parser().cur_char.set(c);
++        c
+     }
+ 
+     /// Return the character at the given position.
+@@ -495,15 +511,25 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+             return false;
+         }
+         let Position { mut offset, mut line, mut column } = self.pos();
+-        if self.char() == '\n' {
++        let c = self.char();
++        if c == '\n' {
+             line = line.checked_add(1).unwrap();
+             column = 1;
+         } else {
+             column = column.checked_add(1).unwrap();
+         }
+-        offset += self.char().len_utf8();
++        offset += c.len_utf8();
+         self.parser().pos.set(Position { offset, line, column });
+-        self.pattern()[self.offset()..].chars().next().is_some()
++        // The pattern is valid UTF-8, so a char-boundary offset strictly
++        // inside the pattern always has another scalar value.
++        if offset < self.pattern().len() {
++            let next = self.char_at(offset);
++            self.parser().cur_offset.set(offset);
++            self.parser().cur_char.set(next);
++            true
++        } else {
++            false
++        }
+     }
+ 
+     /// If the substring starting at the current position of the parser has
+@@ -640,16 +666,18 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+ 
+     /// Create a span that covers the current character.
+     fn span_char(&self) -> Span {
++        let pos = self.pos();
++        let c = self.char();
+         let mut next = Position {
+-            offset: self.offset().checked_add(self.char().len_utf8()).unwrap(),
+-            line: self.line(),
+-            column: self.column().checked_add(1).unwrap(),
++            offset: pos.offset.checked_add(c.len_utf8()).unwrap(),
++            line: pos.line,
++            column: pos.column.checked_add(1).unwrap(),
+         };
+-        if self.char() == '\n' {
++        if c == '\n' {
+             next.line += 1;
+             next.column = 1;
+         }
+-        Span::new(self.pos(), next)
++        Span::new(pos, next)
+     }
+ 
+     /// Parse and push a single alternation on to the parser's internal stack.
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..9d76ed0 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -32,7 +32,11 @@ use crate::unicode;
+ 
+ #[derive(Clone, Debug)]
+ pub struct IntervalSet<I> {
+-    /// A sorted set of non-overlapping ranges.
++    /// A sorted set of non-overlapping ranges. This is in canonical order if
++    /// and only if `canonical` is true. Callers that observe the set (via
++    /// `iter`, `intervals`, equality, etc.) must go through `canonicalize`
++    /// first when they have `&mut self`, and `&self` observers rely on the
++    /// set having been canonicalized by a prior mutating operation.
+     ranges: Vec<I>,
+     /// While not required at all for correctness, we keep track of whether an
+     /// interval set has been case folded or not. This helps us avoid doing
+@@ -51,16 +55,33 @@ pub struct IntervalSet<I> {
+     ///
+     /// Bottom line: this is a performance optimization.
+     folded: bool,
++    /// Whether `ranges` is currently in canonical order (sorted, with no
++    /// overlapping or adjacent intervals). Adding ranges via `push` (and
++    /// sometimes `union`) may invalidate this; `canonicalize` restores it.
++    ///
++    /// Delaying canonicalization is essential for performance: canonicalizing
++    /// after every `push` is quadratic in the number of ranges.
++    canonical: bool,
+ }
+ 
+ impl<I: Interval> Eq for IntervalSet<I> {}
+ 
+ // We implement PartialEq manually so that we don't consider the set's internal
+-// 'folded' property to be part of its identity. The 'folded' property is
+-// strictly an optimization.
++// 'folded'/'canonical' properties to be part of its identity. Those properties
++// are strictly optimizations.
+ impl<I: Interval> PartialEq for IntervalSet<I> {
+     fn eq(&self, other: &IntervalSet<I>) -> bool {
+-        self.ranges.eq(&other.ranges)
++        if self.canonical && other.canonical {
++            self.ranges.eq(&other.ranges)
++        } else {
++            // Equality is defined on the canonical form, so dirty sets with
++            // the same coverage but different range order still compare equal.
++            let mut a = self.clone();
++            let mut b = other.clone();
++            a.canonicalize();
++            b.canonicalize();
++            a.ranges.eq(&b.ranges)
++        }
+     }
+ }
+ 
+@@ -72,35 +93,76 @@ impl<I: Interval> IntervalSet<I> {
+     /// may overlap.
+     pub fn new<T: IntoIterator<Item = I>>(intervals: T) -> IntervalSet<I> {
+         let ranges: Vec<I> = intervals.into_iter().collect();
+-        // An empty set is case folded.
++        // An empty set is case folded and already canonical.
+         let folded = ranges.is_empty();
+-        let mut set = IntervalSet { ranges, folded };
++        let mut set = IntervalSet { ranges, folded, canonical: folded };
+         set.canonicalize();
+         set
+     }
+ 
+     /// Add a new interval to this set.
++    ///
++    /// This does **not** restore canonical form on every call. Callers that
++    /// observe the set (via `iter`/`intervals`) must invoke `canonicalize`
++    /// first. Public wrappers such as `ClassUnicode::push` do that; the HIR
++    /// translator batches many pushes and canonicalizes once.
++    #[inline]
+     pub fn push(&mut self, interval: I) {
+-        // TODO: This could be faster. e.g., Push the interval such that
+-        // it preserves canonicalization.
+-        self.ranges.push(interval);
+-        self.canonicalize();
+         // We don't know whether the new interval added here is considered
+         // case folded, so we conservatively assume that the entire set is
+         // no longer case folded if it was previously.
+         self.folded = false;
++        // Canonicalizing on every push is quadratic when a class is built
++        // from many ranges (the common lexer-generator case). Instead, we
++        // keep the set canonical in O(1) when the new interval can be
++        // appended or merged with the last one, and otherwise delay
++        // canonicalization until it is needed.
++        if self.canonical {
++            match self.ranges.last().copied() {
++                None => {
++                    self.ranges.push(interval);
++                    return;
++                }
++                Some(last) => {
++                    if let Some(union) = last.union(&interval) {
++                        if union.lower() == last.lower() {
++                            *self.ranges.last_mut().unwrap() = union;
++                            return;
++                        }
++                    } else if last.upper() < interval.lower() {
++                        // `union` is None, so the intervals are not
++                        // contiguous. Combined with `last` ending before
++                        // `interval` starts, the new range preserves order.
++                        self.ranges.push(interval);
++                        return;
++                    }
++                    self.canonical = false;
++                }
++            }
++        }
++        self.ranges.push(interval);
++    }
++
++    /// Reserve space for additional intervals.
++    pub fn reserve(&mut self, additional: usize) {
++        self.ranges.reserve(additional);
+     }
+ 
+     /// Return an iterator over all intervals in this set.
+     ///
+     /// The iterator yields intervals in ascending order.
++    ///
++    /// The set must be in canonical form. This is guaranteed after `new`
++    /// and after any set operation (`union`, `negate`, etc.), and after an
++    /// explicit `canonicalize`.
+     pub fn iter(&self) -> IntervalSetIter<'_, I> {
+         IntervalSetIter(self.ranges.iter())
+     }
+ 
+     /// Return an immutable slice of intervals in this set.
+     ///
+-    /// The sequence returned is in canonical ordering.
++    /// The sequence returned is in canonical ordering, provided the set has
++    /// been canonicalized (see `iter`).
+     pub fn intervals(&self) -> &[I] {
+         &self.ranges
+     }
+@@ -116,14 +178,17 @@ impl<I: Interval> IntervalSet<I> {
+         if self.folded {
+             return Ok(());
+         }
++        self.canonicalize();
+         let len = self.ranges.len();
+         for i in 0..len {
+             let range = self.ranges[i];
+             if let Err(err) = range.case_fold_simple(&mut self.ranges) {
++                self.canonical = false;
+                 self.canonicalize();
+                 return Err(err);
+             }
+         }
++        self.canonical = false;
+         self.canonicalize();
+         self.folded = true;
+         Ok(())
+@@ -131,26 +196,50 @@ impl<I: Interval> IntervalSet<I> {
+ 
+     /// Union this set with the given set, in place.
+     pub fn union(&mut self, other: &IntervalSet<I>) {
+-        if other.ranges.is_empty() || self.ranges == other.ranges {
++        if other.ranges.is_empty() {
+             return;
+         }
+-        // This could almost certainly be done more efficiently.
+-        self.ranges.extend(&other.ranges);
+-        self.canonicalize();
++        if self.ranges.is_empty() {
++            self.ranges.extend_from_slice(&other.ranges);
++            self.folded = other.folded;
++            self.canonical = other.canonical;
++            return;
++        }
++        if self.canonical && other.canonical {
++            if self.ranges == other.ranges {
++                return;
++            }
++            // Both sides are already sorted and non-overlapping, so we can
++            // merge them in a single O(n+m) pass instead of concatenating
++            // and sorting.
++            let mine = core::mem::take(&mut self.ranges);
++            self.ranges = union_two(&mine, &other.ranges);
++            self.folded = self.folded && other.folded;
++            return;
++        }
++        self.ranges.extend_from_slice(&other.ranges);
++        self.canonical = false;
+         self.folded = self.folded && other.folded;
+     }
+ 
+     /// Intersect this set with the given set, in place.
+     pub fn intersect(&mut self, other: &IntervalSet<I>) {
++        self.canonicalize();
+         if self.ranges.is_empty() {
+             return;
+         }
+         if other.ranges.is_empty() {
+             self.ranges.clear();
+-            // An empty set is case folded.
++            // An empty set is case folded and canonical.
+             self.folded = true;
++            self.canonical = true;
+             return;
+         }
++        if !other.canonical {
++            let mut other = other.clone();
++            other.canonicalize();
++            return self.intersect(&other);
++        }
+ 
+         // There should be a way to do this in-place with constant memory,
+         // but I couldn't figure out a simple way to do it. So just append
+@@ -179,13 +268,20 @@ impl<I: Interval> IntervalSet<I> {
+         }
+         self.ranges.drain(..drain_end);
+         self.folded = self.folded && other.folded;
++        self.canonical = true;
+     }
+ 
+     /// Subtract the given set from this set, in place.
+     pub fn difference(&mut self, other: &IntervalSet<I>) {
++        self.canonicalize();
+         if self.ranges.is_empty() || other.ranges.is_empty() {
+             return;
+         }
++        if !other.canonical {
++            let mut other = other.clone();
++            other.canonicalize();
++            return self.difference(&other);
++        }
+ 
+         // This algorithm is (to me) surprisingly complex. A search of the
+         // interwebs indicate that this is a potentially interesting problem.
+@@ -272,6 +368,7 @@ impl<I: Interval> IntervalSet<I> {
+         }
+         self.ranges.drain(..drain_end);
+         self.folded = self.folded && other.folded;
++        self.canonical = true;
+     }
+ 
+     /// Compute the symmetric difference of the two sets, in place.
+@@ -294,11 +391,13 @@ impl<I: Interval> IntervalSet<I> {
+     /// For all `x` where `x` is any element, if `x` was in this set, then it
+     /// will not be in this set after negation.
+     pub fn negate(&mut self) {
++        self.canonicalize();
+         if self.ranges.is_empty() {
+             let (min, max) = (I::Bound::min_value(), I::Bound::max_value());
+             self.ranges.push(I::create(min, max));
+             // The set containing everything must case folded.
+             self.folded = true;
++            self.canonical = true;
+             return;
+         }
+ 
+@@ -324,6 +423,7 @@ impl<I: Interval> IntervalSet<I> {
+             self.ranges.push(I::create(lower, I::Bound::max_value()));
+         }
+         self.ranges.drain(..drain_end);
++        self.canonical = true;
+         // We don't need to update whether this set is folded or not, because
+         // it is conservatively preserved through negation. Namely, if a set
+         // is not folded, then it is possible that its negation is folded, for
+@@ -340,34 +440,41 @@ impl<I: Interval> IntervalSet<I> {
+     }
+ 
+     /// Converts this set into a canonical ordering.
+-    fn canonicalize(&mut self) {
+-        if self.is_canonical() {
++    ///
++    /// After this returns, `ranges` is sorted and contains no overlapping or
++    /// adjacent intervals. This is idempotent and cheap when the set is
++    /// already canonical.
++    pub fn canonicalize(&mut self) {
++        if self.canonical {
+             return;
+         }
+-        self.ranges.sort();
+-        assert!(!self.ranges.is_empty());
+-
+-        // Is there a way to do this in-place with constant memory? I couldn't
+-        // figure out a way to do it. So just append the canonicalization to
+-        // the end of this range, and then drain it before we're done.
+-        let drain_end = self.ranges.len();
+-        for oldi in 0..drain_end {
+-            // If we've added at least one new range, then check if we can
+-            // merge this range in the previously added range.
+-            if self.ranges.len() > drain_end {
+-                let (last, rest) = self.ranges.split_last_mut().unwrap();
+-                if let Some(union) = last.union(&rest[oldi]) {
+-                    *last = union;
+-                    continue;
+-                }
++        if self.ranges.len() <= 1 {
++            self.canonical = true;
++            return;
++        }
++        // When the flag is false the set is almost never already canonical
++        // (pushes/unions that preserve order keep the flag true). Skip the
++        // linear `is_canonical` scan and just sort+merge.
++        self.ranges.sort_unstable();
++        // In-place merge of overlapping/adjacent ranges. `w` is the index of
++        // the last kept range; every subsequent range is either merged into
++        // it or copied to `w+1`.
++        let mut w = 0;
++        for r in 1..self.ranges.len() {
++            if let Some(union) = self.ranges[w].union(&self.ranges[r]) {
++                self.ranges[w] = union;
++            } else {
++                w += 1;
++                self.ranges[w] = self.ranges[r];
+             }
+-            let range = self.ranges[oldi];
+-            self.ranges.push(range);
+         }
+-        self.ranges.drain(..drain_end);
++        self.ranges.truncate(w + 1);
++        self.canonical = true;
++        debug_assert!(self.is_canonical());
+     }
+ 
+     /// Returns true if and only if this class is in a canonical ordering.
++    #[allow(dead_code)]
+     fn is_canonical(&self) -> bool {
+         for pair in self.ranges.windows(2) {
+             if pair[0] >= pair[1] {
+@@ -381,6 +488,35 @@ impl<I: Interval> IntervalSet<I> {
+     }
+ }
+ 
++/// Union two canonical interval lists in linear time.
++///
++/// Both `a` and `b` must be in canonical order. The result is also canonical.
++fn union_two<I: Interval>(a: &[I], b: &[I]) -> Vec<I> {
++    let mut result: Vec<I> = Vec::with_capacity(a.len() + b.len());
++    let mut i = 0;
++    let mut j = 0;
++    while i < a.len() || j < b.len() {
++        let next = if j == b.len() || (i < a.len() && a[i].lower() <= b[j].lower())
++        {
++            let r = a[i];
++            i += 1;
++            r
++        } else {
++            let r = b[j];
++            j += 1;
++            r
++        };
++        if let Some(last) = result.last_mut() {
++            if let Some(u) = last.union(&next) {
++                *last = u;
++                continue;
++            }
++        }
++        result.push(next);
++    }
++    result
++}
++
+ /// An iterator over intervals.
+ #[derive(Debug)]
+ pub struct IntervalSetIter<'a, I>(slice::Iter<'a, I>);
+diff --git a/regex-syntax/src/hir/mod.rs b/regex-syntax/src/hir/mod.rs
+index 6d57fe3..28dd900 100644
+--- a/regex-syntax/src/hir/mod.rs
++++ b/regex-syntax/src/hir/mod.rs
+@@ -356,7 +356,8 @@ impl Hir {
+     /// Note that an empty class is permitted. An empty class is equivalent to
+     /// `Hir::fail()`.
+     #[inline]
+-    pub fn class(class: Class) -> Hir {
++    pub fn class(mut class: Class) -> Hir {
++        class.canonicalize();
+         if class.is_empty() {
+             return Hir::fail();
+         } else if let Some(bytes) = class.literal() {
+@@ -836,6 +837,14 @@ pub enum Class {
+ }
+ 
+ impl Class {
++    /// Canonicalize the ranges in this class, in place.
++    fn canonicalize(&mut self) {
++        match *self {
++            Class::Unicode(ref mut x) => x.canonicalize(),
++            Class::Bytes(ref mut x) => x.canonicalize(),
++        }
++    }
++
+     /// Apply Unicode simple case folding to this character class, in place.
+     /// The character class will be expanded to include all simple case folded
+     /// character variants.
+@@ -1074,8 +1083,32 @@ impl ClassUnicode {
+     }
+ 
+     /// Add a new range to this set.
++    ///
++    /// The class is restored to canonical form (sorted, non-overlapping,
++    /// non-adjacent ranges) before this method returns.
+     pub fn push(&mut self, range: ClassUnicodeRange) {
+         self.set.push(range);
++        self.set.canonicalize();
++    }
++
++    /// Add a new range without restoring canonical form.
++    ///
++    /// Used by HIR translation to assemble large classes in linear time.
++    /// Callers must `canonicalize` before observing the class.
++    pub(crate) fn push_unnormalized(&mut self, range: ClassUnicodeRange) {
++        self.set.push(range);
++    }
++
++    /// Convert this class into canonical form: sorted, non-overlapping,
++    /// non-adjacent ranges. This is called automatically by set operations
++    /// and by [`Hir::class`].
++    pub(crate) fn canonicalize(&mut self) {
++        self.set.canonicalize();
++    }
++
++    /// Reserve space for additional ranges.
++    pub(crate) fn reserve(&mut self, additional: usize) {
++        self.set.reserve(additional);
+     }
+ 
+     /// Return an iterator over all ranges in this class.
+@@ -1373,8 +1406,32 @@ impl ClassBytes {
+     }
+ 
+     /// Add a new range to this set.
++    ///
++    /// The class is restored to canonical form (sorted, non-overlapping,
++    /// non-adjacent ranges) before this method returns.
+     pub fn push(&mut self, range: ClassBytesRange) {
+         self.set.push(range);
++        self.set.canonicalize();
++    }
++
++    /// Add a new range without restoring canonical form.
++    ///
++    /// Used by HIR translation to assemble large classes in linear time.
++    /// Callers must `canonicalize` before observing the class.
++    pub(crate) fn push_unnormalized(&mut self, range: ClassBytesRange) {
++        self.set.push(range);
++    }
++
++    /// Convert this class into canonical form: sorted, non-overlapping,
++    /// non-adjacent ranges. This is called automatically by set operations
++    /// and by [`Hir::class`].
++    pub(crate) fn canonicalize(&mut self) {
++        self.set.canonicalize();
++    }
++
++    /// Reserve space for additional ranges.
++    pub(crate) fn reserve(&mut self, additional: usize) {
++        self.set.reserve(additional);
+     }
+ 
+     /// Return an iterator over all ranges in this class.
+diff --git a/regex-syntax/src/hir/translate.rs b/regex-syntax/src/hir/translate.rs
+index 91a5e17..97177de 100644
+--- a/regex-syntax/src/hir/translate.rs
++++ b/regex-syntax/src/hir/translate.rs
+@@ -15,6 +15,15 @@ use crate::{
+ 
+ type Result<T> = core::result::Result<T, Error>;
+ 
++/// Best-effort count of items in a class set, used to reserve capacity.
++fn class_set_len(kind: &ast::ClassSet) -> usize {
++    match *kind {
++        ast::ClassSet::Item(ast::ClassSetItem::Union(ref u)) => u.items.len(),
++        ast::ClassSet::Item(_) => 1,
++        ast::ClassSet::BinaryOp(_) => 0,
++    }
++}
++
+ /// A builder for constructing an AST->HIR translator.
+ #[derive(Clone, Debug)]
+ pub struct TranslatorBuilder {
+@@ -333,12 +342,14 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+ 
+     fn visit_pre(&mut self, ast: &Ast) -> Result<()> {
+         match *ast {
+-            Ast::ClassBracketed(_) => {
++            Ast::ClassBracketed(ref c) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let mut cls = hir::ClassUnicode::empty();
++                    cls.reserve(class_set_len(&c.kind));
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let mut cls = hir::ClassBytes::empty();
++                    cls.reserve(class_set_len(&c.kind));
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -475,12 +486,14 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         ast: &ast::ClassSetItem,
+     ) -> Result<()> {
+         match *ast {
+-            ast::ClassSetItem::Bracketed(_) => {
++            ast::ClassSetItem::Bracketed(ref c) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let mut cls = hir::ClassUnicode::empty();
++                    cls.reserve(class_set_len(&c.kind));
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let mut cls = hir::ClassBytes::empty();
++                    cls.reserve(class_set_len(&c.kind));
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -499,59 +512,51 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             ast::ClassSetItem::Empty(_) => {}
+             ast::ClassSetItem::Literal(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.push(hir::ClassUnicodeRange::new(x.c, x.c));
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.with_class_unicode(|cls| {
++                        cls.push_unnormalized(hir::ClassUnicodeRange::new(x.c, x.c));
++                    });
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+                     let byte = self.class_literal_byte(x)?;
+-                    cls.push(hir::ClassBytesRange::new(byte, byte));
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.with_class_bytes(|cls| {
++                        cls.push_unnormalized(hir::ClassBytesRange::new(byte, byte));
++                    });
+                 }
+             }
+             ast::ClassSetItem::Range(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.push(hir::ClassUnicodeRange::new(x.start.c, x.end.c));
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.with_class_unicode(|cls| {
++                        cls.push_unnormalized(hir::ClassUnicodeRange::new(
++                            x.start.c, x.end.c,
++                        ));
++                    });
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+                     let start = self.class_literal_byte(&x.start)?;
+                     let end = self.class_literal_byte(&x.end)?;
+-                    cls.push(hir::ClassBytesRange::new(start, end));
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.with_class_bytes(|cls| {
++                        cls.push_unnormalized(hir::ClassBytesRange::new(start, end));
++                    });
+                 }
+             }
+             ast::ClassSetItem::Ascii(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_ascii_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.with_class_unicode(|cls| cls.union(&xcls));
+                 } else {
+                     let xcls = self.hir_ascii_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.with_class_bytes(|cls| cls.union(&xcls));
+                 }
+             }
+             ast::ClassSetItem::Unicode(ref x) => {
+                 let xcls = self.hir_unicode_class(x)?;
+-                let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                cls.union(&xcls);
+-                self.push(HirFrame::ClassUnicode(cls));
++                self.with_class_unicode(|cls| cls.union(&xcls));
+             }
+             ast::ClassSetItem::Perl(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_perl_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.with_class_unicode(|cls| cls.union(&xcls));
+                 } else {
+                     let xcls = self.hir_perl_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.with_class_bytes(|cls| cls.union(&xcls));
+                 }
+             }
+             ast::ClassSetItem::Bracketed(ref ast) => {
+@@ -692,6 +697,28 @@ impl<'t, 'p> TranslatorI<'t, 'p> {
+         self.trans().stack.borrow_mut().push(frame);
+     }
+ 
++    /// Mutate the Unicode class currently on top of the stack in place.
++    fn with_class_unicode<F, T>(&self, f: F) -> T
++    where
++        F: FnOnce(&mut hir::ClassUnicode) -> T,
++    {
++        match self.trans().stack.borrow_mut().last_mut() {
++            Some(HirFrame::ClassUnicode(cls)) => f(cls),
++            _ => panic!("expected Unicode class frame"),
++        }
++    }
++
++    /// Mutate the byte class currently on top of the stack in place.
++    fn with_class_bytes<F, T>(&self, f: F) -> T
++    where
++        F: FnOnce(&mut hir::ClassBytes) -> T,
++    {
++        match self.trans().stack.borrow_mut().last_mut() {
++            Some(HirFrame::ClassBytes(cls)) => f(cls),
++            _ => panic!("expected byte class frame"),
++        }
++    }
++
+     /// Push the given literal char on to the call stack.
+     ///
+     /// If the top-most element of the stack is a literal, then the char
+@@ -1169,6 +1196,7 @@ impl<'t, 'p> TranslatorI<'t, 'p> {
+         if negated {
+             class.negate();
+         }
++        class.canonicalize();
+         Ok(())
+     }
+ 
+@@ -1188,6 +1216,7 @@ impl<'t, 'p> TranslatorI<'t, 'p> {
+         if negated {
+             class.negate();
+         }
++        class.canonicalize();
+         if self.trans().utf8 && !class.is_ascii() {
+             return Err(self.error(span.clone(), ErrorKind::InvalidUtf8));
+         }

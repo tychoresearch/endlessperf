@@ -1,0 +1,199 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..efd8ff2 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -368,6 +368,58 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  */
+ @OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
++    if (tryReadLineFromHead(out)) return true
++    return readUTF8LineToSuspend(out, max)
++}
++
++/**
++ * Reads a line without suspending if it is completely available in the head segment of the read buffer,
++ * along with its line delimiter (and the byte after a CR).
++ *
++ * @return `true` if a line was read, `false` if nothing was consumed.
++ */
++@OptIn(InternalAPI::class, InternalIoApi::class, UnsafeIoApi::class)
++private fun ByteReadChannel.tryReadLineFromHead(out: Appendable): Boolean {
++    if (closedCause != null) return false
++    val buffer = readBuffer.buffer
++    if (buffer.exhausted()) return false
++
++    // Length of a non-ASCII line found in the head segment, decoded below with the regular UTF-8 decoder
++    var length = -1
++    var delimiterLength = 0
++    UnsafeBufferOperations.readFromHead(buffer) { bytes, start, end ->
++        var index = start
++        var bits = 0
++        while (index < end) {
++            val byte = bytes[index]
++            if (byte == LF || byte == CR) break
++            bits = bits or byte.toInt()
++            index++
++        }
++
++        // No delimiter, or a CR which may be followed by LF in the next segment
++        if (index == end || (bytes[index] == CR && index + 1 == end)) return@readFromHead 0
++
++        delimiterLength = if (bytes[index] == CR && bytes[index + 1] == LF) 2 else 1
++        if (bits < 0) {
++            length = index - start
++            return@readFromHead 0
++        }
++
++        out.append(bytes.decodeToString(start, index))
++        index + delimiterLength - start
++    }
++
++    if (length >= 0) {
++        out.append(buffer.readString(length.toLong()))
++        buffer.skip(delimiterLength.toLong())
++    }
++
++    return delimiterLength > 0
++}
++
++@OptIn(InternalAPI::class, InternalIoApi::class)
++private suspend fun ByteReadChannel.readUTF8LineToSuspend(out: Appendable, max: Int): Boolean {
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return false
+ 
+@@ -375,18 +427,25 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+     while (!isClosedForRead) {
+         awaitContent()
+ 
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++        val source = readBuffer
++        val index = source.indexOfLineDelimiter()
+ 
+         // No new line separator
+-        if (cr == -1L && lf == -1L) {
++        if (index == -1L) {
++            val available = source.buffer.size
++            val incomplete = source.buffer.incompleteUtf8Suffix()
++            if (incomplete == available && incomplete > 0) {
++                // Only the beginning of a multibyte character is available: wait for the rest of it
++                if (awaitContent(incomplete.toInt() + 1)) continue
++            }
++            val count = if (incomplete in 1 until available) available - incomplete else available
++
+             if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
++                out.append(source.readString(count))
+             } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
+-                consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++                val limited = minOf((max - consumed).toLong(), count).toInt()
++                consumed += limited
++                out.append(source.readString(limited.toLong()))
+ 
+                 if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
+             }
+@@ -394,41 +453,75 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+             continue
+         }
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
+-        }
++        out.append(source.readString(index))
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++        if (source.readByte() == LF) return true
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
+-            }
+-
+-            return true
++        // Check if LF follows CR after awaiting
++        if (readBuffer.exhausted()) awaitContent()
++        val rest = readBuffer
++        if (!rest.exhausted() && rest.buffer[0] == LF) {
++            rest.discard(1)
+         }
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
+-        }
++        return true
+     }
+ 
+     return true
+ }
+ 
++private const val CR: Byte = '\r'.code.toByte()
++private const val LF: Byte = '\n'.code.toByte()
++private const val LINE_SCAN_INITIAL_WINDOW: Long = 256
++private const val LINE_SCAN_MAX_WINDOW: Long = 64 * 1024
++
++/**
++ * Returns the index of the first CR or LF byte in this source, or -1 if there is none.
++ * The source is scanned in growing windows, so finding a short line does not require looking through
++ * everything that is buffered after it.
++ */
++@OptIn(InternalIoApi::class)
++private fun Source.indexOfLineDelimiter(): Long {
++    var from = 0L
++    var window = LINE_SCAN_INITIAL_WINDOW
++    while (true) {
++        val to = from + window
++        val lf = indexOf(LF, from, to)
++        val cr = indexOf(CR, from, if (lf == -1L) to else lf)
++        if (cr != -1L) return cr
++        if (lf != -1L) return lf
++        if (!request(to)) return -1L
++
++        from = to
++        if (window < LINE_SCAN_MAX_WINDOW) window *= 2
++    }
++}
++
++/**
++ * Returns the number of trailing bytes of this buffer that form an incomplete UTF-8 sequence.
++ */
++private fun Buffer.incompleteUtf8Suffix(): Long {
++    val size = size
++    var index = size - 1
++    val limit = maxOf(0L, size - 4)
++    while (index >= limit) {
++        val byte = this[index].toInt() and 0xff
++        if (byte and 0xc0 != 0x80) {
++            val length = when {
++                byte < 0x80 -> 1
++                byte and 0xe0 == 0xc0 -> 2
++                byte and 0xf0 == 0xe0 -> 3
++                byte and 0xf8 == 0xf0 -> 4
++                else -> return 0L
++            }
++            val present = size - index
++            return if (present < length) present else 0L
++        }
++        index--
++    }
++    return 0L
++}
++
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend inline fun ByteReadChannel.read(crossinline block: suspend (ByteArray, Int, Int) -> Int): Int {
+     if (isClosedForRead) return -1

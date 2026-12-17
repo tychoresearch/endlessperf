@@ -1,0 +1,196 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..aebd560 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -28,7 +28,7 @@ import java.util.function.BiConsumer;
+  * commonly used in Bitcoin and other blockchain systems.
+  * </p>
+  * <p>
+- * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted using BigInteger arithmetic. This is
++ * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted. This is
+  * necessary because Base58 encoding/decoding requires access to the complete data to properly handle leading zeros.
+  * </p>
+  * <p>
+@@ -89,6 +89,9 @@ public class Base58 extends BaseNCodec {
+         }
+     }
+     private static final BigInteger BASE = BigInteger.valueOf(58);
++    private static final long BASE_58_TO_5 = 656356768L;
++    private static final int LARGE_INPUT_THRESHOLD = 2048;
++    private static final int LARGE_INPUT_LEAF_SIZE = 1024;
+ 
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+@@ -201,26 +204,32 @@ public class Base58 extends BaseNCodec {
+         }
+         if (length < 0) {
+             context.eof = true;
+-            final byte[] accumulate = context.buffer = context.buffer != null ? context.buffer : EMPTY_BYTE_ARRAY;
++            final byte[] accumulate = context.buffer = context.buffer == null ? EMPTY_BYTE_ARRAY
++                    : context.buffer.length == context.ibitWorkArea ? context.buffer : Arrays.copyOf(context.buffer, context.ibitWorkArea);
+             if (accumulate.length > 0) {
+                 consumer.accept(accumulate, context);
+             }
+             return;
+         }
+-        final byte[] accumulate = context.buffer = context.buffer != null ? context.buffer : EMPTY_BYTE_ARRAY;
+-        final byte[] newAccumulated = new byte[accumulate.length + length];
+-        if (accumulate.length > 0) {
+-            System.arraycopy(accumulate, 0, newAccumulated, 0, accumulate.length);
++        // Keep the accumulated length separate from capacity, so small stream writes do not copy all previous input.
++        final int size = context.ibitWorkArea + length;
++        if (size < 0) {
++            throw new NegativeArraySizeException();
+         }
+-        System.arraycopy(array, offset, newAccumulated, accumulate.length, length);
+-        context.buffer = newAccumulated;
++        if (context.buffer == null) {
++            context.buffer = new byte[size];
++        } else if (size > context.buffer.length) {
++            final int grown = context.buffer.length + (context.buffer.length >>> 1) + 1;
++            context.buffer = Arrays.copyOf(context.buffer, grown > size ? grown : size);
++        }
++        System.arraycopy(array, offset, context.buffer, context.ibitWorkArea, length);
++        context.ibitWorkArea = size;
+     }
+ 
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * Leading characters that match the first Base58 alphabet entry represent leading zero bytes in the binary data.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+@@ -228,31 +237,116 @@ public class Base58 extends BaseNCodec {
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+     private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
+         int leadingZeros = 0;
+         final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        while (leadingZeros < base58.length && (base58[leadingZeros] & 0xff) == zero) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
++
++        // Validate from right to left, as in the original conversion, and reuse the input buffer for digits.
+         for (int i = base58.length - 1; i >= leadingZeros; i--) {
+             final int b = base58[i] & 0xff;
+             final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+             if (digit < 0) {
+                 throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
++            base58[i] = (byte) digit;
++        }
++
++        if (base58.length - leadingZeros > LARGE_INPUT_THRESHOLD) {
++            final byte[] magnitude = decodeLarge(base58, leadingZeros);
++            final int resultLength = leadingZeros + magnitude.length;
++            final byte[] buffer = ensureBufferSize(resultLength, context);
++            Arrays.fill(buffer, context.pos, context.pos + leadingZeros, (byte) 0);
++            System.arraycopy(magnitude, 0, buffer, context.pos + leadingZeros, magnitude.length);
++            context.pos += resultLength;
++            return;
++        }
++
++        final int[] words = decodeWords(base58, leadingZeros, base58.length);
++        int wordCount = words.length;
++        while (wordCount > 0 && words[wordCount - 1] == 0) {
++            wordCount--;
++        }
++        int byteCount = wordCount * 4;
++        if (wordCount != 0) {
++            byteCount -= Integer.numberOfLeadingZeros(words[wordCount - 1]) / 8;
++        }
++        final int resultLength = leadingZeros + byteCount;
++        final byte[] buffer = ensureBufferSize(resultLength, context);
++        Arrays.fill(buffer, context.pos, context.pos + leadingZeros, (byte) 0);
++        writeWords(words, wordCount, buffer, context.pos + resultLength, byteCount);
++        context.pos += resultLength;
++    }
++
++    /** Converts a range of numeric base-58 digits into little-endian unsigned words. */
++    private static int[] decodeWords(final byte[] digits, final int start, final int end) {
++        // Five base-58 digits fit in a signed int. The product of 58^5 and an unsigned
++        // 32-bit word (plus carry) fits in a long. Words are stored least significant first.
++        final int[] words = new int[(end - start) / 5 + 1];
++        int wordCount = 0;
++        int index = start;
++        int groupLength = (end - start) % 5;
++        if (groupLength == 0) {
++            groupLength = 5;
++        }
++        while (index < end) {
++            int group = 0;
++            for (int groupEnd = index + groupLength; index < groupEnd; index++) {
++                group = group * 58 + digits[index];
++            }
++            long carry = group;
++            for (int i = 0; i < wordCount; i++) {
++                carry += (words[i] & 0xffffffffL) * BASE_58_TO_5;
++                words[i] = (int) carry;
++                carry >>>= 32;
++            }
++            if (carry != 0) {
++                words[wordCount++] = (int) carry;
++            }
++            groupLength = 5;
++        }
++        return words;
++    }
++
++    /** Writes the least significant byte first, starting at the end of the output range. */
++    private static void writeWords(final int[] words, final int wordCount, final byte[] buffer, final int end, final int byteCount) {
++        int out = end;
++        for (int i = 0; i < wordCount; i++) {
++            int word = words[i];
++            final int bytes = Math.min(4, byteCount - i * 4);
++            for (int j = 0; j < bytes; j++) {
++                buffer[--out] = (byte) word;
++                word >>>= 8;
++            }
++        }
++    }
++
++    /** Uses balanced multiplication for large inputs, avoiding quadratic digit-by-digit conversion. */
++    private static byte[] decodeLarge(final byte[] digits, final int start) {
++        final int groups = (digits.length - start - 1) / 5;
++        final BigInteger[] powers = new BigInteger[32 - Integer.numberOfLeadingZeros(groups)];
++        powers[0] = BigInteger.valueOf(BASE_58_TO_5);
++        for (int i = 1; i < powers.length; i++) {
++            powers[i] = powers[i - 1].multiply(powers[i - 1]);
++        }
++        return toUnsignedBytes(decodeLarge(digits, start, digits.length, powers));
++    }
++
++    private static BigInteger decodeLarge(final byte[] digits, final int start, final int end, final BigInteger[] powers) {
++        if (end - start <= LARGE_INPUT_LEAF_SIZE) {
++            final int[] words = decodeWords(digits, start, end);
++            final byte[] bytes = new byte[words.length * 4];
++            writeWords(words, words.length, bytes, bytes.length, bytes.length);
++            return new BigInteger(1, bytes);
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++        // The right side has a power-of-two number of five-digit groups, allowing the powers to be reused within this conversion.
++        final int groups = (end - start - 1) / 5;
++        final int powerIndex = 31 - Integer.numberOfLeadingZeros(groups);
++        final int split = end - (1 << powerIndex) * 5;
++        final BigInteger left = decodeLarge(digits, start, split, powers);
++        final BigInteger right = decodeLarge(digits, split, end, powers);
++        return left.multiply(powers[powerIndex]).add(right);
+     }
+ 
+     /**

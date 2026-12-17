@@ -1,0 +1,194 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..143dd17 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -5,6 +5,7 @@
+ package kotlinx.serialization.json.io.internal
+ 
+ import kotlinx.io.*
++import kotlinx.io.unsafe.UnsafeBufferOperations
+ import kotlinx.serialization.json.internal.*
+ 
+ private const val QUOTE_CODE = '"'.code
+@@ -34,7 +35,80 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++    private var bufferedChar: Char? = null
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var offset = bufferOffset
++        val limit = bufferOffset + count
++        bufferedChar?.let {
++            buffer[offset++] = it
++            bufferedChar = null
++        }
++        while (offset < limit && !source.exhausted()) {
++            offset += readUtf8(buffer, offset, limit - offset)
++            if (offset == limit || source.exhausted()) break
++
++            // Keep kotlinx-io's handling of malformed and incomplete UTF-8 sequences.
++            val codePoint = source.readCodePointValue()
++            if (codePoint <= Char.MAX_VALUE.code) {
++                buffer[offset++] = codePoint.toChar()
++            } else {
++                buffer[offset++] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++                val low = ((codePoint and 0x3ff) + 0xdc00).toChar()
++                if (offset < limit) buffer[offset++] = low else bufferedChar = low
++            }
++        }
++        return if (offset > bufferOffset) offset - bufferOffset else -1
++    }
++
++    // Decode complete, valid sequences in place. Leave malformed or split sequences to the source reader.
++    @OptIn(UnsafeIoApi::class, InternalIoApi::class)
++    private fun readUtf8(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var offset = bufferOffset
++        val limit = bufferOffset + count
++        UnsafeBufferOperations.readFromHead(source.buffer) { data, start, end ->
++            var i = start
++            while (i < end && offset < limit) {
++                val b0 = data[i].toInt()
++                if (b0 >= 0) {
++                    val asciiLimit = minOf(end, i + limit - offset)
++                    do {
++                        buffer[offset++] = data[i++].toInt().toChar()
++                    } while (i < asciiLimit && data[i] >= 0)
++                } else if (b0 in -62..-33) {
++                    if (i + 1 >= end) break
++                    val b1 = data[i + 1].toInt()
++                    if (b1 and 0xc0 != 0x80) break
++                    buffer[offset++] = (((b0 and 0x1f) shl 6) or (b1 and 0x3f)).toChar()
++                    i += 2
++                } else if (b0 in -32..-17) {
++                    if (i + 2 >= end) break
++                    val b1 = data[i + 1].toInt()
++                    val b2 = data[i + 2].toInt()
++                    val codePoint = ((b0 and 0x0f) shl 12) or ((b1 and 0x3f) shl 6) or (b2 and 0x3f)
++                    if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 ||
++                        codePoint < 0x800 || codePoint in 0xd800..0xdfff) break
++                    buffer[offset++] = codePoint.toChar()
++                    i += 3
++                } else if (b0 in -16..-12) {
++                    if (i + 3 >= end || limit - offset < 2) break
++                    val b1 = data[i + 1].toInt()
++                    val b2 = data[i + 2].toInt()
++                    val b3 = data[i + 3].toInt()
++                    val codePoint = ((b0 and 7) shl 18) or ((b1 and 0x3f) shl 12) or
++                        ((b2 and 0x3f) shl 6) or (b3 and 0x3f)
++                    if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 || b3 and 0xc0 != 0x80 ||
++                        codePoint !in 0x10000..0x10ffff) break
++                    buffer[offset++] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++                    buffer[offset++] = ((codePoint and 0x3ff) + 0xdc00).toChar()
++                    i += 4
++                } else {
++                    break
++                }
++            }
++            i - start
++        }
++        return offset - bufferOffset
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..3d53e65 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,8 +33,90 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
+-internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readUtf8CodePoint()
++internal class OkioSerialReader(private val source: BufferedSource) : InternalJsonReader {
++    private val cursor = Buffer.UnsafeCursor()
++    private var bufferedChar: Char? = null
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var offset = bufferOffset
++        val limit = bufferOffset + count
++        bufferedChar?.let {
++            buffer[offset++] = it
++            bufferedChar = null
++        }
++        while (offset < limit && !source.exhausted()) {
++            offset += readUtf8(buffer, offset, limit - offset)
++            if (offset == limit || source.exhausted()) break
++
++            // Keep okio's handling of malformed and incomplete UTF-8 sequences.
++            val codePoint = source.readUtf8CodePoint()
++            if (codePoint <= Char.MAX_VALUE.code) {
++                buffer[offset++] = codePoint.toChar()
++            } else {
++                buffer[offset++] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++                val low = ((codePoint and 0x3ff) + 0xdc00).toChar()
++                if (offset < limit) buffer[offset++] = low else bufferedChar = low
++            }
++        }
++        return if (offset > bufferOffset) offset - bufferOffset else -1
++    }
++
++    // Decode complete, valid sequences in place. Leave malformed or split sequences to the source reader.
++    private fun readUtf8(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var offset = bufferOffset
++        val limit = bufferOffset + count
++        source.buffer.readUnsafe(cursor)
++        val consumed: Int
++        try {
++            cursor.seek(0)
++            val data = cursor.data!!
++            val start = cursor.start
++            val end = cursor.end
++            var i = start
++            while (i < end && offset < limit) {
++                val b0 = data[i].toInt()
++                if (b0 >= 0) {
++                    val asciiLimit = minOf(end, i + limit - offset)
++                    do {
++                        buffer[offset++] = data[i++].toInt().toChar()
++                    } while (i < asciiLimit && data[i] >= 0)
++                } else if (b0 in -62..-33) {
++                    if (i + 1 >= end) break
++                    val b1 = data[i + 1].toInt()
++                    if (b1 and 0xc0 != 0x80) break
++                    buffer[offset++] = (((b0 and 0x1f) shl 6) or (b1 and 0x3f)).toChar()
++                    i += 2
++                } else if (b0 in -32..-17) {
++                    if (i + 2 >= end) break
++                    val b1 = data[i + 1].toInt()
++                    val b2 = data[i + 2].toInt()
++                    val codePoint = ((b0 and 0x0f) shl 12) or ((b1 and 0x3f) shl 6) or (b2 and 0x3f)
++                    if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 ||
++                        codePoint < 0x800 || codePoint in 0xd800..0xdfff) break
++                    buffer[offset++] = codePoint.toChar()
++                    i += 3
++                } else if (b0 in -16..-12) {
++                    if (i + 3 >= end || limit - offset < 2) break
++                    val b1 = data[i + 1].toInt()
++                    val b2 = data[i + 2].toInt()
++                    val b3 = data[i + 3].toInt()
++                    val codePoint = ((b0 and 7) shl 18) or ((b1 and 0x3f) shl 12) or
++                        ((b2 and 0x3f) shl 6) or (b3 and 0x3f)
++                    if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 || b3 and 0xc0 != 0x80 ||
++                        codePoint !in 0x10000..0x10ffff) break
++                    buffer[offset++] = ((codePoint ushr 10) + (0xd800 - (0x10000 ushr 10))).toChar()
++                    buffer[offset++] = ((codePoint and 0x3ff) + 0xdc00).toChar()
++                    i += 4
++                } else {
++                    break
++                }
++            }
++            consumed = i - start
++        } finally {
++            cursor.close()
++        }
++        source.skip(consumed.toLong())
++        return offset - bufferOffset
++    }
+ }
+ 

@@ -1,0 +1,1207 @@
+diff --git a/common/hugio/hasBytesWriter.go b/common/hugio/hasBytesWriter.go
+index 5148c82..ef89189 100644
+--- a/common/hugio/hasBytesWriter.go
++++ b/common/hugio/hasBytesWriter.go
+@@ -29,29 +29,63 @@ type HasBytesWriter struct {
+ }
+ 
+ func (h *HasBytesWriter) Write(p []byte) (n int, err error) {
+-	if h.done {
+-		return len(p), nil
++	n = len(p)
++	if h.done || n == 0 {
++		return n, nil
+ 	}
+-
+-	if len(h.buff) == 0 {
+-		h.buff = make([]byte, len(h.Pattern)*2)
++	pat := h.Pattern
++	if len(pat) == 0 {
++		// bytes.Contains reports an empty pattern as present.
++		h.Match = true
++		h.done = true
++		return n, nil
+ 	}
+ 
+-	for i := range p {
+-		h.buff[h.i] = p[i]
+-		h.i++
+-		if h.i == len(h.buff) {
+-			// Shift left.
+-			copy(h.buff, h.buff[len(h.buff)/2:])
+-			h.i = len(h.buff) / 2
+-		}
+-
+-		if bytes.Contains(h.buff, h.Pattern) {
++	// One search per write, plus the overlap with the previous write so a pattern
++	// split across Write calls is still found. The previous implementation scanned
++	// the pattern at every byte.
++	if len(h.buff) == 0 {
++		if bytes.Contains(p, pat) {
+ 			h.Match = true
+ 			h.done = true
+-			return len(p), nil
++			return n, nil
+ 		}
++		h.keepTail(p, len(pat)-1)
++		return n, nil
++	}
++
++	need := len(pat) - 1
++	tail := h.buff
++	if len(tail) > need {
++		tail = tail[len(tail)-need:]
++	}
++	combined := make([]byte, len(tail)+n)
++	copy(combined, tail)
++	copy(combined[len(tail):], p)
++	if bytes.Contains(combined, pat) {
++		h.Match = true
++		h.done = true
++		h.buff = nil
++		return n, nil
+ 	}
++	h.keepTail(combined, need)
++	return n, nil
++}
+ 
+-	return len(p), nil
++// keepTail retains the last n bytes of p so the next Write can match a pattern
++// that crosses the boundary. n is len(pattern)-1.
++func (h *HasBytesWriter) keepTail(p []byte, n int) {
++	if n <= 0 {
++		h.buff = nil
++		return
++	}
++	if len(p) > n {
++		p = p[len(p)-n:]
++	}
++	if cap(h.buff) < len(p) {
++		h.buff = make([]byte, len(p))
++	} else {
++		h.buff = h.buff[:len(p)]
++	}
++	copy(h.buff, p)
+ }
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..36fb56c 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -102,6 +102,12 @@ type pageMap struct {
+ 	cacheContentPlain      *dynacache.Partition[string, *resources.StaleValue[contentPlainPlainWords]]
+ 	contentTableOfContents *dynacache.Partition[string, *resources.StaleValue[contentTableOfContents]]
+ 
++	// termsIndex maps a taxonomy tree prefix (e.g. "/tags") and a page path to the
++	// term pages historically returned by walking every taxonomy entry and keeping
++	// those whose key has the page path as a suffix. Built once per assembly; nil
++	// before the taxonomy trees are final, in which case the walk is used.
++	termsIndex atomic.Pointer[pageTermsIndex]
++
+ 	contentDataFileSeenItems *maps.Cache[string, map[uint64]bool]
+ 
+ 	cfg contentMapConfig
+@@ -446,6 +452,16 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ }
+ 
+ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
++	if idx := m.termsIndex.Load(); idx != nil {
++		return idx.terms(normalizeTaxonomyPrefix(taxonomy), path)
++	}
++	return m.getTermsForPageInTaxonomySlow(path, taxonomy)
++}
++
++// getTermsForPageInTaxonomySlow is the original lookup: walk every entry in the
++// taxonomy and keep those whose key ends with the page path. Used only before the
++// reverse index has been built (or after it was invalidated mid-assembly).
++func (m *pageMap) getTermsForPageInTaxonomySlow(path, taxonomy string) page.Pages {
+ 	prefix := paths.AddLeadingSlash(taxonomy)
+ 
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+@@ -476,6 +492,163 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	return v
+ }
+ 
++// pageTermsIndex is a reverse index from (taxonomy prefix, page path) to the term
++// pages attached to that page. Keys are appended in taxonomy-tree walk order, which
++// is the order SortByDefault used to see; sorting is deferred to first lookup so the
++// language collator matches the rendering site.
++type pageTermsIndex struct {
++	byTax map[string]map[string]*pageTermList
++}
++
++// pageTermList holds one page's terms in a single taxonomy.
++type pageTermList struct {
++	once   sync.Once
++	in     page.Pages
++	sorted page.Pages
++}
++
++func (p *pageTermList) Pages() page.Pages {
++	p.once.Do(func() {
++		if len(p.in) == 0 {
++			return
++		}
++		out := make(page.Pages, len(p.in))
++		copy(out, p.in)
++		page.SortByDefault(out)
++		p.sorted = out
++	})
++	return p.sorted
++}
++
++func (idx *pageTermsIndex) terms(prefix, path string) page.Pages {
++	if idx == nil {
++		return nil
++	}
++	byPage := idx.byTax[prefix]
++	if byPage == nil {
++		return nil
++	}
++	pl := byPage[path]
++	if pl == nil {
++		return nil
++	}
++	return pl.Pages()
++}
++
++func (m *pageMap) resetTermsIndex() {
++	m.termsIndex.Store(nil)
++}
++
++// prepareTermsIndex builds the reverse index from the taxonomy entries tree.
++// Call this only once the tree will no longer change for the current build
++// (after term assembly and after terms that should not be built have been removed).
++func (m *pageMap) prepareTermsIndex() {
++	m.termsIndex.Store(m.buildTermsIndex())
++}
++
++func (m *pageMap) buildTermsIndex() *pageTermsIndex {
++	// Every page path that GetTerms may be asked for. The historical lookup kept an
++	// entry when strings.HasSuffix(entryKey, pagePath), so a path that is a suffix of
++	// another page's key (e.g. "/foo" and "/sec/foo") must receive that entry too.
++	pagePaths := make(map[string]struct{})
++	var emptyPath bool
++	w := &doctree.NodeShiftTreeWalker[contentNodeI]{
++		Tree:     m.treePages,
++		LockType: doctree.LockTypeRead,
++		Handle: func(s string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
++			ps, ok := n.(*pageState)
++			if !ok || ps == nil {
++				return false, nil
++			}
++			p := ps.Path()
++			if p == "" {
++				emptyPath = true
++			}
++			pagePaths[p] = struct{}{}
++			return false, nil
++		},
++	}
++	if err := w.Walk(context.Background()); err != nil {
++		panic(err)
++	}
++
++	idx := &pageTermsIndex{byTax: make(map[string]map[string]*pageTermList)}
++	views := m.cfg.taxonomyConfig.views
++
++	err := m.treeTaxonomyEntries.WalkPrefix(doctree.LockTypeRead, "", func(key string, n *weightedContentNode) (bool, error) {
++		if n == nil || n.term == nil {
++			return false, nil
++		}
++		tax := taxonomyPrefixForKey(views, key)
++		if tax == "" {
++			return false, nil
++		}
++		bucket := idx.byTax[tax]
++		if bucket == nil {
++			bucket = make(map[string]*pageTermList)
++			idx.byTax[tax] = bucket
++		}
++		add := func(pagePath string) {
++			pl := bucket[pagePath]
++			if pl == nil {
++				pl = &pageTermList{}
++				bucket[pagePath] = pl
++			}
++			pl.in = append(pl.in, n.term)
++		}
++		// HasSuffix(key, "") is true for every key.
++		if emptyPath {
++			add("")
++		}
++		// Page paths produced by Path() start with '/'. Any such path is a suffix of
++		// key exactly when it equals key[i:] for some byte i where key[i] == '/'.
++		if _, ok := pagePaths[key]; ok {
++			add(key)
++		}
++		for i := 1; i < len(key); i++ {
++			if key[i] != '/' {
++				continue
++			}
++			suf := key[i:]
++			if _, ok := pagePaths[suf]; ok {
++				add(suf)
++			}
++		}
++		return false, nil
++	})
++	if err != nil {
++		panic(err)
++	}
++	return idx
++}
++
++// normalizeTaxonomyPrefix returns the taxonomy tree prefix used as the reverse-index
++// key. GetTerms("tags"), GetTerms("/tags") and GetTerms("tags/") all walk "/tags/".
++func normalizeTaxonomyPrefix(taxonomy string) string {
++	p := paths.AddLeadingSlash(taxonomy)
++	for len(p) > 1 && p[len(p)-1] == '/' {
++		p = p[:len(p)-1]
++	}
++	return p
++}
++
++// taxonomyPrefixForKey returns the configured taxonomy tree key (for example "/tags"
++// or "/news/tags") that owns this taxonomy-entry key. The longest matching prefix
++// wins so "/tag" does not steal "/tags/...".
++func taxonomyPrefixForKey(views []viewName, key string) string {
++	var best string
++	for _, v := range views {
++		p := v.pluralTreeKey
++		if p == "" || len(p) < len(best) {
++			continue
++		}
++		if strings.HasPrefix(key, p) && (len(key) == len(p) || (len(key) > len(p) && key[len(p)] == '/')) {
++			best = p
++		}
++	}
++	return best
++}
++
+ func (m *pageMap) forEachResourceInPage(
+ 	ps *pageState,
+ 	lockType doctree.LockType,
+@@ -1640,6 +1813,23 @@ func (sa *sitePagesAssembler) assembleResources() error {
+ 	pagesTree := sa.pageMap.treePages
+ 	resourcesTree := sa.pageMap.treeResources
+ 
++	// No page resources: shiftToOutputFormat plus a prefix walk per page only
++	// repeats what preparePagesForRender does. Translation keys are still recorded.
++	if resourcesTree.Len() == 0 {
++		w := &doctree.NodeShiftTreeWalker[contentNodeI]{
++			Tree:     pagesTree,
++			LockType: doctree.LockTypeRead,
++			Handle: func(s string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
++				ps := n.(*pageState)
++				if ps.m.pageConfig.TranslationKey != "" {
++					sa.s.h.translationKeyPages.Append(ps.m.pageConfig.TranslationKey, ps)
++				}
++				return false, nil
++			},
++		}
++		return w.Walk(sa.ctx)
++	}
++
+ 	lockType := doctree.LockTypeWrite
+ 	w := &doctree.NodeShiftTreeWalker[contentNodeI]{
+ 		Tree:     pagesTree,
+@@ -1768,6 +1958,8 @@ func (sa *sitePagesAssembler) assemblePagesStep1(ctx context.Context) error {
+ }
+ 
+ func (sa *sitePagesAssembler) assemblePagesStep2() error {
++	// Drop any index from a previous build before the taxonomy tree is rewritten.
++	sa.pageMap.resetTermsIndex()
+ 	if err := sa.removeShouldNotBuild(); err != nil {
+ 		return err
+ 	}
+@@ -1777,6 +1969,7 @@ func (sa *sitePagesAssembler) assemblePagesStep2() error {
+ 	if err := sa.applyAggregatesToTaxonomiesAndTerms(); err != nil {
+ 		return err
+ 	}
++	sa.pageMap.prepareTermsIndex()
+ 
+ 	return nil
+ }
+diff --git a/hugolib/doctree/support.go b/hugolib/doctree/support.go
+index adcc3b0..c540541 100644
+--- a/hugolib/doctree/support.go
++++ b/hugolib/doctree/support.go
+@@ -35,8 +35,10 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 	if ctx.eventHandlers == nil {
+ 		ctx.eventHandlers = make(eventHandlers[T])
+ 	}
+-	if ctx.eventHandlers[event] == nil {
+-		ctx.eventHandlers[event] = make([]func(*Event[T]), 0)
++	list := ctx.eventHandlers[event]
++	if list == nil {
++		list = &eventHandlerList[T]{}
++		ctx.eventHandlers[event] = list
+ 	}
+ 
+ 	// We want to match all above the path, so we need to exclude any similar named siblings.
+@@ -44,14 +46,8 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 		path += "/"
+ 	}
+ 
+-	ctx.eventHandlers[event] = append(
+-		ctx.eventHandlers[event], func(e *Event[T]) {
+-			// Propagate events up the tree only.
+-			if strings.HasPrefix(e.Path, path) {
+-				handler(e)
+-			}
+-		},
+-	)
++	list.handlers = append(list.handlers, registeredEventHandler[T]{path: path, fn: handler})
++	list.byPath = nil
+ }
+ 
+ // AddPostHook adds a post hook to the tree.
+@@ -199,7 +195,21 @@ type WalkContext[T any] struct {
+ 	HooksPost []func() error
+ }
+ 
+-type eventHandlers[T any] map[string][]func(*Event[T])
++// registeredEventHandler is one listener. path is the prefix it matches, including
++// the trailing slash added so a sibling with a shared name does not match.
++type registeredEventHandler[T any] struct {
++	path string
++	fn   func(*Event[T])
++}
++
++// eventHandlerList keeps registration order. byPath indexes path -> handler
++// indices so an event can be delivered to its ancestors instead of every listener.
++type eventHandlerList[T any] struct {
++	handlers []registeredEventHandler[T]
++	byPath   map[string][]int
++}
++
++type eventHandlers[T any] map[string]*eventHandlerList[T]
+ 
+ func cleanKey(key string) string {
+ 	if key == "/" {
+@@ -213,23 +223,76 @@ func cleanKey(key string) string {
+ }
+ 
+ func (ctx *WalkContext[T]) HandleEvents() error {
+-	for len(ctx.events) > 0 {
+-		event := ctx.events[0]
+-		ctx.events = ctx.events[1:]
+-
+-		// Loop the event handlers in reverse order so
+-		// that events created by the handlers themselves will
+-		// be picked up further up the tree.
+-		for i := len(ctx.eventHandlers[event.Name]) - 1; i >= 0; i-- {
+-			ctx.eventHandlers[event.Name][i](event)
+-			if event.stopPropagation {
+-				break
+-			}
+-		}
++	// Handlers may enqueue further events. Index by i so those are visited too.
++	// Registration order is fixed for the pass: listeners are not added from handlers.
++	for i := 0; i < len(ctx.events); i++ {
++		ctx.dispatchEvent(ctx.events[i])
+ 	}
++	ctx.events = nil
+ 	return nil
+ }
+ 
++// dispatchEvent invokes listeners whose path is a prefix of event.Path, in reverse
++// registration order. That matches the historical scan and keeps StopPropagation
++// seeing the deepest (latest registered, when the tree is walked parent-first) handler first.
++func (ctx *WalkContext[T]) dispatchEvent(event *Event[T]) {
++	if ctx.eventHandlers == nil || event == nil || event.Path == "" {
++		return
++	}
++	list := ctx.eventHandlers[event.Name]
++	if list == nil || len(list.handlers) == 0 {
++		return
++	}
++	if list.byPath == nil {
++		byPath := make(map[string][]int, len(list.handlers))
++		for i := range list.handlers {
++			p := list.handlers[i].path
++			byPath[p] = append(byPath[p], i)
++		}
++		list.byPath = byPath
++	}
++
++	// Listener paths are the event path's ancestor prefixes that end in '/'.
++	// Those are slices of event.Path, so the lookup does not allocate.
++	var buf [8]int
++	matched := buf[:0]
++	p := event.Path
++	end := len(p)
++	for {
++		slash := strings.LastIndexByte(p[:end], '/')
++		if slash < 0 {
++			break
++		}
++		if ids := list.byPath[p[:slash+1]]; len(ids) > 0 {
++			matched = append(matched, ids...)
++		}
++		if slash == 0 {
++			break
++		}
++		end = slash
++	}
++	if len(matched) == 0 {
++		return
++	}
++	// Reverse registration order. Insertion sort keeps this off the heap for the
++	// common case of a handful of ancestors.
++	for i := 1; i < len(matched); i++ {
++		v := matched[i]
++		j := i
++		for j > 0 && matched[j-1] < v {
++			matched[j] = matched[j-1]
++			j--
++		}
++		matched[j] = v
++	}
++	for _, hi := range matched {
++		list.handlers[hi].fn(event)
++		if event.stopPropagation {
++			return
++		}
++	}
++}
++
+ func (ctx *WalkContext[T]) HandleEventsAndHooks() error {
+ 	if err := ctx.HandleEvents(); err != nil {
+ 		return err
+diff --git a/hugolib/hugo_sites_build.go b/hugolib/hugo_sites_build.go
+index 12eb6a5..ba742c3 100644
+--- a/hugolib/hugo_sites_build.go
++++ b/hugolib/hugo_sites_build.go
+@@ -765,6 +765,11 @@ func (h *HugoSites) processPartialFileEvents(ctx context.Context, l logg.LevelLo
+ 			}
+ 
+ 			h.pageTrees.treeTaxonomyEntries.DeletePrefix("")
++			for _, s := range h.Sites {
++				if s != nil && s.pageMap != nil {
++					s.pageMap.resetTermsIndex()
++				}
++			}
+ 
+ 			if delete && !isContentDataFile {
+ 				_, ok := h.pageTrees.treePages.LongestPrefixAll(pathInfo.Base())
+diff --git a/hugolib/page__content.go b/hugolib/page__content.go
+index 1119a8a..7fa99ac 100644
+--- a/hugolib/page__content.go
++++ b/hugolib/page__content.go
+@@ -186,6 +186,13 @@ type contentParseInfo struct {
+ 
+ 	//  *shortcode, pageContentReplacement or pageparser.Item
+ 	itemsStep2 []any
++
++	// Last raw source read for sourceVersion. The dynacache partition that
++	// backs contentSource is an LRU sized below a full site, so without this
++	// every build re-reads the files that were evicted before render.
++	sourceBytes   []byte
++	sourceVersion uint32
++	sourceSeen    bool
+ }
+ 
+ func (p *contentParseInfo) AddBytes(item pageparser.Item) {
+@@ -437,6 +444,11 @@ func (c *cachedContent) mustSource() []byte {
+ func (c *contentParseInfo) contentSource(s resource.StaleInfo) ([]byte, error) {
+ 	key := c.sourceKey
+ 	versionv := s.StaleVersion()
++	// Unchanged page: the bytes from the collect-time read are still valid.
++	// A stale bump falls through and the cache below re-reads.
++	if c.sourceSeen && c.sourceVersion == versionv {
++		return c.sourceBytes, nil
++	}
+ 
+ 	v, err := c.h.cacheContentSource.GetOrCreate(key, func(string) (*resources.StaleValue[[]byte], error) {
+ 		b, err := c.readSourceAll()
+@@ -455,6 +467,9 @@ func (c *contentParseInfo) contentSource(s resource.StaleInfo) ([]byte, error) {
+ 		return nil, err
+ 	}
+ 
++	c.sourceBytes = v.Value
++	c.sourceVersion = versionv
++	c.sourceSeen = true
+ 	return v.Value, nil
+ }
+ 
+@@ -605,6 +620,15 @@ func (c *cachedContent) contentRendered(ctx context.Context, cp *pageContentOutp
+ 		result.content = helpers.BytesToHTML(b)
+ 		rs.Value = result
+ 
++		// HTML and the table of contents are cached separately. The Goldmark
++		// AST and the pre-render bytes are not needed again for this output
++		// (a stale version recreates both), so drop them now. Otherwise every
++		// page's AST stays live until the end of the build and dominates GC.
++		if toc, ok := c.pm.contentTableOfContents.Get(ctx, key); ok && toc != nil {
++			toc.Value.astDoc = nil
++			toc.Value.contentToRender = nil
++		}
++
+ 		return rs, nil
+ 	})
+ 	if err != nil {
+diff --git a/hugolib/site.go b/hugolib/site.go
+index b4b8997..608716d 100644
+--- a/hugolib/site.go
++++ b/hugolib/site.go
+@@ -851,10 +851,24 @@ func (s *Site) renderAndWritePage(statCounter *uint64, name string, targetPath s
+ 	of := p.outputFormat()
+ 	p.incrRenderState()
+ 
++	// Create the output directory while the template runs. Sibling mkdir
++	// syscalls are serialized per parent; overlapping them with rendering
++	// keeps that wait off the template critical path.
++	targetReady := func() error { return nil }
++	if prep, ok := s.publisher.(interface {
++		PrepareTarget(string) func() error
++	}); ok {
++		targetReady = prep.PrepareTarget(targetPath)
++	}
++
+ 	ctx := tpl.Context.Page.Set(context.Background(), p)
+ 	ctx = tpl.Context.DependencyManagerScopedProvider.Set(ctx, p)
+ 
+-	if err := s.renderForTemplate(ctx, p.Kind(), of.Name, d, renderBuffer, templ); err != nil {
++	err := s.renderForTemplate(ctx, p.Kind(), of.Name, d, renderBuffer, templ)
++	if err2 := targetReady(); err == nil {
++		err = err2
++	}
++	if err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/hugolib/site_render.go b/hugolib/site_render.go
+index a7ecf89..4f9e1f0 100644
+--- a/hugolib/site_render.go
++++ b/hugolib/site_render.go
+@@ -82,27 +82,47 @@ func (s *Site) renderPages(ctx *siteRenderContext) error {
+ 
+ 	cfg := ctx.cfg
+ 
++	var toRender []*pageState
+ 	w := &doctree.NodeShiftTreeWalker[contentNodeI]{
+ 		Tree: s.pageMap.treePages,
+ 		Handle: func(key string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
+-			if p, ok := n.(*pageState); ok {
+-				if cfg.shouldRender(p) {
+-					select {
+-					case <-s.h.Done():
+-						return true, nil
+-					default:
+-						pages <- p
+-					}
+-				}
++			if p, ok := n.(*pageState); ok && cfg.shouldRender(p) {
++				toRender = append(toRender, p)
+ 			}
+ 			return false, nil
+ 		},
+ 	}
+ 
+ 	if err := w.Walk(context.Background()); err != nil {
++		close(pages)
++		wg.Wait()
++		close(results)
++		<-errs
++		return err
++	}
++
++	// Page directories are known now. Creating the large sibling sets
++	// before render keeps that mkdir work off the template workers.
++	if err := s.preparePageOutputDirs(toRender); err != nil {
++		close(pages)
++		wg.Wait()
++		close(results)
++		<-errs
+ 		return err
+ 	}
+ 
++	for _, p := range toRender {
++		select {
++		case <-s.h.Done():
++			toRender = nil
++		default:
++			pages <- p
++		}
++		if toRender == nil {
++			break
++		}
++	}
++
+ 	close(pages)
+ 
+ 	wg.Wait()
+@@ -116,6 +136,21 @@ func (s *Site) renderPages(ctx *siteRenderContext) error {
+ 	return nil
+ }
+ 
++func (s *Site) preparePageOutputDirs(pages []*pageState) error {
++	prep, ok := s.publisher.(interface{ PrepareDirs([]string) error })
++	if !ok {
++		return nil
++	}
++	paths := make([]string, 0, len(pages))
++	for _, p := range pages {
++		if p == nil || !p.render {
++			continue
++		}
++		paths = append(paths, p.targetPaths().TargetFilename)
++	}
++	return prep.PrepareDirs(paths)
++}
++
+ func pageRenderer(
+ 	ctx *siteRenderContext,
+ 	s *Site,
+diff --git a/publisher/publisher.go b/publisher/publisher.go
+index bbe65ff..fa94aab 100644
+--- a/publisher/publisher.go
++++ b/publisher/publisher.go
+@@ -18,6 +18,9 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/url"
++	"path/filepath"
++	"runtime"
++	"sync"
+ 	"sync/atomic"
+ 
+ 	"github.com/gohugoio/hugo/resources"
+@@ -27,6 +30,7 @@ import (
+ 	"github.com/gohugoio/hugo/minifiers"
+ 
+ 	bp "github.com/gohugoio/hugo/bufferpool"
++	"github.com/gohugoio/hugo/common/herrors"
+ 	"github.com/gohugoio/hugo/helpers"
+ 
+ 	"github.com/spf13/afero"
+@@ -74,6 +78,81 @@ type DestinationPublisher struct {
+ 	fs                    afero.Fs
+ 	min                   minifiers.Client
+ 	htmlElementsCollector *htmlElementsCollector
++	// dirs remembers directories created during this publisher's lifetime so
++	// each output file does not repeat a failing Create plus MkdirAll stat walk.
++	// A negative Create still falls back to MkdirAll, so a stale entry is safe.
++	dirs *publishDirs
++}
++
++// publishDirs is the set of directories known to exist on fs.
++type publishDirs struct {
++	mu sync.Mutex
++	m  map[string]struct{}
++
++	// parents serializes directory creation under the same parent.
++	// Many goroutines mkdir'ing distinct children of one directory is slower
++	// than one creator: the kernel directory lock thrashes. One lock per parent
++	// keeps different sections concurrent and siblings ordered.
++	parents sync.Map // parent path -> *sync.Mutex
++}
++
++func (d *publishDirs) has(dir string) bool {
++	d.mu.Lock()
++	_, ok := d.m[dir]
++	d.mu.Unlock()
++	return ok
++}
++
++func (d *publishDirs) mark(dir string) {
++	d.mu.Lock()
++	d.m[dir] = struct{}{}
++	d.mu.Unlock()
++}
++
++func (d *publishDirs) unmark(dir string) {
++	d.mu.Lock()
++	delete(d.m, dir)
++	d.mu.Unlock()
++}
++
++// parentLock returns the mutex that orders creation of dir's siblings.
++func (d *publishDirs) parentLock(parent string) *sync.Mutex {
++	if v, ok := d.parents.Load(parent); ok {
++		return v.(*sync.Mutex)
++	}
++	mu := &sync.Mutex{}
++	actual, _ := d.parents.LoadOrStore(parent, mu)
++	return actual.(*sync.Mutex)
++}
++
++// ensure creates dir and any missing parents. Known directories are not touched.
++func (d *publishDirs) ensure(fs afero.Fs, dir string) error {
++	if dir == "" || d.has(dir) {
++		return nil
++	}
++	// filepath.Dir(".") == "." and Dir("/") == "/". Stop there and let MkdirAll
++	// create the publish root the same way OpenFileForWriting did.
++	parent := filepath.Dir(dir)
++	if parent != dir && parent != "" {
++		if err := d.ensure(fs, parent); err != nil {
++			return err
++		}
++	}
++	// Recheck after waiting so only one sibling creation runs the syscall.
++	mu := d.parentLock(parent)
++	mu.Lock()
++	defer mu.Unlock()
++	if d.has(dir) {
++		return nil
++	}
++	if err := fs.Mkdir(dir, 0o777); err != nil {
++		// Exists-as-dir, or a missing parent raced away: MkdirAll is the exact old behavior.
++		if err2 := fs.MkdirAll(dir, 0o777); err2 != nil {
++			return err2
++		}
++	}
++	d.mark(dir)
++	return nil
+ }
+ 
+ // NewDestinationPublisher creates a new DestinationPublisher.
+@@ -84,11 +163,134 @@ func NewDestinationPublisher(rs *resources.Spec, outputFormats output.Formats, m
+ 	if rs.BuildConfig().BuildStats.Enabled() {
+ 		classCollector = newHTMLElementsCollector(rs.BuildConfig().BuildStats)
+ 	}
+-	pub = DestinationPublisher{fs: fs, htmlElementsCollector: classCollector}
++	pub = DestinationPublisher{
++		fs:                    fs,
++		htmlElementsCollector: classCollector,
++		dirs:                  &publishDirs{m: make(map[string]struct{})},
++	}
+ 	pub.min, err = minifiers.New(mediaTypes, outputFormats, cfg)
+ 	return
+ }
+ 
++// openFileForWriting creates filename, making parent directories on demand.
++// Directories created for this publisher are remembered so later files in a
++// new leaf (the common case: one directory per page) pay for a single Mkdir
++// and a single Create instead of a failing Create plus MkdirAll's stat walk.
++func (p DestinationPublisher) openFileForWriting(filename string) (afero.File, error) {
++	if p.dirs == nil {
++		return helpers.OpenFileForWriting(p.fs, filename)
++	}
++	filename = filepath.Clean(filename)
++	dir := filepath.Dir(filename)
++	if p.dirs.has(dir) {
++		f, err := p.fs.Create(filename)
++		if err == nil || !herrors.IsNotExist(err) {
++			return f, err
++		}
++		// Directory was removed since we created it (rebuild, clean).
++		p.dirs.unmark(dir)
++	}
++	if err := p.dirs.ensure(p.fs, dir); err != nil {
++		return nil, err
++	}
++	return p.fs.Create(filename)
++}
++
++// PrepareDirs creates the directories for targetPaths before render.
++// Children of the same parent are created by one goroutine so the kernel
++// directory lock is not taken by many publishers at once. Later publishes
++// of those paths find the directory already cached.
++func (p DestinationPublisher) PrepareDirs(targetPaths []string) error {
++	if p.dirs == nil || len(targetPaths) == 0 {
++		return nil
++	}
++	groups := make(map[string][]string)
++	for _, target := range targetPaths {
++		if target == "" {
++			continue
++		}
++		dir := filepath.Dir(filepath.Clean(target))
++		if dir == "" || dir == "." || p.dirs.has(dir) {
++			continue
++		}
++		parent := filepath.Dir(dir)
++		groups[parent] = append(groups[parent], dir)
++	}
++	if len(groups) == 0 {
++		return nil
++	}
++
++	n := runtime.NumCPU()
++	if n < 1 {
++		n = 1
++	}
++	if n > len(groups) {
++		n = len(groups)
++	}
++	jobs := make(chan []string)
++	var wg sync.WaitGroup
++	errCh := make(chan error, n)
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			failed := false
++			for dirs := range jobs {
++				if failed {
++					continue
++				}
++				for _, dir := range dirs {
++					if err := p.dirs.ensure(p.fs, dir); err != nil {
++						select {
++						case errCh <- err:
++						default:
++						}
++						failed = true
++						break
++					}
++				}
++			}
++		}()
++	}
++	for _, dirs := range groups {
++		jobs <- dirs
++	}
++	close(jobs)
++	wg.Wait()
++	select {
++	case err := <-errCh:
++		return err
++	default:
++		return nil
++	}
++}
++
++// PrepareTarget creates the destination directory in the background so the
++// caller can render the page while the mkdir runs. The returned function
++// waits for that work and reports its error. It is safe to call more than once.
++func (p DestinationPublisher) PrepareTarget(targetPath string) func() error {
++	if p.dirs == nil || targetPath == "" {
++		return func() error { return nil }
++	}
++	dir := filepath.Dir(filepath.Clean(targetPath))
++	if p.dirs.has(dir) {
++		return func() error { return nil }
++	}
++	var (
++		wg  sync.WaitGroup
++		err error
++	)
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		err = p.dirs.ensure(p.fs, dir)
++	}()
++	return func() error {
++		wg.Wait()
++		return err
++	}
++}
++
+ // Publish applies any relevant transformations and writes the file
+ // to its destination, e.g. /public.
+ func (p DestinationPublisher) Publish(d Descriptor) error {
+@@ -112,7 +314,7 @@ func (p DestinationPublisher) Publish(d Descriptor) error {
+ 		src = b
+ 	}
+ 
+-	f, err := helpers.OpenFileForWriting(p.fs, d.TargetPath)
++	f, err := p.openFileForWriting(d.TargetPath)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/tpl/internal/go_templates/texttemplate/hugo_template.go b/tpl/internal/go_templates/texttemplate/hugo_template.go
+index 276367a..d4215b1 100644
+--- a/tpl/internal/go_templates/texttemplate/hugo_template.go
++++ b/tpl/internal/go_templates/texttemplate/hugo_template.go
+@@ -47,6 +47,14 @@ type ExecHelper interface {
+ 	OnCalled(ctx context.Context, tmpl Preparer, name string, args []reflect.Value, result reflect.Value)
+ }
+ 
++// FastCaller is an optional ExecHelper extension.
++// A true ok means the method call was evaluated without reflection.
++// A handled call with a non-nil error fails the template the same way reflect.Call does.
++// nargs is the number of user arguments; arg is set only when that single argument is a string literal.
++type FastCaller interface {
++	FastCall(ctx context.Context, recv reflect.Value, name string, arg string, nargs int) (reflect.Value, error, bool)
++}
++
+ // Executer executes a given template.
+ type Executer interface {
+ 	ExecuteWithContext(ctx context.Context, p Preparer, wr io.Writer, data any) error
+@@ -174,6 +182,37 @@ func (s *state) evalField(dot reflect.Value, fieldName string, node parse.Node,
+ 	}
+ 
+ 	// Added for Hugo.
++	// Common page methods are invoked directly. reflect.Value.Call dominates
++	// template execution on large sites, and these methods do not need it.
++	if s.helper != nil && final == missingVal {
++		if fc, isFast := s.helper.(FastCaller); isFast {
++			nargs := 0
++			arg := ""
++			eligible := false
++			switch {
++			case args == nil || len(args) <= 1:
++				// Chain middles pass a nil arg list. A bare field's command
++				// args are just the field node itself.
++				eligible = true
++			case len(args) == 2:
++				if sn, ok := args[1].(*parse.StringNode); ok {
++					arg = sn.Text
++					nargs = 1
++					eligible = true
++				}
++			}
++			if eligible {
++				if v, err, ok := fc.FastCall(s.ctx, ptr, fieldName, arg, nargs); ok {
++					if err != nil {
++						s.at(node)
++						s.errorf("error calling %s: %w", fieldName, err)
++					}
++					return v
++				}
++			}
++		}
++	}
++
+ 	var first reflect.Value
+ 	var method reflect.Value
+ 	if s.helper != nil {
+diff --git a/tpl/tplimpl/template_funcs.go b/tpl/tplimpl/template_funcs.go
+index e5ee4d5..91156fc 100644
+--- a/tpl/tplimpl/template_funcs.go
++++ b/tpl/tplimpl/template_funcs.go
+@@ -19,10 +19,12 @@ import (
+ 	"context"
+ 	"reflect"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/gohugoio/hugo/common/hreflect"
+ 	"github.com/gohugoio/hugo/common/maps"
+ 	"github.com/gohugoio/hugo/identity"
++	"github.com/gohugoio/hugo/resources/page"
+ 	"github.com/gohugoio/hugo/tpl"
+ 
+ 	template "github.com/gohugoio/hugo/tpl/internal/go_templates/htmltemplate"
+@@ -150,6 +152,227 @@ func (t *templateExecHelper) GetMethod(ctx context.Context, tmpl texttemplate.Pr
+ 	return fn, zero
+ }
+ 
++var (
++	pageInterfaceType  = reflect.TypeOf((*page.Page)(nil)).Elem()
++	emptyInterfaceType = reflect.TypeOf((*any)(nil)).Elem()
++	pagerPointerType   = reflect.TypeOf((*page.Pager)(nil))
++)
++
++func (t *templateExecHelper) FastCall(ctx context.Context, recv reflect.Value, name string, arg string, nargs int) (reflect.Value, error, bool) {
++	// Watch mode records the method name in GetMethod. Skip so that still runs.
++	if t.watching || !recv.IsValid() || !recv.CanInterface() {
++		return zero, nil, false
++	}
++	if recv.Kind() == reflect.Pointer && recv.IsNil() {
++		return zero, nil, false
++	}
++
++	if name == "Format" && nargs == 1 {
++		if tm, ok := timeFromRecv(recv); ok {
++			return reflect.ValueOf(tm.Format(arg)), nil, true
++		}
++		return zero, nil, false
++	}
++
++	if p, ok := recv.Interface().(page.Page); ok {
++		return fastPageCall(ctx, p, name, arg, nargs)
++	}
++	if pg, ok := recv.Interface().(*page.Pager); ok {
++		return fastPagerCall(pg, name, nargs)
++	}
++	return zero, nil, false
++}
++
++func timeFromRecv(recv reflect.Value) (time.Time, bool) {
++	if recv.Kind() == reflect.Pointer {
++		if recv.IsNil() || !recv.Elem().CanInterface() {
++			return time.Time{}, false
++		}
++		recv = recv.Elem()
++	}
++	tm, ok := recv.Interface().(time.Time)
++	return tm, ok
++}
++
++func fastPageCall(ctx context.Context, p page.Page, name, arg string, nargs int) (reflect.Value, error, bool) {
++	if nargs == 1 {
++		if name == "GetTerms" {
++			return reflect.ValueOf(p.GetTerms(arg)), nil, true
++		}
++		return zero, nil, false
++	}
++	if nargs != 0 {
++		return zero, nil, false
++	}
++
++	switch name {
++	case "Title":
++		return reflect.ValueOf(p.Title()), nil, true
++	case "LinkTitle":
++		return reflect.ValueOf(p.LinkTitle()), nil, true
++	case "Name":
++		return reflect.ValueOf(p.Name()), nil, true
++	case "RelPermalink":
++		return reflect.ValueOf(p.RelPermalink()), nil, true
++	case "Permalink":
++		return reflect.ValueOf(p.Permalink()), nil, true
++	case "Kind":
++		return reflect.ValueOf(p.Kind()), nil, true
++	case "Type":
++		return reflect.ValueOf(p.Type()), nil, true
++	case "Section":
++		return reflect.ValueOf(p.Section()), nil, true
++	case "Path":
++		return reflect.ValueOf(p.Path()), nil, true
++	case "Lang":
++		return reflect.ValueOf(p.Lang()), nil, true
++	case "Slug":
++		return reflect.ValueOf(p.Slug()), nil, true
++	case "Layout":
++		return reflect.ValueOf(p.Layout()), nil, true
++	case "Description":
++		return reflect.ValueOf(p.Description()), nil, true
++	case "BundleType":
++		return reflect.ValueOf(p.BundleType()), nil, true
++	case "Date":
++		return reflect.ValueOf(p.Date()), nil, true
++	case "Lastmod":
++		return reflect.ValueOf(p.Lastmod()), nil, true
++	case "PublishDate":
++		return reflect.ValueOf(p.PublishDate()), nil, true
++	case "ExpiryDate":
++		return reflect.ValueOf(p.ExpiryDate()), nil, true
++	case "Draft":
++		return reflect.ValueOf(p.Draft()), nil, true
++	case "IsPage":
++		return reflect.ValueOf(p.IsPage()), nil, true
++	case "IsNode":
++		return reflect.ValueOf(p.IsNode()), nil, true
++	case "IsHome":
++		return reflect.ValueOf(p.IsHome()), nil, true
++	case "IsSection":
++		return reflect.ValueOf(p.IsSection()), nil, true
++	case "Weight":
++		return reflect.ValueOf(p.Weight()), nil, true
++	case "Pages":
++		return reflect.ValueOf(p.Pages()), nil, true
++	case "RegularPages":
++		return reflect.ValueOf(p.RegularPages()), nil, true
++	case "RegularPagesRecursive":
++		return reflect.ValueOf(p.RegularPagesRecursive()), nil, true
++	case "PrevInSection":
++		return pageRet(p.PrevInSection()), nil, true
++	case "NextInSection":
++		return pageRet(p.NextInSection()), nil, true
++	case "Next":
++		return pageRet(p.Next()), nil, true
++	case "Prev":
++		return pageRet(p.Prev()), nil, true
++	case "Parent":
++		return pageRet(p.Parent()), nil, true
++	case "CurrentSection":
++		return pageRet(p.CurrentSection()), nil, true
++	case "FirstSection":
++		return pageRet(p.FirstSection()), nil, true
++	case "Data":
++		return anyRet(p.Data()), nil, true
++	case "Content":
++		v, err := p.Content(ctx)
++		if err != nil {
++			return zero, err, true
++		}
++		return anyRet(v), nil, true
++	case "Plain":
++		return reflect.ValueOf(p.Plain(ctx)), nil, true
++	case "Summary":
++		return reflect.ValueOf(p.Summary(ctx)), nil, true
++	case "TableOfContents":
++		return reflect.ValueOf(p.TableOfContents(ctx)), nil, true
++	case "Truncated":
++		return reflect.ValueOf(p.Truncated(ctx)), nil, true
++	case "FuzzyWordCount":
++		return reflect.ValueOf(p.FuzzyWordCount(ctx)), nil, true
++	case "WordCount":
++		return reflect.ValueOf(p.WordCount(ctx)), nil, true
++	case "ReadingTime":
++		return reflect.ValueOf(p.ReadingTime(ctx)), nil, true
++	case "Len":
++		return reflect.ValueOf(p.Len(ctx)), nil, true
++	case "Paginator":
++		pager, err := p.Paginator()
++		if err != nil {
++			return zero, err, true
++		}
++		return pagerRet(pager), nil, true
++	default:
++		return zero, nil, false
++	}
++}
++
++func fastPagerCall(p *page.Pager, name string, nargs int) (reflect.Value, error, bool) {
++	if p == nil || nargs != 0 {
++		return zero, nil, false
++	}
++	switch name {
++	case "PageNumber":
++		return reflect.ValueOf(p.PageNumber()), nil, true
++	case "URL":
++		return reflect.ValueOf(p.URL()), nil, true
++	case "Pages":
++		return reflect.ValueOf(p.Pages()), nil, true
++	case "NumberOfElements":
++		return reflect.ValueOf(p.NumberOfElements()), nil, true
++	case "HasPrev":
++		return reflect.ValueOf(p.HasPrev()), nil, true
++	case "HasNext":
++		return reflect.ValueOf(p.HasNext()), nil, true
++	case "Prev":
++		return pagerRet(p.Prev()), nil, true
++	case "Next":
++		return pagerRet(p.Next()), nil, true
++	case "First":
++		return pagerRet(p.First()), nil, true
++	case "Last":
++		return pagerRet(p.Last()), nil, true
++	case "Pagers":
++		return reflect.ValueOf(p.Pagers()), nil, true
++	case "TotalPages":
++		return reflect.ValueOf(p.TotalPages()), nil, true
++	case "TotalNumberOfElements":
++		return reflect.ValueOf(p.TotalNumberOfElements()), nil, true
++	case "PagerSize":
++		return reflect.ValueOf(p.PagerSize()), nil, true
++	default:
++		return zero, nil, false
++	}
++}
++
++// pageRet boxes a Page the way reflect.Call does, including a typed nil.
++func pageRet(p page.Page) reflect.Value {
++	if p == nil {
++		return reflect.Zero(pageInterfaceType)
++	}
++	v := reflect.ValueOf(p)
++	if v.Type() == pageInterfaceType {
++		return v
++	}
++	return v.Convert(pageInterfaceType)
++}
++
++func anyRet(v any) reflect.Value {
++	if v == nil {
++		return reflect.Zero(emptyInterfaceType)
++	}
++	return reflect.ValueOf(v)
++}
++
++func pagerRet(p *page.Pager) reflect.Value {
++	if p == nil {
++		return reflect.Zero(pagerPointerType)
++	}
++	return reflect.ValueOf(p)
++}
++
+ func (t *templateExecHelper) OnCalled(ctx context.Context, tmpl texttemplate.Preparer, name string, args []reflect.Value, result reflect.Value) {
+ 	if !t.watching {
+ 		return

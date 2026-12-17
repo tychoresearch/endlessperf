@@ -1,0 +1,283 @@
+diff --git a/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java b/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
+index 4190cb2..0786365 100644
+--- a/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
++++ b/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
+@@ -20,6 +20,7 @@
+ 
+ import java.io.IOException;
+ import java.io.OutputStream;
++import java.util.ArrayDeque;
+ import java.util.Arrays;
+ import java.util.Deque;
+ import java.util.Iterator;
+@@ -52,9 +53,9 @@ private static void writeLength(int length, final OutputStream out) throws IOExc
+             }
+             out.write(length);
+         }
+-        private final Deque<byte[]> literals = new LinkedList<>();
++        private final Deque<byte[]> literals = new ArrayDeque<>();
+ 
+-        private int brOffset, brLength;
++        private int brOffset, brLength, literalLength;
+ 
+         private boolean written;
+ 
+@@ -62,6 +63,7 @@ byte[] addLiteral(final LZ77Compressor.LiteralBlock block) {
+             final byte[] copy = Arrays.copyOfRange(block.getData(), block.getOffset(),
+                 block.getOffset() + block.getLength());
+             literals.add(copy);
++            literalLength += copy.length;
+             return copy;
+         }
+ 
+@@ -83,15 +85,12 @@ private boolean hasBeenWritten() {
+         }
+ 
+         int length() {
+-            return literalLength() + brLength;
+-        }
+-
+-        private int literalLength() {
+-            return literals.stream().mapToInt(b -> b.length).sum();
++            return literalLength + brLength;
+         }
+ 
+         private void prependLiteral(final byte[] data) {
+             literals.addFirst(data);
++            literalLength += data.length;
+         }
+ 
+         private void prependTo(final Pair other) {
+@@ -112,13 +111,14 @@ void setBackReference(final LZ77Compressor.BackReference block) {
+         private Pair splitWithNewBackReferenceLengthOf(final int newBackReferenceLength) {
+             final Pair p = new Pair();
+             p.literals.addAll(literals);
++            p.literalLength = literalLength;
+             p.brOffset = brOffset;
+             p.brLength = newBackReferenceLength;
+             return p;
+         }
+ 
+         void writeTo(final OutputStream out) throws IOException {
+-            final int litLength = literalLength();
++            final int litLength = literalLength;
+             out.write(lengths(litLength, brLength));
+             if (litLength >= BlockLZ4CompressorInputStream.BACK_REFERENCE_SIZE_MASK) {
+                 writeLength(litLength - BlockLZ4CompressorInputStream.BACK_REFERENCE_SIZE_MASK, out);
+@@ -172,6 +172,7 @@ void writeTo(final OutputStream out) throws IOException {
+     */
+ 
+     private static final int MIN_OFFSET_OF_LAST_BACK_REFERENCE = 12;
++    private static final int HISTORY_MASK = BlockLZ4CompressorInputStream.WINDOW_SIZE - 1;
+     /**
+      * Returns a builder correctly configured for the LZ4 algorithm.
+      * @return a builder correctly configured for the LZ4 algorithm
+@@ -193,11 +194,16 @@ public static Parameters.Builder createParameterBuilder() {
+     private final byte[] oneByte = new byte[1];
+     private boolean finished;
+ 
+-    private final Deque<Pair> pairs = new LinkedList<>();
++    private final Deque<Pair> pairs = new ArrayDeque<>();
+ 
+     // keeps track of the last window-size bytes (64k) in order to be
+     // able to expand back-references when needed
+-    private final Deque<byte[]> expandedBlocks = new LinkedList<>();
++    private final byte[] expandedWindow = new byte[BlockLZ4CompressorInputStream.WINDOW_SIZE];
++    private final Deque<byte[]> pendingLiterals = new ArrayDeque<>();
++    private int pendingLiteralLength;
++    private int expandedWindowStart;
++    private int expandedWindowLength;
++    private boolean historyMaterialized;
+ 
+     /**
+      * Creates a new LZ4 output stream.
+@@ -239,33 +245,12 @@ private void addBackReference(final LZ77Compressor.BackReference block) throws I
+         final Pair last = writeBlocksAndReturnUnfinishedPair(block.getLength());
+         last.setBackReference(block);
+         recordBackReference(block);
+-        clearUnusedBlocksAndPairs();
++        clearUnusedPairs();
+     }
+ 
+     private void addLiteralBlock(final LZ77Compressor.LiteralBlock block) throws IOException {
+         final Pair last = writeBlocksAndReturnUnfinishedPair(block.getLength());
+         recordLiteral(last.addLiteral(block));
+-        clearUnusedBlocksAndPairs();
+-    }
+-
+-    private void clearUnusedBlocks() {
+-        int blockLengths = 0;
+-        int blocksToKeep = 0;
+-        for (final byte[] b : expandedBlocks) {
+-            blocksToKeep++;
+-            blockLengths += b.length;
+-            if (blockLengths >= BlockLZ4CompressorInputStream.WINDOW_SIZE) {
+-                break;
+-            }
+-        }
+-        final int size = expandedBlocks.size();
+-        for (int i = blocksToKeep; i < size; i++) {
+-            expandedBlocks.removeLast();
+-        }
+-    }
+-
+-    private void clearUnusedBlocksAndPairs() {
+-        clearUnusedBlocks();
+         clearUnusedPairs();
+     }
+ 
+@@ -300,53 +285,64 @@ public void close() throws IOException {
+     }
+ 
+     private byte[] expand(final int offset, final int length) {
++        materializeHistory();
+         final byte[] expanded = new byte[length];
+-        if (offset == 1) { // surprisingly common special case
+-            final byte[] block = expandedBlocks.peekFirst();
+-            final byte b = block[block.length - 1];
+-            if (b != 0) { // the fresh array contains 0s anyway
+-                Arrays.fill(expanded, b);
+-            }
+-        } else {
+-            expandFromList(expanded, offset, length);
++        if (offset == 1 && length > 0) { // surprisingly common special case
++            final byte b = expandedWindow[(expandedWindowStart + expandedWindowLength - 1) & HISTORY_MASK];
++            Arrays.fill(expanded, b);
++            return expanded;
++        }
++        final int initialLength = Math.min(offset, length);
++        copyFromHistory(expanded, offset, initialLength);
++        int copied = initialLength;
++        while (copied < length) {
++            final int copyLength = Math.min(copied, length - copied);
++            System.arraycopy(expanded, 0, expanded, copied, copyLength);
++            copied += copyLength;
+         }
+         return expanded;
+     }
+ 
+-    private void expandFromList(final byte[] expanded, final int offset, final int length) {
+-        int offsetRemaining = offset;
+-        int lengthRemaining = length;
+-        int writeOffset = 0;
+-        while (lengthRemaining > 0) {
+-            // find block that contains offsetRemaining
+-            byte[] block = null;
+-            final int copyLen;
+-            final int copyOffset;
+-            if (offsetRemaining > 0) {
+-                int blockOffset = 0;
+-                for (final byte[] b : expandedBlocks) {
+-                    if (b.length + blockOffset >= offsetRemaining) {
+-                        block = b;
+-                        break;
+-                    }
+-                    blockOffset += b.length;
+-                }
+-                if (block == null) {
+-                    // should not be possible
+-                    throw new IllegalStateException("Failed to find a block containing offset " + offset);
+-                }
+-                copyOffset = blockOffset + block.length - offsetRemaining;
+-                copyLen = Math.min(lengthRemaining, block.length - copyOffset);
+-            } else {
+-                // offsetRemaining is negative or 0 and points into the expanded bytes
+-                block = expanded;
+-                copyOffset = -offsetRemaining;
+-                copyLen = Math.min(lengthRemaining, writeOffset + offsetRemaining);
+-            }
+-            System.arraycopy(block, copyOffset, expanded, writeOffset, copyLen);
+-            offsetRemaining -= copyLen;
+-            lengthRemaining -= copyLen;
+-            writeOffset += copyLen;
++    private void copyFromHistory(final byte[] target, final int offset, final int length) {
++        if (offset > expandedWindowLength) {
++            throw new IllegalStateException("Failed to find a block containing the requested offset " + offset);
++        }
++        int source = expandedWindowLength - offset;
++        int targetOffset = 0;
++        int remaining = length;
++        while (remaining > 0) {
++            final int sourceIndex = (expandedWindowStart + source) & HISTORY_MASK;
++            final int copyLength = Math.min(remaining, expandedWindow.length - sourceIndex);
++            System.arraycopy(expandedWindow, sourceIndex, target, targetOffset, copyLength);
++            source += copyLength;
++            targetOffset += copyLength;
++            remaining -= copyLength;
++        }
++    }
++
++    private void appendToHistory(final byte[] b) {
++        appendToHistory(b, 0, b.length);
++    }
++
++    private void appendToHistory(final byte[] b, final int off, final int len) {
++        if (len >= expandedWindow.length) {
++            System.arraycopy(b, off + len - expandedWindow.length, expandedWindow, 0, expandedWindow.length);
++            expandedWindowStart = 0;
++            expandedWindowLength = expandedWindow.length;
++            return;
++        }
++        final int writeIndex = (expandedWindowStart + expandedWindowLength) & HISTORY_MASK;
++        final int firstLength = Math.min(len, expandedWindow.length - writeIndex);
++        System.arraycopy(b, off, expandedWindow, writeIndex, firstLength);
++        if (firstLength < len) {
++            System.arraycopy(b, off + firstLength, expandedWindow, 0, len - firstLength);
++        }
++        if (expandedWindowLength + len > expandedWindow.length) {
++            expandedWindowStart = (expandedWindowStart + expandedWindowLength + len - expandedWindow.length)
++                & HISTORY_MASK;
++            expandedWindowLength = expandedWindow.length;
++        } else {
++            expandedWindowLength += len;
+         }
+     }
+ 
+@@ -380,11 +376,45 @@ public void prefill(final byte[] data, final int off, final int len) {
+     }
+ 
+     private void recordBackReference(final LZ77Compressor.BackReference block) {
+-        expandedBlocks.addFirst(expand(block.getOffset(), block.getLength()));
++        final byte[] expanded = expand(block.getOffset(), block.getLength());
++        appendToHistory(expanded);
+     }
+ 
+     private void recordLiteral(final byte[] b) {
+-        expandedBlocks.addFirst(b);
++        if (historyMaterialized) {
++            appendToHistory(b);
++        } else {
++            pendingLiterals.addLast(b);
++            pendingLiteralLength += b.length;
++            trimPendingLiterals();
++        }
++    }
++
++    private void trimPendingLiterals() {
++        int excess = pendingLiteralLength - expandedWindow.length;
++        while (excess > 0) {
++            final byte[] first = pendingLiterals.removeFirst();
++            if (first.length <= excess) {
++                excess -= first.length;
++                pendingLiteralLength -= first.length;
++            } else {
++                final byte[] remainder = Arrays.copyOfRange(first, excess, first.length);
++                pendingLiterals.addFirst(remainder);
++                pendingLiteralLength -= excess;
++                excess = 0;
++            }
++        }
++    }
++
++    private void materializeHistory() {
++        if (!historyMaterialized) {
++            for (final byte[] b : pendingLiterals) {
++                appendToHistory(b);
++            }
++            pendingLiterals.clear();
++            pendingLiteralLength = 0;
++            historyMaterialized = true;
++        }
+     }
+ 
+     private void rewriteLastPairs() {

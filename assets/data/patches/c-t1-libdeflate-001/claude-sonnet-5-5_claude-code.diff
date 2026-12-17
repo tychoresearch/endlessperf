@@ -1,0 +1,213 @@
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index 5c2bda4..59f3f41 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -414,24 +414,13 @@ struct deflate_costs {
+  *	can be interpreted as the label of the outgoing edge on the minimum-cost
+  *	path to the "end of block" node from this node.
+  */
+-struct deflate_optimum_node {
+-
+-	u32 cost_to_end;
+-
+-	/*
+-	 * Notes on the match/literal representation used here:
+-	 *
+-	 *	The low bits of 'item' are the length: 1 if this is a literal,
+-	 *	or the match length if this is a match.
+-	 *
+-	 *	The high bits of 'item' are the actual literal byte if this is a
+-	 *	literal, or the match offset if this is a match.
+-	 */
++/*
++ * The nodes are stored as two parallel arrays, so that the hot loop of the
++ * minimum-cost path algorithm, which reads only 'cost_to_end' at many
++ * positions, touches as little memory as possible.
++ */
+ #define OPTIMUM_OFFSET_SHIFT 9
+ #define OPTIMUM_LEN_MASK (((u32)1 << OPTIMUM_OFFSET_SHIFT) - 1)
+-	u32 item;
+-
+-};
+ 
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 
+@@ -583,8 +572,8 @@ struct libdeflate_compressor {
+ 			 * worst-case number of nodes, which is MAX_BLOCK_LENGTH
+ 			 * plus 1 for the end-of-block node.
+ 			 */
+-			struct deflate_optimum_node optimum_nodes[
+-				MAX_BLOCK_LENGTH + 1];
++			u32 optimum_cost_to_end[MAX_BLOCK_LENGTH + 1];
++			u32 optimum_items[MAX_BLOCK_LENGTH + 1];
+ 
+ 			/* The current cost model being used */
+ 			struct deflate_costs costs;
+@@ -1934,13 +1923,12 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ #if SUPPORT_NEAR_OPTIMAL_PARSING
+ 	if (sequences == NULL) {
+ 		/* Output the literals and matches from the minimum-cost path */
+-		struct deflate_optimum_node *cur_node =
+-			&c->p.n.optimum_nodes[0];
+-		struct deflate_optimum_node * const end_node =
+-			&c->p.n.optimum_nodes[block_length];
++		const u32 *cur_node = &c->p.n.optimum_items[0];
++		const u32 * const end_node =
++			&c->p.n.optimum_items[block_length];
+ 		do {
+-			u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-			u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++			u32 length = *cur_node & OPTIMUM_LEN_MASK;
++			u32 offset = *cur_node >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 			if (length == 1) {
+ 				/* Literal */
+@@ -2864,13 +2852,12 @@ deflate_compress_lazy2(struct libdeflate_compressor * restrict c,
+ static void
+ deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
+ {
+-	struct deflate_optimum_node *cur_node = &c->p.n.optimum_nodes[0];
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
++	const u32 *cur_node = &c->p.n.optimum_items[0];
++	const u32 *end_node = &c->p.n.optimum_items[block_length];
+ 
+ 	do {
+-		u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-		u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++		u32 length = *cur_node & OPTIMUM_LEN_MASK;
++		u32 offset = *cur_node >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 		if (length == 1) {
+ 			/* Literal */
+@@ -3356,35 +3343,36 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			   const u32 block_length,
+ 			   const struct lz_match *cache_ptr)
+ {
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
+-	struct deflate_optimum_node *cur_node = end_node;
++	u32 * const cost_to_end = c->p.n.optimum_cost_to_end;
++	u32 * const items = c->p.n.optimum_items;
++	u32 pos = block_length;
++	u32 next_cost = 0; /* cost_to_end[pos] */
+ 
+-	cur_node->cost_to_end = 0;
++	cost_to_end[pos] = 0;
+ 	do {
+ 		unsigned num_matches;
+ 		u32 literal;
+ 		u32 best_cost_to_end;
++		u32 best_item;
+ 
+-		cur_node--;
++		pos--;
+ 		cache_ptr--;
+ 
+ 		num_matches = cache_ptr->length;
+ 		literal = cache_ptr->offset;
+ 
+ 		/* It's always possible to choose a literal. */
+-		best_cost_to_end = c->p.n.costs.literal[literal] +
+-				   (cur_node + 1)->cost_to_end;
+-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++		best_cost_to_end = c->p.n.costs.literal[literal] + next_cost;
++		best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
+ 
+ 		/* Also consider matches if there are any. */
+ 		if (num_matches) {
+ 			const struct lz_match *match;
++			const u32 *cte = &cost_to_end[pos];
+ 			u32 len;
++			u32 max_len;
+ 			u32 offset;
+-			u32 offset_slot;
+ 			u32 offset_cost;
+-			u32 cost_to_end;
+ 
+ 			/*
+ 			 * Consider each length from the minimum
+@@ -3395,30 +3383,35 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			 * to be optimal due to the possibility of a larger
+ 			 * offset costing less than a smaller offset to code,
+ 			 * this is a very useful heuristic.
++			 *
++			 * The lengths are processed in a single loop, advancing
++			 * to the next match in a branchless way, as the loop
++			 * trip count of a per-match loop is hard to predict.
+ 			 */
+ 			match = cache_ptr - num_matches;
+-			len = DEFLATE_MIN_MATCH_LEN;
+-			do {
++			max_len = cache_ptr[-1].length;
++			for (len = DEFLATE_MIN_MATCH_LEN; len <= max_len; len++) {
++				u32 cost, item;
++				bool better;
++
++				match += (len > match->length);
+ 				offset = match->offset;
+-				offset_slot = c->p.n.offset_slot_full[offset];
+-				offset_cost =
+-					c->p.n.costs.offset_slot[offset_slot];
+-				do {
+-					cost_to_end = offset_cost +
+-						c->p.n.costs.length[len] +
+-						(cur_node + len)->cost_to_end;
+-					if (cost_to_end < best_cost_to_end) {
+-						best_cost_to_end = cost_to_end;
+-						cur_node->item = len |
+-							(offset <<
+-							 OPTIMUM_OFFSET_SHIFT);
+-					}
+-				} while (++len <= match->length);
+-			} while (++match != cache_ptr);
++				offset_cost = c->p.n.costs.offset_slot[
++					c->p.n.offset_slot_full[offset]];
++				cost = offset_cost + c->p.n.costs.length[len] +
++				       cte[len];
++				item = len | (offset << OPTIMUM_OFFSET_SHIFT);
++				better = cost < best_cost_to_end;
++				best_item = better ? item : best_item;
++				best_cost_to_end = better ?
++					cost : best_cost_to_end;
++			}
+ 			cache_ptr -= num_matches;
+ 		}
+-		cur_node->cost_to_end = best_cost_to_end;
+-	} while (cur_node != &c->p.n.optimum_nodes[0]);
++		items[pos] = best_item;
++		cost_to_end[pos] = best_cost_to_end;
++		next_cost = best_cost_to_end;
++	} while (pos != 0);
+ 
+ 	deflate_reset_symbol_frequencies(c);
+ 	deflate_tally_item_list(c, block_length);
+@@ -3471,8 +3464,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 	 */
+ 	for (i = block_length;
+ 	     i <= MIN(block_length - 1 + DEFLATE_MAX_MATCH_LEN,
+-		      ARRAY_LEN(c->p.n.optimum_nodes) - 1); i++)
+-		c->p.n.optimum_nodes[i].cost_to_end = 0x80000000;
++		      ARRAY_LEN(c->p.n.optimum_cost_to_end) - 1); i++)
++		c->p.n.optimum_cost_to_end[i] = 0x80000000;
+ 
+ 	/*
+ 	 * Sometimes a static Huffman block ends up being cheapest, particularly
+@@ -3485,7 +3478,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 
+ 		deflate_set_costs_from_codes(c, &c->static_codes.lens);
+ 		deflate_find_min_cost_path(c, block_length, cache_ptr);
+-		static_cost = c->p.n.optimum_nodes[0].cost_to_end / BIT_COST;
++		static_cost = c->p.n.optimum_cost_to_end[0] / BIT_COST;
+ 		static_cost += 7; /* for the end-of-block symbol */
+ 
+ 		/* Restore c->p.n.costs. */
+@@ -3505,7 +3498,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		/*
+ 		 * Compute the exact cost of the block if the path were to be
+ 		 * used.  Note that this differs from
+-		 * c->p.n.optimum_nodes[0].cost_to_end in that true_cost uses
++		 * c->p.n.optimum_cost_to_end[0] in that true_cost uses
+ 		 * the actual Huffman codes instead of c->p.n.costs.
+ 		 */
+ 		true_cost = deflate_compute_true_cost(c);

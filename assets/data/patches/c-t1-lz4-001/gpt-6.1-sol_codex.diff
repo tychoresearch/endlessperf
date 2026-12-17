@@ -1,0 +1,219 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+index ee915ca7..b5985bac 100644
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -723,13 +723,17 @@ static const U32 LZ4_skipTrigger = 6;  /* Increase this value ==> compression ru
+ /*-************************************
+ *  Local Structures and types
+ **************************************/
+-typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
++typedef enum { clearedTable = 0, byPtr, byU32, byU16, byU32Relative } tableType_t;
+ 
+ /**
+  * This enum distinguishes several different modes of accessing previous
+  * content in the stream.
+  *
+  * - noDict        : There is no preceding content.
++ * - noDictSmall   : Like noDict, with a cleared U32 table, zero-based indexes,
++ *                   and the last searchable position within LZ4_DISTANCE_MAX.
++ *                   With dictSmall, an empty bucket must be distinguished
++ *                   from the input's first byte.
+  * - withPrefix64k : Table entries up to ctx->dictSize before the current blob
+  *                   blob being compressed are valid and refer to the preceding
+  *                   content (of length ctx->dictSize), which is available
+@@ -748,7 +752,7 @@ typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
+  *                   content, and matches are found by looking in the ctx
+  *                   ->dictCtx->hashTable.
+  */
+-typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
++typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx, noDictSmall } dict_directive;
+ typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
+ 
+ 
+@@ -819,6 +823,7 @@ LZ4_FORCE_INLINE void LZ4_clearHash(U32 h, void* tableBase, tableType_t const ta
+     switch (tableType)
+     {
+     default: /* fallthrough */
++    case byU32Relative: /* fallthrough */
+     case clearedTable: { /* illegal! */ assert(0); return; }
+     case byPtr: { const BYTE** hashTable = (const BYTE**)tableBase; hashTable[h] = NULL; return; }
+     case byU32: { U32* hashTable = (U32*) tableBase; hashTable[h] = 0; return; }
+@@ -832,6 +837,7 @@ LZ4_FORCE_INLINE void LZ4_putIndexOnHash(U32 idx, U32 h, void* tableBase, tableT
+     {
+     default: /* fallthrough */
+     case clearedTable: /* fallthrough */
++    case byU32Relative: /* fallthrough */
+     case byPtr: { /* illegal! */ assert(0); return; }
+     case byU32: { U32* hashTable = (U32*) tableBase; hashTable[h] = idx; return; }
+     case byU16: { U16* hashTable = (U16*) tableBase; assert(idx < 65536); hashTable[h] = (U16)idx; return; }
+@@ -875,6 +881,28 @@ LZ4_FORCE_INLINE U32 LZ4_getIndexOnHash(U32 h, const void* tableBase, tableType_
+     assert(0); return 0;  /* forbidden case */
+ }
+ 
++/* Independent blocks can leave their table indexed relative to the input.
++ * Rebase it only when the next operation actually needs that history. The
++ * low three bits of tableType hold byU32Relative; the upper bits hold the
++ * one-based bucket for input position zero (zero means no position inserted).
++ * currentOffset and dictSize retain their usual absolute values.
++ */
++static void LZ4_rebaseTable(LZ4_stream_t_internal* cctx)
++{
++    if ((cctx->tableType & 7) == byU32Relative) {
++        U32 const startIndex = cctx->currentOffset - cctx->dictSize;
++        U32 const firstH = cctx->tableType >> 3;
++        U32 h;
++        if (cctx->dictSize != 0) {
++            for (h = 0; h < LZ4_HASH_SIZE_U32; ++h)
++                cctx->hashTable[h] += cctx->hashTable[h] != 0 ? startIndex : 0;
++            if (firstH != 0 && cctx->hashTable[firstH - 1] == 0)
++                cctx->hashTable[firstH - 1] = startIndex;
++        }
++        cctx->tableType = byU32;
++    }
++}
++
+ static const BYTE* LZ4_getPositionOnHash(U32 h, const void* tableBase, tableType_t tableType)
+ {
+     assert(tableType == byPtr); (void)tableType;
+@@ -893,6 +921,9 @@ LZ4_FORCE_INLINE void
+ LZ4_prepareTable(LZ4_stream_t_internal* const cctx,
+            const int inputSize,
+            const tableType_t tableType) {
++    /* A reset discards relative entries, all of which precede currentOffset.
++     * They can be treated just like stale entries in a regular U32 table. */
++    if ((cctx->tableType & 7) == byU32Relative) cctx->tableType = byU32;
+     /* If the table hasn't been used, it's guaranteed to be zeroed out, and is
+      * therefore safe to use no matter what mode we're in. Otherwise, we figure
+      * out if it's safe to leave as is or whether it needs to be reset.
+@@ -986,6 +1017,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+ 
+     U32 offset = 0;
+     U32 forwardH;
++    U32 firstH = 0;
+ 
+     DEBUGLOG(5, "LZ4_compress_generic_validated: srcSize=%i, tableType=%u", inputSize, tableType);
+     assert(ip != NULL);
+@@ -1014,6 +1046,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+ 
+     /* First Byte */
+     {   U32 const h = LZ4_hashPosition(ip, tableType);
++        firstH = h;
+         if (tableType == byPtr) {
+             LZ4_putPositionOnHash(ip, h, cctx->hashTable, byPtr);
+         } else {
+@@ -1096,15 +1129,17 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                 LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+ 
+                 DEBUGLOG(7, "candidate at pos=%u  (offset=%u \n", matchIndex, current - matchIndex);
+-                if ((dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
++                if (dictDirective != noDictSmall && (dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
+                 assert(matchIndex < current);
+-                if ( ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
++                if ( dictDirective != noDictSmall
++                  && ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
+                   && (matchIndex+LZ4_DISTANCE_MAX < current)) {
+                     continue;
+                 } /* too far */
+                 assert((current - matchIndex) <= LZ4_DISTANCE_MAX);  /* match now expected within distance */
+ 
+-                if (LZ4_read32(match) == LZ4_read32(ip)) {
++                if ((LZ4_read32(match) == LZ4_read32(ip))
++                  && (dictDirective != noDictSmall || dictIssue != dictSmall || matchIndex != 0 || h == firstH)) {
+                     if (maybe_extMem) offset = current - matchIndex;
+                     break;   /* match found */
+                 }
+@@ -1293,9 +1328,10 @@ _next_match:
+             }
+             LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+             assert(matchIndex < current);
+-            if ( ((dictIssue==dictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
+-              && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
+-              && (LZ4_read32(match) == LZ4_read32(ip)) ) {
++            if ( ((dictIssue==dictSmall && dictDirective != noDictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
++              && ((dictDirective == noDictSmall || ((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX))) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
++              && (LZ4_read32(match) == LZ4_read32(ip))
++              && (dictDirective != noDictSmall || dictIssue != dictSmall || matchIndex != 0 || h == firstH) ) {
+                 token=op++;
+                 *token=0;
+                 if (maybe_extMem) offset = current - matchIndex;
+@@ -1698,6 +1734,7 @@ void LZ4_attach_dictionary(LZ4_stream_t* workingStream, const LZ4_stream_t* dict
+ static void LZ4_renormDictT(LZ4_stream_t_internal* LZ4_dict, int nextSize)
+ {
+     assert(nextSize >= 0);
++    LZ4_rebaseTable(LZ4_dict);
+     if (LZ4_dict->currentOffset + (unsigned)nextSize > 0x80000000) {   /* potential ptrdiff_t overflow (32-bits mode) */
+         /* rescale hash table */
+         U32 const delta = LZ4_dict->currentOffset - 64 KB;
+@@ -1715,6 +1752,36 @@ static void LZ4_renormDictT(LZ4_stream_t_internal* LZ4_dict, int nextSize)
+ }
+ 
+ 
++static int LZ4_compress_independent(LZ4_stream_t_internal* streamPtr,
++                                  const char* source, char* dest,
++                                  int inputSize, int acceleration)
++{
++    U32 const startIndex = streamPtr->currentOffset;
++    int const fresh = startIndex == 0;
++    int result;
++    U32 h;
++    assert(streamPtr->dictSize == 0 && streamPtr->dictCtx == NULL);
++    assert(inputSize > 0 && inputSize <= LZ4_DISTANCE_MAX + MFLIMIT);
++    /* For these sizes clearing beats checking stale entries.
++     * Relative indexes also make the distance check unnecessary.
++     * Keep the absolute offset for subsequent dependent blocks. */
++    MEM_INIT(streamPtr->hashTable, 0, LZ4_HASHTABLESIZE);
++    streamPtr->currentOffset = 0;
++    if (fresh)
++        result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0, notLimited, byU32, noDictSmall, noDictIssue, acceleration);
++    else
++        result = LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0, notLimited, byU32, noDictSmall, dictSmall, acceleration);
++    /* Empty buckets compare safely against source[0], but only
++     * its own hash bucket may match it on a restarted stream. */
++    if (!fresh) {
++        h = inputSize >= LZ4_minLength ? LZ4_hashPosition(source, byU32) + 1 : 0;
++        streamPtr->tableType = byU32Relative | (h << 3);
++    }
++    streamPtr->currentOffset += startIndex;
++    return result;
++}
++
++
+ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+                                 const char* source, char* dest,
+                                 int inputSize, int maxOutputSize,
+@@ -1730,6 +1797,25 @@ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+     if (acceleration < 1) acceleration = LZ4_ACCELERATION_DEFAULT;
+     if (acceleration > LZ4_ACCELERATION_MAX) acceleration = LZ4_ACCELERATION_MAX;
+ 
++    /* A new stream has no dictionary, even when the hash table is reused.
++     * Specialize it to avoid dictionary checks and, when dst is large enough,
++     * output bounds checks in the match loop.
++     */
++    if (streamPtr->dictSize == 0 && streamPtr->dictCtx == NULL && inputSize > 0) {
++        streamPtr->dictionary = (const BYTE*)source;
++        if (maxOutputSize >= LZ4_compressBound(inputSize)) {
++            if (inputSize >= LZ4_HASHTABLESIZE / 16 && inputSize <= LZ4_DISTANCE_MAX + MFLIMIT) {
++                return LZ4_compress_independent(streamPtr, source, dest, inputSize, acceleration);
++            }
++            if (streamPtr->currentOffset == 0)
++                return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0, notLimited, byU32, noDict, noDictIssue, acceleration);
++            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0, notLimited, byU32, noDict, dictSmall, acceleration);
++        }
++        if (streamPtr->currentOffset == 0)
++            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, byU32, noDict, noDictIssue, acceleration);
++        return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, byU32, noDict, dictSmall, acceleration);
++    }
++
+     /* invalidate tiny dictionaries */
+     if ( (streamPtr->dictSize < 4)     /* tiny dictionary : not enough for a hash */
+       && (dictEnd != source)           /* prefix mode */
+@@ -1831,6 +1917,9 @@ int LZ4_saveDict (LZ4_stream_t* LZ4_dict, char* safeBuffer, int dictSize)
+     if ((U32)dictSize > 64 KB) { dictSize = 64 KB; } /* useless to define a dictionary > 64 KB */
+     if ((U32)dictSize > dict->dictSize) { dictSize = (int)dict->dictSize; }
+ 
++    if (dictSize > 0) LZ4_rebaseTable(dict);
++    else if ((dict->tableType & 7) == byU32Relative) dict->tableType = byU32;
++
+     if (safeBuffer == NULL) assert(dictSize == 0);
+     if (dictSize > 0) {
+         const BYTE* const previousDictEnd = dict->dictionary + dict->dictSize;

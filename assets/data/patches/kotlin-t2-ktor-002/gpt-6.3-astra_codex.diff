@@ -1,0 +1,194 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+index 5146b85..bfcf76a 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+@@ -101,9 +101,7 @@ public class ByteChannel(public val autoFlush: Boolean = false) : ByteReadChanne
+         if (_writeBuffer.exhausted()) return
+ 
+         synchronized(flushBufferMutex) {
+-            val count = _writeBuffer.size.toInt()
+-            flushBuffer.transferFrom(_writeBuffer)
+-            flushBufferSize += count
++            flushBufferSize += _writeBuffer.transferTo(flushBuffer).toInt()
+         }
+ 
+         resumeSlot<Slot.Read>()
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..b105520 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -133,7 +133,7 @@ public suspend fun ByteReadChannel.copyAndClose(channel: ByteWriteChannel): Long
+  *
+  * @param max the maximum number of characters to read. Default is [Int.MAX_VALUE].
+  * @return a string containing the line read, or null if channel is closed
+- * @throws TooLongLineException if max is reached before encountering a newline or end of input
++ * @throws TooLongLineException if the line contains more than [max] characters
+  */
+ public suspend fun ByteReadChannel.readUTF8Line(max: Int = Int.MAX_VALUE): String? {
+     val result = StringBuilder()
+@@ -363,70 +363,118 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  * @param out the buffer to write the line to
+  * @param max the maximum number of characters to read
+  *
+- * @return `true` if a new line separator was found or max bytes appended. `false` if no new line separator and no bytes read.
+- * @throws TooLongLineException if max is reached before encountering a newline or end of input
++ * @return `true` for a line, including an unterminated final line, or `false` if already at end of input.
++ * @throws TooLongLineException if the line contains more than [max] characters
+  */
+ @OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
+-    if (readBuffer.exhausted()) awaitContent()
+-    if (isClosedForRead) return false
+-
+-    var consumed = 0
+-    while (!isClosedForRead) {
+-        awaitContent()
++    val scanned = readBuffer.buffer.readLineFromHead(out, max)
++    if (scanned == LINE_COMPLETE) return true
++    return readUTF8LineToSlow(out, max, scanned)
++}
+ 
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++private const val LINE_COMPLETE = -1
++private const val UTF8_REPLACEMENT_CHAR = '\uFFFD'
++private const val MAX_UTF8_SEQUENCE_SIZE = 4L
+ 
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
+-            if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
+-            } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
+-                consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++private fun lineTooLong(max: Int): Nothing = throw TooLongLineException("Line exceeds limit of $max characters")
+ 
+-                if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
+-            }
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.readLineFromHead(out: Appendable, max: Int): Int {
++    if (exhausted()) return 0
++    UnsafeBufferOperations.readFromHead(this) { bytes, start, end ->
++        val index = bytes.indexOfLineEnd(start, end)
++        val length = index - start
++        if (index == end) return length
+ 
+-            continue
++        var next = index + 1
++        if (bytes[index] == '\r'.code.toByte()) {
++            if (next == end) return length
++            if (bytes[next] == '\n'.code.toByte()) next++
+         }
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
+-        }
++        if (length > max * MAX_UTF8_SEQUENCE_SIZE) lineTooLong(max)
++        val text = bytes.decodeToString(start, index)
++        if (UTF8_REPLACEMENT_CHAR in text) return length
++        if (text.length > max) lineTooLong(max)
++        out.append(text)
++        next - start
++    }
++    return LINE_COMPLETE
++}
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++private fun ByteArray.indexOfLineEnd(start: Int, end: Int): Int {
++    for (index in start until end) {
++        val byte = this[index].toInt() and 0xff
++        if (byte > '\r'.code) continue
++        if (byte == '\n'.code || byte == '\r'.code) return index
++    }
++    return end
++}
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
+-            }
++@OptIn(InternalAPI::class, InternalIoApi::class)
++private suspend fun ByteReadChannel.readUTF8LineToSlow(out: Appendable, max: Int, scanned: Int): Boolean {
++    var remaining = max
++    var startIndex = scanned
++    while (true) {
++        val source = readBuffer
++        val buffer = source.buffer
++        val end = buffer.indexOfLineEnd(startIndex, remaining, max)
++        startIndex = 0
++        var count = if (end >= 0) end else buffer.completeUtf8Prefix()
++        if (count == 0L && end < 0) {
++            val needed = buffer.size + 1
++            if (!source.request(needed) && !isClosedForRead) awaitContent(needed.toInt())
++            if (readBuffer.remaining >= needed) continue
++            if (buffer.exhausted()) return remaining != max
++            count = buffer.size
++        }
++
++        val text = buffer.readString(count)
++        if (text.length > remaining) lineTooLong(max)
++        out.append(text)
++        remaining -= text.length
++        if (end < 0) continue
+ 
+-            return true
++        if (buffer.readByte() == '\r'.code.toByte()) {
++            if (source.exhausted() && !isClosedForRead) awaitContent()
++            val next = readBuffer.buffer
++            if (!next.exhausted() && next[0] == '\n'.code.toByte()) next.skip(1)
+         }
++        return true
++    }
++}
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.indexOfLineEnd(startIndex: Int, remaining: Int, max: Int): Long {
++    var offset = 0L
++    UnsafeBufferOperations.forEachSegment(this) { context, segment ->
++        context.withData(segment) { bytes, start, end ->
++            val from = if (offset == 0L) start + startIndex else start
++            val index = bytes.indexOfLineEnd(from, end)
++            offset += index - start
++            if (offset > remaining * MAX_UTF8_SEQUENCE_SIZE) lineTooLong(max)
++            if (index < end) return offset
+         }
+     }
++    return -1
++}
+ 
+-    return true
++private fun Buffer.completeUtf8Prefix(): Long {
++    var index = size
++    while (index > 0 && size - index < MAX_UTF8_SEQUENCE_SIZE - 1) {
++        val byte = this[--index].toInt() and 0xff
++        val width = when (byte) {
++            in 0x80..0xbf -> continue
++            in 0xc0..0xdf -> 2
++            in 0xe0..0xef -> 3
++            in 0xf0..0xf7 -> 4
++            else -> return size
++        }
++        if (size - index < width) return index
++        break
++    }
++    return size
+ }
+ 
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)

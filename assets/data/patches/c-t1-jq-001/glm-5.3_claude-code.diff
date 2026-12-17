@@ -1,0 +1,696 @@
+diff --git a/src/jv.c b/src/jv.c
+index 76d2bf8..1ad5e9b 100644
+--- a/src/jv.c
++++ b/src/jv.c
+@@ -1321,6 +1321,14 @@ jv jv_string_sized(const char* str, int len) {
+     jvp_string_copy_replace_bad(str, len);
+ }
+ 
++/* Like jv_string_sized, but the caller guarantees that [str, str+len)
++ * holds valid UTF-8, so no validation pass is needed.  Used by the
++ * JSON parser, which only produces valid UTF-8 (raw input bytes that
++ * were checked as they were scanned, or jvp_utf8_encode output). */
++jv jv_string_sized_valid(const char* str, int len) {
++  return jvp_string_new(str, len);
++}
++
+ jv jv_string_empty(int len) {
+   return jvp_string_empty_new(len);
+ }
+diff --git a/src/jv.h b/src/jv.h
+index 0eac43e..b5466b4 100644
+--- a/src/jv.h
++++ b/src/jv.h
+@@ -132,6 +132,7 @@ jv jv_array_indexes(jv, jv);
+ 
+ jv jv_string(const char*);
+ jv jv_string_sized(const char*, int);
++jv jv_string_sized_valid(const char*, int);
+ jv jv_string_empty(int len);
+ int jv_string_length_bytes(jv);
+ int jv_string_length_codepoints(jv);
+diff --git a/src/jv_parse.c b/src/jv_parse.c
+index fe78054..eb9c8ad 100644
+--- a/src/jv_parse.c
++++ b/src/jv_parse.c
+@@ -51,6 +51,7 @@ struct jv_parser {
+   char* tokenbuf;
+   int tokenpos;
+   int tokenlen;
++  int token_nonascii; /* current string token contains bytes >= 0x80 */
+ 
+   int line, column;
+ 
+@@ -446,63 +447,101 @@ static int unhex4(char* hex) {
+   return r;
+ }
+ 
++/* escape lookup table for the second character of a backslash escape */
++static const char esc_lookup[256] = {
++  ['\\'] = '\\', ['"'] = '"', ['/'] = '/',
++  ['b'] = '\b', ['f'] = '\f', ['t'] = '\t', ['n'] = '\n', ['r'] = '\r',
++  ['u'] = 'u',
++};
++
++/* find the first byte that is '"', '\\' or < 0x20, scanning a word at a time */
++static inline const char* scan_plain_run(const char* q, const char* send) {
++#define HASZERO64(x) (((x) - 0x0101010101010101ULL) & ~(x) & 0x8080808080808080ULL)
++#define HASQUOTE(w)  HASZERO64((w) ^ 0x2222222222222222ULL)
++#define HASBSLASH(w) HASZERO64((w) ^ 0x5C5C5C5C5C5C5C5CULL)
++#define HASLT20(w)   HASZERO64((w) & 0xE0E0E0E0E0E0E0E0ULL)
++  while (send - q >= 8) {
++    uint64_t w;
++    memcpy(&w, q, 8);
++    if (HASQUOTE(w) | HASBSLASH(w) | HASLT20(w))
++      break;
++    q += 8;
++  }
++#undef HASZERO64
++#undef HASQUOTE
++#undef HASBSLASH
++#undef HASLT20
++  while (q < send) {
++    unsigned char c = (unsigned char)*q;
++    if (c == '"' || c == '\\' || c < 0x20)
++      break;
++    q++;
++  }
++  return q;
++}
++
+ static pfunc found_string(struct jv_parser* p) {
+   char* in = p->tokenbuf;
+   char* out = p->tokenbuf;
+   char* end = p->tokenbuf + p->tokenpos;
+ 
+   while (in < end) {
+-    char c = *in++;
+-    if (c == '\\') {
+-      if (in >= end)
+-        return "Expected escape character at end of string";
+-      c = *in++;
+-      switch (c) {
+-      case '\\':
+-      case '"':
+-      case '/': *out++ = c;    break;
+-      case 'b': *out++ = '\b'; break;
+-      case 'f': *out++ = '\f'; break;
+-      case 't': *out++ = '\t'; break;
+-      case 'n': *out++ = '\n'; break;
+-      case 'r': *out++ = '\r'; break;
+-
+-      case 'u':
+-        /* ahh, the complicated case */
+-        if (in + 4 > end)
+-          return "Invalid \\uXXXX escape";
+-        int hexvalue = unhex4(in);
+-        if (hexvalue < 0)
+-          return "Invalid characters in \\uXXXX escape";
+-        unsigned long codepoint = (unsigned long)hexvalue;
+-        in += 4;
+-        if (0xD800 <= codepoint && codepoint <= 0xDBFF) {
+-          /* who thought UTF-16 surrogate pairs were a good idea? */
+-          if (in + 6 > end || in[0] != '\\' || in[1] != 'u')
+-            return "Invalid \\uXXXX\\uXXXX surrogate pair escape";
+-          unsigned long surrogate = unhex4(in+2);
+-          if (!(0xDC00 <= surrogate && surrogate <= 0xDFFF))
+-            return "Invalid \\uXXXX\\uXXXX surrogate pair escape";
+-          in += 6;
+-          codepoint = 0x10000 + (((codepoint - 0xD800) << 10)
+-                                 |(surrogate - 0xDC00));
+-        }
+-        if (codepoint > 0x10FFFF)
+-          codepoint = 0xFFFD; // U+FFFD REPLACEMENT CHARACTER
+-        out += jvp_utf8_encode(codepoint, out);
+-        break;
+-
+-      default:
++    /* bulk copy of plain bytes (no backslash, no control char) */
++    char* start = in;
++    in = (char*)scan_plain_run(in, end);
++    if (in > start) {
++      if (out != start)
++        memmove(out, start, in - start);
++      out += in - start;
++    }
++    if (in >= end)
++      break;
++    if (*in != '\\') {
++      return "Invalid string: control characters from U+0000 through U+001F must be escaped";
++    }
++    in++;  /* past the backslash */
++    if (in >= end)
++      return "Expected escape character at end of string";
++    {
++      char c = *in++;
++      char e = esc_lookup[(unsigned char)c];
++      if (e == 0)
+         return "Invalid escape";
++      if (e != 'u') {
++        *out++ = e;
++        continue;
+       }
+-    } else {
+-      if (!(c & ~0x1F))
+-        return "Invalid string: control characters from U+0000 through U+001F must be escaped";
+-      *out++ = c;
++      /* ahh, the complicated case */
++      if (in + 4 > end)
++        return "Invalid \\uXXXX escape";
++      int hexvalue = unhex4(in);
++      if (hexvalue < 0)
++        return "Invalid characters in \\uXXXX escape";
++      unsigned long codepoint = (unsigned long)hexvalue;
++      in += 4;
++      if (0xD800 <= codepoint && codepoint <= 0xDBFF) {
++        /* who thought UTF-16 surrogate pairs were a good idea? */
++        if (in + 6 > end || in[0] != '\\' || in[1] != 'u')
++          return "Invalid \\uXXXX\\uXXXX surrogate pair escape";
++        unsigned long surrogate = unhex4(in+2);
++        if (!(0xDC00 <= surrogate && surrogate <= 0xDFFF))
++          return "Invalid \\uXXXX\\uXXXX surrogate pair escape";
++        in += 6;
++        codepoint = 0x10000 + (((codepoint - 0xD800) << 10)
++                               |(surrogate - 0xDC00));
++      }
++      if (codepoint > 0x10FFFF)
++        codepoint = 0xFFFD; // U+FFFD REPLACEMENT CHARACTER
++      if (codepoint > 0x7F) p->token_nonascii = 1;
++      out += jvp_utf8_encode(codepoint, out);
+     }
+   }
+-  TRY(value(p, jv_string_sized(p->tokenbuf, out - p->tokenbuf)));
++  /* If every byte we produced is ASCII, the string is valid UTF-8 by
++   * construction and the validation pass in jv_string_sized is redundant */
++  TRY(value(p, p->token_nonascii ? jv_string_sized(p->tokenbuf, out - p->tokenbuf)
++                                 : jv_string_sized_valid(p->tokenbuf, out - p->tokenbuf)));
+   p->tokenpos = 0;
++  p->token_nonascii = 0;
+   return 0;
+ }
+ 
+@@ -690,6 +729,7 @@ static pfunc scan(struct jv_parser* p, char ch, jv* out) {
+       break;
+     case QUOTE:
+       p->st = JV_PARSER_STRING;
++      p->token_nonascii = 0;
+       break;
+     case STRUCTURE:
+       TRY(token(p, ch));
+@@ -705,6 +745,8 @@ static pfunc scan(struct jv_parser* p, char ch, jv* out) {
+       if (check_done(p, out)) answer = OK;
+     } else {
+       TRY(tokenadd(p, ch));
++      if ((unsigned char)ch >= 0x80)
++        p->token_nonascii = 1;
+       if (ch == '\\' && p->st == JV_PARSER_STRING) {
+         p->st = JV_PARSER_STRING_ESCAPE;
+       } else {
+@@ -754,6 +796,10 @@ static jv make_error(struct jv_parser* p, const char *fmt, ...) {
+   return jv_invalid_with_msg(e);
+ }
+ 
++/* wrapper so the bulk string loop can call value() although a local
++ * variable of the same name is in scope there */
++static pfunc value_add(struct jv_parser* p, jv val) { return value(p, val); }
++
+ jv jv_parser_next(struct jv_parser* p) {
+   if (p->eof)
+     return jv_invalid();
+@@ -762,9 +808,101 @@ jv jv_parser_next(struct jv_parser* p) {
+   jv value = jv_invalid();
+   if ((p->flags & JV_PARSE_STREAMING) && stream_check_done(p, &value))
+     return value;
+-  char ch;
++  char ch = 0;
+   presult msg = 0;
+   while (!msg && p->curr_buf_pos < p->curr_buf_length) {
++    if (p->st == JV_PARSER_STRING) {
++      /* Bulk-scan the body of a string: runs of bytes that need no
++       * special handling are copied straight into the token buffer.
++       * This is the hot loop for string-heavy input. */
++      const char* buf = p->curr_buf;
++      const char* send = buf + p->curr_buf_length;
++      int pos = p->curr_buf_pos;
++      while (pos < p->curr_buf_length) {
++        const char* s = buf + pos;
++        const char* q = scan_plain_run(s, send);
++        if (q > s && q < send && *q == '"' && p->tokenpos == 0 && !p->token_nonascii) {
++          /* The whole string is one plain run ending at the closing quote:
++           * build it directly from the input buffer, skipping the token
++           * buffer copy, the escape rescan, and (when the bytes are all
++           * ASCII) the UTF-8 validation. */
++          size_t n = q - s;
++          int ascii_only = 1;
++          for (size_t k = 0; k < n; k++)
++            if ((unsigned char)s[k] >= 0x80) { ascii_only = 0; break; }
++          jv sv = ascii_only ? jv_string_sized_valid(s, (int)n)
++                             : jv_string_sized(s, (int)n);
++          p->column += n + 1;  /* the run plus the closing quote */
++          pos += n + 1;
++          msg = value_add(p, sv);
++          p->st = JV_PARSER_NORMAL;
++          /* record the position even on error (see comment below) */
++          p->curr_buf_pos = pos;
++          if (!msg && check_done(p, &value)) {
++            return value;
++          }
++          if (msg) break;
++          goto resume_per_char;
++        }
++        if (q > s) {
++          /* make room, then copy the plain run in one go */
++          size_t n = q - s;
++          while (p->tokenlen - p->tokenpos < (int)n + 1) {
++            if (p->tokenlen > INT_MAX / 2) {
++              msg = "Token too long";
++              break;
++            }
++            p->tokenlen *= 2;
++            p->tokenbuf = jv_mem_realloc(p->tokenbuf, p->tokenlen);
++          }
++          if (msg) break;  /* "Token too long": position stays, error paths resync */
++          memcpy(p->tokenbuf + p->tokenpos, s, n);
++          p->tokenpos += n;
++          /* remember whether the run had any non-ASCII bytes, so the
++           * UTF-8 validation pass can be skipped when it cannot fail */
++          for (size_t k = 0; k < n; k++)
++            if ((unsigned char)s[k] >= 0x80) { p->token_nonascii = 1; break; }
++          p->column += n;  /* scan() would count one column per byte */
++          pos += n;
++        }
++        if (pos >= p->curr_buf_length)
++          break;
++        ch = buf[pos++];
++        if (ch == '"') {
++          p->column++;
++          msg = found_string(p);
++          p->st = JV_PARSER_NORMAL;
++          /* The position must be recorded even on error: the error paths
++           * below (especially the SEQ resync path, which keeps the buffer)
++           * resume from curr_buf_pos, and the per-character parser would
++           * already have consumed this byte */
++          p->curr_buf_pos = pos;
++          if (!msg && check_done(p, &value)) {
++            return value;
++          }
++          if (msg) break;
++          /* string closed but the overall value is not complete yet */
++          goto resume_per_char;
++        } else {
++          /* '\\' or a control character: hand it to scan() so that
++           * every path (error messages, column accounting, RS handling
++           * in SEQ mode, escape-state transitions) behaves exactly as
++           * the per-character parser would */
++          p->curr_buf_pos = pos;
++          if (ch < 0x20) {
++            /* scan() will see this byte itself */
++            goto scan_one;
++          }
++          p->column++;
++          msg = tokenadd(p, ch);
++          p->st = JV_PARSER_STRING_ESCAPE;
++          break;
++        }
++      }
++      if (!msg)
++        p->curr_buf_pos = pos;
++      continue; /* buffer exhausted mid-string, or handed back to per-char loop */
++    }
+     ch = p->curr_buf[p->curr_buf_pos++];
+     if (p->st == JV_PARSER_WAITING_FOR_RS) {
+       if (ch == '\n') {
+@@ -777,7 +915,9 @@ jv jv_parser_next(struct jv_parser* p) {
+         p->st = JV_PARSER_NORMAL;
+       continue; // need to resync, wait for RS
+     }
++    scan_one:
+     msg = scan(p, ch, &value);
++    resume_per_char: ;
+   }
+   if (msg == OK) {
+     return value;
+diff --git a/src/jv_print.c b/src/jv_print.c
+index 9492420..22630e8 100644
+--- a/src/jv_print.c
++++ b/src/jv_print.c
+@@ -2,6 +2,7 @@
+ #include <stdio.h>
+ #include <float.h>
+ #include <string.h>
++#include <stdint.h>
+ 
+ #include "jv.h"
+ #include "jv_dtoa.h"
+@@ -89,18 +90,80 @@ int jq_set_colors(const char *code_str) {
+   return 1;
+ }
+ 
+-static void put_buf(const char *s, int len, FILE *fout, jv *strout, int is_tty) {
+-  if (strout) {
+-    *strout = jv_string_append_buf(*strout, s, len);
+-  } else {
+-    if (len == -1)
+-      len = strlen(s);
+-    priv_fwrite(s, len, fout, is_tty); /* see util.h */
++/*
++ * Buffered output.  Printing goes through a large buffer that is flushed to
++ * the FILE (or to the jv string) only when full, which turns the storm of
++ * single-byte writes into a few bulk ones.
++ */
++#define PBUF_SIZE 65536
++
++struct pbuf {
++  char data[PBUF_SIZE];
++  size_t len;
++  FILE *fout;
++  jv *strout;
++  int is_tty;
++};
++
++/* Flush the pending bytes.  Leaves room for at least one more byte so that
++ * callers which write without checking can never overflow. */
++static void pbuf_flush(struct pbuf *b) {
++  if (b->len) {
++    if (b->strout) {
++      *b->strout = jv_string_append_buf(*b->strout, b->data, b->len);
++    } else {
++      priv_fwrite(b->data, b->len, b->fout, b->is_tty); /* see util.h */
++    }
++    b->len = 0;
+   }
+ }
+ 
++/* Reserve space for `n` more bytes and return a pointer to write at */
++static inline char *pbuf_reserve(struct pbuf *b, size_t n) {
++  if (b->len + n > PBUF_SIZE)
++    pbuf_flush(b);
++  return b->data + b->len;
++}
++
++static inline void pbuf_advance(struct pbuf *b, size_t n) {
++  b->len += n;
++}
++
++static inline void pbuf_put_buf(struct pbuf *b, const char *s, size_t n) {
++  if (n > PBUF_SIZE - b->len) {
++    pbuf_flush(b);
++    if (n >= PBUF_SIZE) {
++      /* doesn't fit in the buffer: write it directly */
++      if (b->strout) {
++        *b->strout = jv_string_append_buf(*b->strout, s, n);
++      } else {
++        priv_fwrite(s, n, b->fout, b->is_tty); /* see util.h */
++      }
++      return;
++    }
++  }
++  memcpy(b->data + b->len, s, n);
++  b->len += n;
++}
++
++static inline void pbuf_put_char(struct pbuf *b, char c) {
++  if (b->len == PBUF_SIZE)
++    pbuf_flush(b);
++  b->data[b->len++] = c;
++}
++
++/* The generic entry points keep their original signature; they wrap the
++ * buffer, which is passed around as an extra parameter. */
++static struct pbuf *g_pbuf;
++
++static void put_buf(const char *s, int len, FILE *fout, jv *strout, int is_tty) {
++  if (len == -1)
++    len = strlen(s);
++  pbuf_put_buf(g_pbuf, s, len);
++}
++
+ static void put_char(char c, FILE* fout, jv* strout, int T) {
+-  put_buf(&c, 1, fout, strout, T);
++  pbuf_put_char(g_pbuf, c);
+ }
+ 
+ static void put_str(const char* s, FILE* fout, jv* strout, int T) {
+@@ -118,71 +181,116 @@ static void put_indent(int n, int flags, FILE* fout, jv* strout, int T) {
+   }
+ }
+ 
++static const char dump_hexdigits[] = "0123456789abcdef";
++
++/* Copy `n` plain bytes, flushing as needed */
++static void dump_plain(struct pbuf *b, const char* s, size_t n) {
++  pbuf_put_buf(b, s, n);
++}
++
+ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+   assert(jv_get_kind(str) == JV_KIND_STRING);
+-  const char* i = jv_string_value(str);
+-  const char* end = i + jv_string_length_bytes(jv_copy(str));
+-  const char* cstart;
++  struct pbuf *b = g_pbuf; /* F, S, T are recorded in b */
++  (void)F; (void)S; (void)T;
++  const unsigned char* i = (const unsigned char*)jv_string_value(str);
++  const unsigned char* end = i + jv_string_length_bytes(jv_copy(str));
+   int c = 0;
+-  char buf[32];
+-  put_char('"', F, S, T);
+-  while ((i = jvp_utf8_next((cstart = i), end, &c))) {
+-    assert(c != -1);
+-    int unicode_escape = 0;
+-    if (0x20 <= c && c <= 0x7E) {
+-      // printable ASCII
+-      if (c == '"' || c == '\\') {
+-        put_char('\\', F, S, T);
+-      }
+-      put_char(c, F, S, T);
+-    } else if (c < 0x20 || c == 0x7F) {
+-      // ASCII control character
+-      switch (c) {
+-      case '\b':
+-        put_char('\\', F, S, T);
+-        put_char('b', F, S, T);
+-        break;
+-      case '\t':
+-        put_char('\\', F, S, T);
+-        put_char('t', F, S, T);
+-        break;
+-      case '\r':
+-        put_char('\\', F, S, T);
+-        put_char('r', F, S, T);
+-        break;
+-      case '\n':
+-        put_char('\\', F, S, T);
+-        put_char('n', F, S, T);
+-        break;
+-      case '\f':
+-        put_char('\\', F, S, T);
+-        put_char('f', F, S, T);
+-        break;
+-      default:
+-        unicode_escape = 1;
+-        break;
++  const char *hexdigits = dump_hexdigits;
++  pbuf_put_char(b, '"');
++  while (i < end) {
++    /* bulk copy of plain bytes */
++    const unsigned char *p = i;
++    if (!ascii_only) {
++      /* stop at '"', '\\', <0x20, DEL; runs of anything else (incl. UTF-8)
++       * can be copied verbatim */
++      while (end - p >= 8) {
++        uint64_t w;
++        memcpy(&w, p, 8);
++#define HASZERO64(x) (((x) - 0x0101010101010101ULL) & ~(x) & 0x8080808080808080ULL)
++        if (HASZERO64(w ^ 0x2222222222222222ULL) |      /* '"' */
++            HASZERO64(w ^ 0x5C5C5C5C5C5C5C5CULL) |      /* '\\' */
++            HASZERO64(w ^ 0x7F7F7F7F7F7F7F7FULL) |      /* DEL */
++            HASZERO64(w & 0xE0E0E0E0E0E0E0E0ULL))       /* < 0x20 */
++          break;
++#undef HASZERO64
++        p += 8;
+       }
+-    } else {
+-      if (ascii_only) {
+-        unicode_escape = 1;
++    }
++    while (p < end && *p >= 0x20 && *p != 0x7F && *p != '"' && *p != '\\' && (*p < 0x80 || !ascii_only))
++      p++;
++    if (p > i) {
++      dump_plain(b, (const char*)i, p - i);
++      i = p;
++      continue;
++    }
++    /* one character needing escapes */
++    if (*i < 0x20 || *i == 0x7F) {
++      /* control character or DEL */
++      static const char ctrl[0x20] = {
++        'u','u','u','u','u','u','u','u','b','t','n','u','f','r','u','u',
++        'u','u','u','u','u','u','u','u','u','u','u','u','u','u','u','u',
++      };
++      unsigned cv = *i;
++      char c0 = cv < 0x20 ? ctrl[cv] : 'u';
++      char *q;
++      if (c0 != 'u') {
++        q = pbuf_reserve(b, 2);
++        q[0] = '\\'; q[1] = c0;
++        pbuf_advance(b, 2);
+       } else {
+-        put_buf(cstart, i - cstart, F, S, T);
++        q = pbuf_reserve(b, 6);
++        q[0] = '\\'; q[1] = 'u'; q[2] = '0'; q[3] = '0';
++        q[4] = hexdigits[cv >> 4];
++        q[5] = hexdigits[cv & 0xF];
++        pbuf_advance(b, 6);
+       }
++      i++;
++      continue;
+     }
+-    if (unicode_escape) {
+-      if (c <= 0xffff) {
+-        snprintf(buf, sizeof(buf), "\\u%04x", c);
++    if (*i < 0x80) {
++      /* '"' or '\\' */
++      char *q = pbuf_reserve(b, 2);
++      q[0] = '\\';
++      q[1] = (char)*i;
++      pbuf_advance(b, 2);
++      i++;
++      continue;
++    }
++    /* multi-byte UTF-8 */
++    {
++      const char* cstart = (const char*)i;
++      i = (const unsigned char*)jvp_utf8_next(cstart, (const char*)end, &c);
++      if (ascii_only) {
++        if (c <= 0xffff) {
++          char *q = pbuf_reserve(b, 6);
++          q[0] = '\\'; q[1] = 'u';
++          q[2] = hexdigits[(c >> 12) & 0xF];
++          q[3] = hexdigits[(c >> 8) & 0xF];
++          q[4] = hexdigits[(c >> 4) & 0xF];
++          q[5] = hexdigits[c & 0xF];
++          pbuf_advance(b, 6);
++        } else {
++          int cp = c - 0x10000;
++          unsigned hi = 0xD800 | ((cp & 0xffc00) >> 10);
++          unsigned lo = 0xDC00 | (cp & 0x003ff);
++          char *q = pbuf_reserve(b, 12);
++          for (int k = 0; k < 2; k++) {
++            unsigned v = k ? lo : hi;
++            q[k*6+0] = '\\'; q[k*6+1] = 'u';
++            q[k*6+2] = hexdigits[(v >> 12) & 0xF];
++            q[k*6+3] = hexdigits[(v >> 8) & 0xF];
++            q[k*6+4] = hexdigits[(v >> 4) & 0xF];
++            q[k*6+5] = hexdigits[v & 0xF];
++          }
++          pbuf_advance(b, 12);
++        }
+       } else {
+-        c -= 0x10000;
+-        snprintf(buf, sizeof(buf), "\\u%04x\\u%04x",
+-                0xD800 | ((c & 0xffc00) >> 10),
+-                0xDC00 | (c & 0x003ff));
++        dump_plain(b, cstart, (const char*)i - cstart);
+       }
+-      put_str(buf, F, S, T);
+     }
+   }
+   assert(c != -1);
+-  put_char('"', F, S, T);
++  pbuf_put_char(b, '"');
+ }
+ 
+ static void put_refcnt(struct dtoa_context* C, int refcnt, FILE *F, jv* S, int T){
+@@ -363,8 +471,23 @@ static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, FI
+   }
+ }
+ 
++/* Dump one value into a fresh buffer.  Everything a single public API call
++ * prints is accumulated and flushed once at the end, so that (for example)
++ * `--unbuffered` output interleaving with stderr still works. */
++static void jv_dump_term_buf(struct dtoa_context* C, jv x, int flags, int indent, FILE* F, jv* S) {
++  struct pbuf b;
++  b.len = 0;
++  b.fout = F;
++  b.strout = S;
++  b.is_tty = (flags & JV_PRINT_ISATTY) ? 1 : 0;
++  g_pbuf = &b;
++  jv_dump_term(C, x, flags, indent, F, S);
++  pbuf_flush(&b);
++  g_pbuf = 0;
++}
++
+ void jv_dumpf(jv x, FILE *f, int flags) {
+-  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, f, 0);
++  jv_dump_term_buf(tsd_dtoa_context_get(), x, flags, 0, f, 0);
+ }
+ 
+ void jv_dump(jv x, int flags) {
+@@ -381,7 +504,7 @@ void jv_show(jv x, int flags) {
+ 
+ jv jv_dump_string(jv x, int flags) {
+   jv s = jv_string("");
+-  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, 0, &s);
++  jv_dump_term_buf(tsd_dtoa_context_get(), x, flags, 0, 0, &s);
+   return s;
+ }
+ 
+diff --git a/src/jv_unicode.c b/src/jv_unicode.c
+index 89d90ea..c9865b4 100644
+--- a/src/jv_unicode.c
++++ b/src/jv_unicode.c
+@@ -1,5 +1,7 @@
+ #include <stdio.h>
+ #include <assert.h>
++#include <stdint.h>
++#include <string.h>
+ #include "jv_unicode.h"
+ #include "jv_utf8_tables.h"
+ 
+@@ -76,9 +78,44 @@ const char* jvp_utf8_next(const char* in, const char* end, int* codepoint_ret) {
+ }
+ 
+ int jvp_utf8_is_valid(const char* in, const char* end) {
++  /* Skip runs of pure ASCII bytes a word at a time; multi-byte sequences
++   * fall back to the full decoder.  An all-ASCII string (the common case)
++   * never enters it. */
++#define HASZERO32(x) (((x) - 0x01010101UL) & ~(x) & 0x80808080UL)
++#define HASNONASCII32(x) ((x) & 0x80808080UL)
++#define HASZERO64(x) (((x) - 0x0101010101010101ULL) & ~(x) & 0x8080808080808080ULL)
++#define HASNONASCII64(x) ((x) & 0x8080808080808080ULL)
++  while (end - in >= 8) {
++    uint64_t w;
++    memcpy(&w, in, 8);
++    if (HASZERO64(w) | HASNONASCII64(w)) break;
++    in += 8;
++  }
++  while (end - in >= 4) {
++    uint32_t w;
++    memcpy(&w, in, 4);
++    if (HASZERO32(w) | HASNONASCII32(w)) break;
++    in += 4;
++  }
+   int codepoint;
+-  while ((in = jvp_utf8_next(in, end, &codepoint))) {
+-    if (codepoint == -1) return 0;
++  while (in < end) {
++    /* decode one multi-byte sequence (we only get here when *in is
++     * non-ASCII), then resume word-at-a-time skipping of ASCII runs */
++    in = jvp_utf8_next(in, end, &codepoint);
++    if (in == NULL || codepoint == -1)
++      return 0;
++    while (end - in >= 8) {
++      uint64_t w;
++      memcpy(&w, in, 8);
++      if (HASZERO64(w) | HASNONASCII64(w)) break;
++      in += 8;
++    }
++    while (end - in >= 4) {
++      uint32_t w;
++      memcpy(&w, in, 4);
++      if (HASZERO32(w) | HASNONASCII32(w)) break;
++      in += 4;
++    }
+   }
+   return 1;
+ }

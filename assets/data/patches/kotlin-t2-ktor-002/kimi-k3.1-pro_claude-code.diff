@@ -1,0 +1,229 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..fe91e1d 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -356,6 +356,96 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+     return max - remaining
+ }
+ 
++// Returns 0 if no complete ASCII line was found, 1 after LF or CRLF, and 2 after a bare CR.
++@OptIn(UnsafeIoApi::class)
++private fun Source.readAsciiLine(out: StringBuilder): Int {
++    var result = 0
++    UnsafeBufferOperations.readFromHead(buffer) { array, start, endExclusive ->
++        for (index in start until endExclusive) {
++            val byte = array[index]
++            if (byte < 0) return@readFromHead 0
++            if (byte != '\r'.code.toByte() && byte != '\n'.code.toByte()) continue
++
++            val length = index - start
++            val chars = CharArray(length)
++            for (offset in 0 until length) {
++                chars[offset] = array[start + offset].toInt().toChar()
++            }
++            out.append(chars)
++
++            if (byte == '\n'.code.toByte()) {
++                result = 1
++                return@readFromHead length + 1
++            }
++            if (index + 1 < endExclusive && array[index + 1] == '\n'.code.toByte()) {
++                result = 1
++                return@readFromHead length + 2
++            }
++
++            result = 2
++            return@readFromHead length + 1
++        }
++        0
++    }
++    return result
++}
++
++// Values below -1 encode a complete UTF-8 prefix length as -length - 1.
++// Long.MIN_VALUE means the head contains only an incomplete UTF-8 sequence.
++@OptIn(UnsafeIoApi::class)
++private fun Source.indexOfLineSeparator(allowPartialLine: Boolean): Long {
++    var result = -1L
++    var headSize = 0
++    var completePrefixSize = 0
++
++    UnsafeBufferOperations.readFromHead(buffer) { array, start, endExclusive ->
++        headSize = endExclusive - start
++        for (index in start until endExclusive) {
++            val byte = array[index]
++            if (byte == '\r'.code.toByte() || byte == '\n'.code.toByte()) {
++                result = (index - start).toLong()
++                break
++            }
++        }
++
++        if (result < 0) {
++            var lead = endExclusive - 1
++            var continuationCount = 0
++            while (lead > start && array[lead].toInt() and 0xc0 == 0x80 && continuationCount < 3) {
++                lead--
++                continuationCount++
++            }
++
++            if (lead >= start) {
++                val firstByte = array[lead].toInt() and 0xff
++                val sequenceSize = when (firstByte) {
++                    in 0xc2..0xdf -> 2
++                    in 0xe0..0xef -> 3
++                    in 0xf0..0xf4 -> 4
++                    else -> 0
++                }
++                completePrefixSize = if (sequenceSize > endExclusive - lead) lead - start else headSize
++            }
++        }
++        0
++    }
++    if (result >= 0) return result
++    if (allowPartialLine && headSize > 0 && completePrefixSize == 0 && remaining == headSize.toLong()) {
++        return Long.MIN_VALUE
++    }
++    if (allowPartialLine && (completePrefixSize > 0 || headSize == 0)) {
++        return -completePrefixSize.toLong() - 1
++    }
++
++    val cr = indexOf('\r'.code.toByte())
++    val lf = indexOf('\n'.code.toByte())
++    return when {
++        cr < 0 -> lf
++        lf < 0 -> cr
++        else -> minOf(cr, lf)
++    }
++}
++
+ /**
+  * Reads a line of UTF-8 characters to the specified [out] buffer.
+  * It recognizes CR, LF and CRLF as a line delimiter.
+@@ -368,25 +458,55 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  */
+ @OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
+-    if (readBuffer.exhausted()) awaitContent()
+-    if (isClosedForRead) return false
+-
+     var consumed = 0
+-    while (!isClosedForRead) {
+-        awaitContent()
++    var first = true
++    while (true) {
++        var source = readBuffer
++        if (source.exhausted()) {
++            awaitContent()
++            source = readBuffer
++            if (source.exhausted()) return !first
++        }
++        first = false
++
++        if (max == Int.MAX_VALUE && out is StringBuilder) {
++            when (source.readAsciiLine(out)) {
++                1 -> return true
++                2 -> {
++                    var next = source
++                    if (next.exhausted()) {
++                        awaitContent()
++                        next = readBuffer
++                    }
++                    if (!next.exhausted() && next.buffer[0] == '\n'.code.toByte()) {
++                        next.discard(1)
++                    }
++                    return true
++                }
++            }
++        }
+ 
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++        val separator = source.indexOfLineSeparator(max == Int.MAX_VALUE)
+ 
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
++        // No new line separator in the current head segment
++        if (separator < 0) {
+             if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
++                val value = when (separator) {
++                    Long.MIN_VALUE -> {
++                        val previousSize = source.remaining
++                        awaitContent(previousSize.toInt() + 1)
++                        source = readBuffer
++                        if (source.remaining > previousSize) continue
++                        source.readString()
++                    }
++                    -1L -> source.readString()
++                    else -> source.readString(-separator - 1)
++                }
+                 out.append(value)
+             } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
++                val count = minOf(max - consumed, source.remaining.toInt())
+                 consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++                out.append(source.readString(count.toLong()))
+ 
+                 if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
+             }
+@@ -394,24 +514,36 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+             continue
+         }
+ 
++        val buffer = source.buffer
++        val cr = if (buffer[separator] == '\r'.code.toByte()) separator else -1L
++        val lf = when {
++            cr >= 0 && separator + 1 < buffer.size && buffer[separator + 1] == '\n'.code.toByte() -> separator + 1
++            cr >= 0 -> -1L
++            else -> separator
++        }
++
+         // CRLF fully in buffer
+         if (cr >= 0 && lf == cr + 1) {
+             val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
++            out.append(source.readString(count))
++            if (count == cr) source.discard(2)
+             return true
+         }
+ 
+         // CR in buffer before LF
+         if (cr >= 0 && (lf == -1L || cr < lf)) {
+             val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++            out.append(source.readString(count))
++            if (count == cr) source.discard(1)
+ 
+             // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
++            var next = source
++            if (next.exhausted()) {
++                awaitContent()
++                next = readBuffer
++            }
++            if (!next.exhausted() && next.buffer[0] == '\n'.code.toByte()) {
++                next.discard(1)
+             }
+ 
+             return true
+@@ -420,13 +552,11 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+         // LF in buffer before CR
+         if (lf >= 0) {
+             val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
++            out.append(source.readString(count))
++            if (count == lf) source.discard(1)
+             return true
+         }
+     }
+-
+-    return true
+ }
+ 
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)

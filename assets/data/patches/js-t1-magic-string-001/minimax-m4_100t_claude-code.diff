@@ -1,0 +1,1578 @@
+diff --git a/src/BitSet.js b/src/BitSet.js
+index 7bb80fc..ff17acd 100644
+--- a/src/BitSet.js
++++ b/src/BitSet.js
+@@ -10,4 +10,9 @@ export default class BitSet {
+ 	has(n) {
+ 		return !!(this.bits[n >> 5] & (1 << (n & 31)));
+ 	}
++
++	// whether anything has been added (cheap, for skipping per-character work)
++	any() {
++		return this.bits.length > 0;
++	}
+ }
+diff --git a/src/Chunk.js b/src/Chunk.js
+index 53ce9a5..1114537 100644
+--- a/src/Chunk.js
++++ b/src/Chunk.js
+@@ -11,11 +11,10 @@ export default class Chunk {
+ 		this.storeName = false;
+ 		this.edited = false;
+ 
+-		// we make these non-enumerable, for sanity while debugging
+-		Object.defineProperties(this, {
+-			previous: { writable: true, value: null },
+-			next: { writable: true, value: null },
+-		});
++		// these used to be non-enumerable, for sanity while debugging, but
++		// defining them as such is far too slow for edit-heavy use
++		this.previous = null;
++		this.next = null;
+ 	}
+ 
+ 	appendLeft(content) {
+@@ -109,6 +108,51 @@ export default class Chunk {
+ 		return newChunk;
+ 	}
+ 
++	// Splits this chunk in three at `start` and `end`, which must lie strictly
++	// inside it: this chunk keeps what comes before `start`, the chunk returned
++	// by this method keeps what comes after `end`, and the chunk in between –
++	// this.next – is the range itself. Equivalent to splitting at `start` and
++	// then splitting the remainder at `end`, but with half the slicing.
++	splitRange(start, end) {
++		const offset = start - this.start;
++		const length = end - this.start;
++
++		const originalBefore = this.original.slice(0, offset);
++		const originalAfter = this.original.slice(length);
++
++		const range = new Chunk(start, end, this.original.slice(offset, length));
++		const rest = new Chunk(end, this.end, originalAfter);
++
++		// what is appended to this chunk stays with the end of the string
++		rest.outro = this.outro;
++
++		this.original = originalBefore;
++		this.end = start;
++		this.outro = '';
++
++		if (this.edited) {
++			// zero-length edited chunks are a special case (overlapping replacements)
++			range.content = '';
++			range.edited = true;
++			rest.content = '';
++			rest.outro = '';
++			rest.edited = true;
++			this.content = '';
++		} else {
++			this.content = originalBefore;
++		}
++
++		const next = this.next;
++		this.next = range;
++		range.previous = this;
++		range.next = rest;
++		rest.previous = range;
++		rest.next = next;
++		if (next !== null) next.previous = rest;
++
++		return rest;
++	}
++
+ 	toString() {
+ 		return this.intro + this.content + this.outro;
+ 	}
+diff --git a/src/MagicString.js b/src/MagicString.js
+index 2a6fe77..7b895bc 100644
+--- a/src/MagicString.js
++++ b/src/MagicString.js
+@@ -7,6 +7,7 @@ import isObject from './utils/isObject.js';
+ import getLocator from './utils/getLocator.js';
+ import Mappings from './utils/Mappings.js';
+ import Stats from './utils/Stats.js';
++import ChunkIndex from './utils/ChunkIndex.js';
+ 
+ const n = '\n';
+ 
+@@ -16,6 +17,37 @@ const warned = {
+ 	storeName: false,
+ };
+ 
++// how many chunks we are prepared to walk past `lastSearchedChunk` before
++// falling back on the chunk index
++const MAX_HOPS = 8;
++
++// the kinds of edit that can be recorded instead of being applied to the chunk
++// list straight away – see _record()
++const OVERWRITE = 0;
++const REMOVE = 1;
++const APPEND_LEFT = 2;
++const APPEND_RIGHT = 3;
++const PREPEND_LEFT = 4;
++const PREPEND_RIGHT = 5;
++
++// A MagicString is a doubly linked list of chunks that together cover the
++// original string, with `intro` and `outro` at either end. Three things make
++// edit-heavy use of it fast:
++//
++// 1. Finding the chunk for an edit does not go through `byStart`/`byEnd` –
++//    edits tend to arrive in order, so the chunk that was touched last (or
++//    its neighbour) is tried first, and a lazily built ChunkIndex handles
++//    everything else. `byStart`/`byEnd` are derived from the chunk list when
++//    they are read rather than maintained on every edit.
++//
++// 2. Edits that arrive in order inside a single chunk are recorded rather than
++//    applied to the chunk list straight away – see _record(). toString() can
++//    resolve them without splitting anything up, which is all most of them
++//    ever need.
++//
++// 3. The rest are applied by the shortest route available: a chunk that
++//    contains the whole range is split in one go (Chunk#splitRange), and
++//    anything else goes through _split()/_splitChunk().
+ export default class MagicString {
+ 	constructor(string, options = {}) {
+ 		const chunk = new Chunk(0, string.length, string);
+@@ -24,24 +56,46 @@ export default class MagicString {
+ 			original: { writable: true, value: string },
+ 			outro: { writable: true, value: '' },
+ 			intro: { writable: true, value: '' },
+-			firstChunk: { writable: true, value: chunk },
+-			lastChunk: { writable: true, value: chunk },
++			// `firstChunk`, `lastChunk`, `byStart`, `byEnd` and `storedNames` are
++			// read through accessors that apply any deferred edits first – see
++			// the bottom of this file
++			_firstChunk: { writable: true, value: chunk },
++			_lastChunk: { writable: true, value: chunk },
+ 			lastSearchedChunk: { writable: true, value: chunk },
+-			byStart: { writable: true, value: {} },
+-			byEnd: { writable: true, value: {} },
++			byStartCache: { writable: true, value: null },
++			byEndCache: { writable: true, value: null },
++			// built the first time an edit cannot be resolved from the chunk
++			// that was touched last, and kept up to date from then on
++			chunkIndex: { writable: true, value: null },
++			// edits that have been recorded but not yet applied to the chunk
++			// list – see _record()
++			pendingCount: { writable: true, value: 0 },
++			// the kind of every recorded edit, as long as they are all the same,
++			// otherwise -1 and the kinds are listed in `pendingKinds`
++			pendingKind: { writable: true, value: 0 },
++			pendingKinds: { writable: true, value: null },
++			pendingStarts: { writable: true, value: null },
++			pendingEnds: { writable: true, value: null },
++			pendingContents: { writable: true, value: null },
++			// the positions and values of the options that were passed to
++			// overwrite(), if there were any
++			pendingOptionIndices: { writable: true, value: null },
++			pendingOptionValues: { writable: true, value: null },
++			// recording is switched off when edits keep having to be applied
++			// straight away anyway – see _record()
++			pendingMisses: { writable: true, value: 0 },
++			recordingOff: { writable: true, value: false },
++			recordingRetry: { writable: true, value: 0 },
+ 			filename: { writable: true, value: options.filename },
+ 			indentExclusionRanges: { writable: true, value: options.indentExclusionRanges },
+ 			sourcemapLocations: { writable: true, value: new BitSet() },
+-			storedNames: { writable: true, value: {} },
++			_storedNames: { writable: true, value: {} },
+ 			indentStr: { writable: true, value: undefined },
+ 		});
+ 
+ 		if (DEBUG) {
+ 			Object.defineProperty(this, 'stats', { value: new Stats() });
+ 		}
+-
+-		this.byStart[0] = chunk;
+-		this.byEnd[string.length] = chunk;
+ 	}
+ 
+ 	addSourcemapLocation(char) {
+@@ -58,11 +112,22 @@ export default class MagicString {
+ 	appendLeft(index, content) {
+ 		if (typeof content !== 'string') throw new TypeError('inserted content must be a string');
+ 
++		if (!this.recordingOff) {
++			if (this._record(APPEND_LEFT, index, index, content)) return this;
++			if (this.pendingCount !== 0) this._flush();
++		}
++
++		this._appendLeft(index, content);
++
++		return this;
++	}
++
++	_appendLeft(index, content) {
+ 		if (DEBUG) this.stats.time('appendLeft');
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this._chunkEndingAt(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendLeft(content);
+@@ -71,17 +136,27 @@ export default class MagicString {
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('appendLeft');
+-		return this;
+ 	}
+ 
+ 	appendRight(index, content) {
+ 		if (typeof content !== 'string') throw new TypeError('inserted content must be a string');
+ 
++		if (!this.recordingOff) {
++			if (this._record(APPEND_RIGHT, index, index, content)) return this;
++			if (this.pendingCount !== 0) this._flush();
++		}
++
++		this._appendRight(index, content);
++
++		return this;
++	}
++
++	_appendRight(index, content) {
+ 		if (DEBUG) this.stats.time('appendRight');
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byStart[index];
++		const chunk = this._chunkStartingAt(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendRight(content);
+@@ -90,19 +165,16 @@ export default class MagicString {
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('appendRight');
+-		return this;
+ 	}
+ 
+ 	clone() {
+ 		const cloned = new MagicString(this.original, { filename: this.filename });
++		this._flush();
+ 
+-		let originalChunk = this.firstChunk;
+-		let clonedChunk = (cloned.firstChunk = cloned.lastSearchedChunk = originalChunk.clone());
++		let originalChunk = this._firstChunk;
++		let clonedChunk = (cloned._firstChunk = cloned.lastSearchedChunk = originalChunk.clone());
+ 
+ 		while (originalChunk) {
+-			cloned.byStart[clonedChunk.start] = clonedChunk;
+-			cloned.byEnd[clonedChunk.end] = clonedChunk;
+-
+ 			const nextOriginalChunk = originalChunk.next;
+ 			const nextClonedChunk = nextOriginalChunk && nextOriginalChunk.clone();
+ 
+@@ -116,7 +188,7 @@ export default class MagicString {
+ 			originalChunk = nextOriginalChunk;
+ 		}
+ 
+-		cloned.lastChunk = clonedChunk;
++		cloned._lastChunk = clonedChunk;
+ 
+ 		if (this.indentExclusionRanges) {
+ 			cloned.indentExclusionRanges = this.indentExclusionRanges.slice();
+@@ -132,9 +204,10 @@ export default class MagicString {
+ 
+ 	generateDecodedMap(options) {
+ 		options = options || {};
++		this._flush();
+ 
+ 		const sourceIndex = 0;
+-		const names = Object.keys(this.storedNames);
++		const names = Object.keys(this._storedNames);
+ 		const mappings = new Mappings(options.hires);
+ 
+ 		const locate = getLocator(this.original);
+@@ -143,7 +216,7 @@ export default class MagicString {
+ 			mappings.advance(this.intro);
+ 		}
+ 
+-		this.firstChunk.eachNext((chunk) => {
++		this._firstChunk.eachNext((chunk) => {
+ 			const loc = locate(chunk.start);
+ 
+ 			if (chunk.intro.length) mappings.advance(chunk.intro);
+@@ -192,6 +265,8 @@ export default class MagicString {
+ 	}
+ 
+ 	indent(indentStr, options) {
++		this._flush();
++
+ 		const pattern = /^[^\r\n]/gm;
+ 
+ 		if (isObject(indentStr)) {
+@@ -231,7 +306,7 @@ export default class MagicString {
+ 		this.intro = this.intro.replace(pattern, replacer);
+ 
+ 		let charIndex = 0;
+-		let chunk = this.firstChunk;
++		let chunk = this._firstChunk;
+ 
+ 		while (chunk) {
+ 			const end = chunk.end;
+@@ -309,6 +384,7 @@ export default class MagicString {
+ 
+ 	move(start, end, index) {
+ 		if (index >= start && index <= end) throw new Error('Cannot move a selection inside itself');
++		this._flush();
+ 
+ 		if (DEBUG) this.stats.time('move');
+ 
+@@ -316,15 +392,15 @@ export default class MagicString {
+ 		this._split(end);
+ 		this._split(index);
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
++		const first = this._chunkStartingAt(start);
++		const last = this._chunkEndingAt(end);
+ 
+ 		const oldLeft = first.previous;
+ 		const oldRight = last.next;
+ 
+-		const newRight = this.byStart[index];
+-		if (!newRight && last === this.lastChunk) return this;
+-		const newLeft = newRight ? newRight.previous : this.lastChunk;
++		const newRight = this._chunkStartingAt(index);
++		if (!newRight && last === this._lastChunk) return this;
++		const newLeft = newRight ? newRight.previous : this._lastChunk;
+ 
+ 		if (oldLeft) oldLeft.next = oldRight;
+ 		if (oldRight) oldRight.previous = oldLeft;
+@@ -332,17 +408,17 @@ export default class MagicString {
+ 		if (newLeft) newLeft.next = first;
+ 		if (newRight) newRight.previous = last;
+ 
+-		if (!first.previous) this.firstChunk = last.next;
++		if (!first.previous) this._firstChunk = last.next;
+ 		if (!last.next) {
+-			this.lastChunk = first.previous;
+-			this.lastChunk.next = null;
++			this._lastChunk = first.previous;
++			this._lastChunk.next = null;
+ 		}
+ 
+ 		first.previous = newLeft;
+ 		last.next = newRight || null;
+ 
+-		if (!newLeft) this.firstChunk = first;
+-		if (!newRight) this.lastChunk = last;
++		if (!newLeft) this._firstChunk = first;
++		if (!newRight) this._lastChunk = last;
+ 
+ 		if (DEBUG) this.stats.timeEnd('move');
+ 		return this;
+@@ -360,11 +436,6 @@ export default class MagicString {
+ 				'Cannot overwrite a zero-length range – use appendLeft or prependRight instead'
+ 			);
+ 
+-		if (DEBUG) this.stats.time('overwrite');
+-
+-		this._split(start);
+-		this._split(end);
+-
+ 		if (options === true) {
+ 			if (!warned.storeName) {
+ 				console.warn(
+@@ -375,25 +446,276 @@ export default class MagicString {
+ 
+ 			options = { storeName: true };
+ 		}
++
++		const count = this.pendingCount;
++		if (count !== 0 && options === undefined && this.pendingKinds === null) {
++			// a run of plain overwrites, of which this is the next one
++			if (
++				this.pendingKind === OVERWRITE &&
++				start >= this.pendingEnds[count - 1] &&
++				start < end &&
++				end <= this.lastSearchedChunk.end
++			) {
++				this.pendingStarts.push(start);
++				this.pendingEnds.push(end);
++				this.pendingContents.push(content);
++				this.pendingCount = count + 1;
++				return this;
++			}
++		} else if (!this.recordingOff && this._record(OVERWRITE, start, end, content, options)) {
++			return this;
++		}
++
++		if (count !== 0) this._flush();
++		this._overwrite(start, end, content, options);
++		return this;
++	}
++
++	// Records an edit instead of applying it to the chunk list, if it is one
++	// that can be resolved later – see toString(). Edits that arrive in order
++	// and do not overlap, and that all lie inside the chunk that was touched
++	// last, can be recorded and replayed when something other than toString()
++	// needs the list; most of them are never applied to the list at all, which
++	// makes them much cheaper. Returns false if the edit has to be applied
++	// straight away (in which case the caller flushes and applies it itself).
++	_record(kind, start, end, content, options) {
++		const count = this.pendingCount;
++		const range = kind === OVERWRITE || kind === REMOVE;
++		const left = kind === APPEND_LEFT || kind === PREPEND_LEFT;
++
++		if (
++			count !== 0 &&
++			this.pendingKinds === null &&
++			kind === this.pendingKind &&
++			options === undefined
++		) {
++			// everything recorded so far is of the same kind, which is the
++			// common case, and this edit fits in at the end of the sequence
++			const chunk = this.lastSearchedChunk;
++			const lastEnd = this.pendingEnds[count - 1];
++
++			if (range) {
++				if (start >= lastEnd && start < end && end <= chunk.end) {
++					this.pendingStarts.push(start);
++					this.pendingEnds.push(end);
++					this.pendingContents.push(content);
++					this.pendingCount = count + 1;
++					return true;
++				}
++			} else if (left) {
++				if (start >= lastEnd && start > chunk.start && start <= chunk.end) {
++					this.pendingStarts.push(start);
++					this.pendingEnds.push(end);
++					this.pendingContents.push(content);
++					this.pendingCount = count + 1;
++					return true;
++				}
++			} else if (start >= lastEnd && start >= chunk.start && start < chunk.end) {
++				this.pendingStarts.push(start);
++				this.pendingEnds.push(end);
++				this.pendingContents.push(content);
++				this.pendingCount = count + 1;
++				return true;
++			}
++		}
++
++		if (count === 0) {
++			// the edit must lie inside the chunk that was touched last, or
++			// inside the chunk right after it
++			let chunk = this.lastSearchedChunk;
++			if (start < chunk.start || start >= chunk.end) {
++				const next = chunk.next;
++				chunk = next !== null && start >= next.start && start < next.end ? next : null;
++			}
++
++			if (chunk === null || (chunk.edited && chunk.content.length)) return false;
++
++			if (range) {
++				if (start >= end || start < chunk.start || end > chunk.end) return false;
++			} else if (left) {
++				// this goes onto the chunk that ends at `start`
++				if (start <= chunk.start) return false;
++			} else if (start >= chunk.end) {
++				// this goes onto the chunk that starts at `start`
++				return false;
++			}
++
++			this.lastSearchedChunk = chunk;
++			this.pendingKind = kind;
++			this.pendingKinds = null;
++			this.pendingStarts = [];
++			this.pendingEnds = [];
++			this.pendingContents = [];
++			this.pendingOptionIndices = null;
++			this.pendingOptionValues = null;
++		} else {
++			const chunk = this.lastSearchedChunk;
++			const lastEnd = this.pendingEnds[count - 1];
++
++			if (range) {
++				if (start >= end || start < lastEnd || end > chunk.end) return this._recordMissed();
++			} else if (left) {
++				// this goes onto the chunk that ends at `start`
++				if (start <= chunk.start || start > chunk.end) return this._recordMissed();
++			} else if (start < chunk.start || start >= chunk.end) {
++				// this goes onto the chunk that starts at `start`
++				return this._recordMissed();
++			}
++
++			if (start < lastEnd) return this._recordMissed();
++		}
++
++		if (this.pendingKinds === null) {
++			if (kind !== this.pendingKind) {
++				const kinds = new Array(count).fill(this.pendingKind);
++				kinds.push(kind);
++				this.pendingKinds = kinds;
++			}
++		} else {
++			this.pendingKinds.push(kind);
++		}
++		this.pendingStarts.push(start);
++		this.pendingEnds.push(end);
++		this.pendingContents.push(content);
++		if (options !== undefined) {
++			if (this.pendingOptionIndices === null) {
++				this.pendingOptionIndices = [];
++				this.pendingOptionValues = [];
++			}
++			this.pendingOptionIndices.push(count);
++			this.pendingOptionValues.push(options);
++		}
++		this.pendingCount = count + 1;
++		return true;
++	}
++
++	_recordMissed() {
++		this.pendingMisses += 1;
++		return false;
++	}
++
++	// applies the edits that were recorded rather than applied straight away
++	_flush() {
++		const count = this.pendingCount;
++
++		const kinds = this.pendingKinds;
++		const starts = this.pendingStarts;
++		const ends = this.pendingEnds;
++		const contents = this.pendingContents;
++		const optionIndices = this.pendingOptionIndices;
++		const optionValues = this.pendingOptionValues;
++
++		this.pendingCount = 0;
++		this.pendingKinds = this.pendingStarts = this.pendingEnds = this.pendingContents = null;
++		this.pendingOptionIndices = this.pendingOptionValues = null;
++
++		// edits that are recorded and applied again in small batches are not
++		// worth recording for a while
++		if (count < 4) {
++			if (++this.pendingMisses >= 4) this.recordingOff = true;
++		} else if (count >= 8) {
++			this.pendingMisses = 0;
++		}
++
++		let next = 0;
++		for (let i = 0; i < count; i++) {
++			const kind = kinds === null ? this.pendingKind : kinds[i];
++			const start = starts[i];
++
++			if (kind === OVERWRITE) {
++				let options;
++				if (optionIndices !== null && next < optionIndices.length && optionIndices[next] === i) {
++					options = optionValues[next++];
++				}
++				this._overwrite(start, ends[i], contents[i], options);
++			} else if (kind === REMOVE) {
++				this._remove(start, ends[i]);
++			} else if (kind === APPEND_LEFT) {
++				this._appendLeft(start, contents[i]);
++			} else if (kind === APPEND_RIGHT) {
++				this._appendRight(start, contents[i]);
++			} else if (kind === PREPEND_LEFT) {
++				this._prependLeft(start, contents[i]);
++			} else {
++				this._prependRight(start, contents[i]);
++			}
++		}
++	}
++
++	// does the work of overwrite() for a range that has already been validated
++	_overwrite(start, end, content, options) {
++		if (DEBUG) this.stats.time('overwrite');
++
++		// every so often, try recording again in case the edits have started
++		// arriving in order
++		if (this.recordingOff && ++this.recordingRetry >= 1024) {
++			this.recordingOff = false;
++			this.recordingRetry = 0;
++			this.pendingMisses = 0;
++		}
++
+ 		const storeName = options !== undefined ? options.storeName : false;
+ 		const contentOnly = options !== undefined ? options.contentOnly : false;
+ 
++		// Most edits are tiny and arrive in order, so the range usually lies
++		// strictly inside the chunk that was touched last, or inside the chunk
++		// right after it. In that case the chunk can be split in two places
++		// directly, without searching for anything.
++		let chunk = this.lastSearchedChunk;
++		if (start < chunk.start || start >= chunk.end) {
++			const next = chunk.next;
++			chunk = next !== null && start >= next.start && start < next.end ? next : null;
++		}
++		const direct =
++			chunk !== null &&
++			chunk.start < start &&
++			start < end &&
++			end < chunk.end &&
++			!(chunk.edited && chunk.content.length);
++
++		let first;
++		let last;
++		if (direct) {
++			// `first` is now the chunk that starts at `start` and ends at `end`
++			const rest = chunk.splitRange(start, end);
++			first = chunk.next;
++
++			this.byStartCache = null;
++			this.byEndCache = null;
++			if (this.chunkIndex !== null) {
++				this.chunkIndex.add(first);
++				this.chunkIndex.add(rest);
++			}
++			if (chunk === this._lastChunk) this._lastChunk = rest;
++			this.lastSearchedChunk = first;
++			last = first;
++		} else {
++			this._split(start);
++			this._split(end);
++
++			first = this._chunkStartingAt(start);
++			last = this._chunkEndingAt(end);
++		}
++
+ 		if (storeName) {
+ 			const original = this.original.slice(start, end);
+-			Object.defineProperty(this.storedNames, original, {
++			Object.defineProperty(this._storedNames, original, {
+ 				writable: true,
+ 				value: true,
+ 				enumerable: true,
+ 			});
+ 		}
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
+-
+-		if (first) {
++		if (direct) {
++			first.edit(content, storeName, contentOnly);
++		} else if (first) {
+ 			let chunk = first;
+ 			while (chunk !== last) {
+-				if (chunk.next !== this.byStart[chunk.end]) {
++				const next = chunk.next;
++				// the next chunk must be the one that starts where this one ends
++				// (and not a zero-length chunk, which would not be the one that
++				// `byStart` points at)
++				if (next === null || next.start !== chunk.end || next.end === chunk.end) {
+ 					throw new Error('Cannot overwrite across a split point');
+ 				}
+ 				chunk = chunk.next;
+@@ -408,10 +730,10 @@ export default class MagicString {
+ 			// TODO last chunk in the array may not be the last chunk, if it's moved...
+ 			last.next = newChunk;
+ 			newChunk.previous = last;
++			this._chunkListChanged(newChunk);
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('overwrite');
+-		return this;
+ 	}
+ 
+ 	prepend(content) {
+@@ -424,11 +746,22 @@ export default class MagicString {
+ 	prependLeft(index, content) {
+ 		if (typeof content !== 'string') throw new TypeError('inserted content must be a string');
+ 
++		if (!this.recordingOff) {
++			if (this._record(PREPEND_LEFT, index, index, content)) return this;
++			if (this.pendingCount !== 0) this._flush();
++		}
++
++		this._prependLeft(index, content);
++
++		return this;
++	}
++
++	_prependLeft(index, content) {
+ 		if (DEBUG) this.stats.time('insertRight');
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this._chunkEndingAt(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependLeft(content);
+@@ -437,17 +770,27 @@ export default class MagicString {
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('insertRight');
+-		return this;
+ 	}
+ 
+ 	prependRight(index, content) {
+ 		if (typeof content !== 'string') throw new TypeError('inserted content must be a string');
+ 
++		if (!this.recordingOff) {
++			if (this._record(PREPEND_RIGHT, index, index, content)) return this;
++			if (this.pendingCount !== 0) this._flush();
++		}
++
++		this._prependRight(index, content);
++
++		return this;
++	}
++
++	_prependRight(index, content) {
+ 		if (DEBUG) this.stats.time('insertRight');
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byStart[index];
++		const chunk = this._chunkStartingAt(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependRight(content);
+@@ -456,7 +799,6 @@ export default class MagicString {
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('insertRight');
+-		return this;
+ 	}
+ 
+ 	remove(start, end) {
+@@ -468,28 +810,42 @@ export default class MagicString {
+ 		if (start < 0 || end > this.original.length) throw new Error('Character is out of bounds');
+ 		if (start > end) throw new Error('end must be greater than start');
+ 
++		if (!this.recordingOff) {
++			if (this._record(REMOVE, start, end, '')) return this;
++			if (this.pendingCount !== 0) this._flush();
++		}
++
++		this._remove(start, end);
++
++		return this;
++	}
++
++	_remove(start, end) {
+ 		if (DEBUG) this.stats.time('remove');
+ 
+ 		this._split(start);
+ 		this._split(end);
+ 
+-		let chunk = this.byStart[start];
++		let chunk = this._chunkStartingAt(start);
+ 
+ 		while (chunk) {
+ 			chunk.intro = '';
+ 			chunk.outro = '';
+ 			chunk.edit('');
+ 
+-			chunk = end > chunk.end ? this.byStart[chunk.end] : null;
++			if (end <= chunk.end) break;
++
++			const next = chunk.next;
++			chunk = next !== null && next.start === chunk.end ? next : this._chunkStartingAt(chunk.end);
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('remove');
+-		return this;
+ 	}
+ 
+ 	lastChar() {
+ 		if (this.outro.length) return this.outro[this.outro.length - 1];
+-		let chunk = this.lastChunk;
++		this._flush();
++		let chunk = this._lastChunk;
+ 		do {
+ 			if (chunk.outro.length) return chunk.outro[chunk.outro.length - 1];
+ 			if (chunk.content.length) return chunk.content[chunk.content.length - 1];
+@@ -501,9 +857,10 @@ export default class MagicString {
+ 
+ 	lastLine() {
+ 		let lineIndex = this.outro.lastIndexOf(n);
++		this._flush();
+ 		if (lineIndex !== -1) return this.outro.substr(lineIndex + 1);
+ 		let lineStr = this.outro;
+-		let chunk = this.lastChunk;
++		let chunk = this._lastChunk;
+ 		do {
+ 			if (chunk.outro.length > 0) {
+ 				lineIndex = chunk.outro.lastIndexOf(n);
+@@ -531,11 +888,12 @@ export default class MagicString {
+ 	slice(start = 0, end = this.original.length) {
+ 		while (start < 0) start += this.original.length;
+ 		while (end < 0) end += this.original.length;
++		this._flush();
+ 
+ 		let result = '';
+ 
+ 		// find start chunk
+-		let chunk = this.firstChunk;
++		let chunk = this._firstChunk;
+ 		while (chunk && (chunk.start > start || chunk.end <= start)) {
+ 			// found end chunk before start
+ 			if (chunk.start < end && chunk.end >= end) {
+@@ -587,22 +945,46 @@ export default class MagicString {
+ 	}
+ 
+ 	_split(index) {
+-		if (this.byStart[index] || this.byEnd[index]) return;
+-
+ 		if (DEBUG) this.stats.time('_split');
++		if (this.pendingCount !== 0) this._flush();
++
++		// edits tend to arrive in order, so the chunk we need is usually the one
++		// we touched last or one of its neighbours in the original string
++		const chunk = this.lastSearchedChunk;
++		if (index > chunk.start && index < chunk.end) return this._splitChunk(chunk, index);
++		if (index === chunk.start || index === chunk.end) return;
++
++		if (this.chunkIndex === null) {
++			const forward = index > chunk.end;
++			let current = chunk;
++
++			for (let hops = 0; hops < MAX_HOPS; hops++) {
++				const neighbour = forward ? current.next : current.previous;
++				if (
++					neighbour === null ||
++					(forward ? neighbour.start !== current.end : neighbour.end !== current.start)
++				) {
++					break;
++				}
+ 
+-		let chunk = this.lastSearchedChunk;
+-		const searchForward = index > chunk.end;
+-
+-		while (chunk) {
+-			if (chunk.contains(index)) return this._splitChunk(chunk, index);
++				if (index > neighbour.start && index < neighbour.end) {
++					return this._splitChunk(neighbour, index);
++				}
++				if (index === neighbour.start || index === neighbour.end) return;
+ 
+-			chunk = searchForward ? this.byStart[chunk.end] : this.byEnd[chunk.start];
++				current = neighbour;
++			}
+ 		}
++
++		const target = this._chunkContaining(index);
++		if (target === null || target.start === index || target.end === index) return;
++
++		this._splitChunk(target, index);
+ 	}
+ 
+ 	_splitChunk(chunk, index) {
+ 		if (chunk.edited && chunk.content.length) {
++			this._flush();
+ 			// zero-length edited chunks are a special case (overlapping replacements)
+ 			const loc = getLocator(this.original)(index);
+ 			throw new Error(
+@@ -612,21 +994,94 @@ export default class MagicString {
+ 
+ 		const newChunk = chunk.split(index);
+ 
+-		this.byEnd[index] = chunk;
+-		this.byStart[index] = newChunk;
+-		this.byEnd[newChunk.end] = newChunk;
++		this.byStartCache = null;
++		this.byEndCache = null;
++		if (this.chunkIndex !== null) this.chunkIndex.add(newChunk);
+ 
+-		if (chunk === this.lastChunk) this.lastChunk = newChunk;
++		if (chunk === this._lastChunk) this._lastChunk = newChunk;
+ 
+ 		this.lastSearchedChunk = chunk;
+ 		if (DEBUG) this.stats.timeEnd('_split');
+ 		return true;
+ 	}
+ 
++	// the chunk that starts at `index`, if any – the equivalent of this.byStart[index]
++	_chunkStartingAt(index) {
++		const chunk = this._chunkContaining(index);
++		return chunk !== null && chunk.start === index ? chunk : null;
++	}
++
++	// the chunk that ends at `index`, if any – the equivalent of this.byEnd[index]
++	_chunkEndingAt(index) {
++		const chunk = this.lastSearchedChunk;
++		if (chunk.end === index) return chunk;
++
++		if (index <= 0 || index > this.original.length) return null;
++
++		// that is the chunk containing the preceding character
++		const found = this._chunkContaining(index - 1);
++		return found !== null && found.end === index ? found : null;
++	}
++
++	// the chunk with start <= index < end (or the final chunk, if index is the
++	// length of the original string), or null if index is out of bounds
++	_chunkContaining(index) {
++		if (this.pendingCount !== 0) this._flush();
++
++		const chunk = this.lastSearchedChunk;
++		if (index >= chunk.start && index < chunk.end) return chunk;
++
++		if (this.chunkIndex === null) {
++			// (an index that is equal to the end of the chunk is in the next one)
++			const forward = index >= chunk.end;
++			let current = chunk;
++
++			for (let hops = 0; hops < MAX_HOPS; hops++) {
++				const neighbour = forward ? current.next : current.previous;
++				if (
++					neighbour === null ||
++					(forward ? neighbour.start !== current.end : neighbour.end !== current.start)
++				) {
++					break;
++				}
++
++				if (index >= neighbour.start && index < neighbour.end) return neighbour;
++
++				current = neighbour;
++			}
++
++			const chunkIndex = (this.chunkIndex = new ChunkIndex(this.original.length));
++			let next = this._firstChunk;
++			while (next !== null) {
++				chunkIndex.add(next);
++				next = next.next;
++			}
++		}
++
++		const found = this.chunkIndex.chunkAt(index);
++		if (found !== null) return found;
++
++		// the index only knows about chunks that lie within the original string;
++		// anything else – `trim` can leave an edited chunk with a negative start,
++		// for example – has to be found by walking the list
++		let next = this._firstChunk;
++		while (next !== null) {
++			if (index >= next.start && index < next.end) return next;
++			next = next.next;
++		}
++
++		return null;
++	}
++
+ 	toString() {
+ 		let str = this.intro;
++		let chunk = this._firstChunk;
++
++		if (this.pendingCount !== 0) {
++			const pending = this._pendingToString(str, chunk);
++			if (pending !== null) return pending + this.outro;
++		}
+ 
+-		let chunk = this.firstChunk;
+ 		while (chunk) {
+ 			str += chunk.toString();
+ 			chunk = chunk.next;
+@@ -635,8 +1090,169 @@ export default class MagicString {
+ 		return str + this.outro;
+ 	}
+ 
++	// The recorded edits all lie inside the chunk that was touched last, in
++	// ascending order and without overlapping, so the string can be put
++	// together from the original and the recorded contents without splitting
++	// the chunk up. Returns null if the edits had to be applied after all, in
++	// which case the chunk list is up to date and `str` is unchanged.
++	_pendingToString(str, chunk) {
++		const target = this.lastSearchedChunk;
++		const kinds = this.pendingKinds;
++		const starts = this.pendingStarts;
++		const ends = this.pendingEnds;
++		const contents = this.pendingContents;
++		const count = this.pendingCount;
++
++		// a `contentOnly` overwrite can leave content behind that is not in the
++		// original string, so those are not worth the trouble
++		const optionValues = this.pendingOptionValues;
++		if (optionValues !== null) {
++			for (let i = 0; i < optionValues.length; i++) {
++				if (optionValues[i].contentOnly) {
++					this._flush();
++					return null;
++				}
++			}
++		}
++
++		while (chunk !== null) {
++			if (chunk !== target) {
++				str += chunk.toString();
++				chunk = chunk.next;
++				continue;
++			}
++
++			const original = this.original;
++			const chunkStart = chunk.start;
++			const chunkEnd = chunk.end;
++			const edited = chunk.edited;
++
++			if (kinds === null && (this.pendingKind === OVERWRITE || this.pendingKind === REMOVE)) {
++				// nothing but replacements: each one simply takes the place of
++				// the piece it covers
++				if (starts[0] !== chunkStart && chunk.intro !== '') str += chunk.intro;
++
++				let cursor = chunkStart;
++				if (this.pendingKind === OVERWRITE) {
++					if (edited) {
++						for (let i = 0; i < count; i++) str += contents[i];
++					} else {
++						for (let i = 0; i < count; i++) {
++							const start = starts[i];
++							if (start > cursor) {
++								str += original.slice(cursor, start);
++								cursor = start;
++							}
++							str += contents[i];
++							cursor = ends[i];
++						}
++					}
++				} else if (!edited) {
++					for (let i = 0; i < count; i++) {
++						const start = starts[i];
++						if (start > cursor) {
++							str += original.slice(cursor, start);
++							cursor = start;
++						}
++						cursor = ends[i];
++					}
++				}
++
++				if (cursor < chunkEnd) {
++					if (!edited) {
++						str += original.slice(cursor, chunkEnd);
++						// (a replacement that reaches the end of the chunk takes
++						// what was appended to it along with it)
++						if (ends[count - 1] !== chunkEnd && chunk.outro !== '') str += chunk.outro;
++					}
++				}
++
++				chunk = chunk.next;
++				continue;
++			}
++
++			let intro = chunk.intro;
++			// (an emptied chunk loses this as soon as it is split up)
++			let outro = chunk.outro;
++			let cursor = chunkStart;
++			// what is appended to the piece that ends at `cursor`, and what is
++			// prepended to the piece that starts there
++			let left = '';
++			let right = '';
++
++			for (let i = 0; i < count; i++) {
++				const kind = kinds === null ? this.pendingKind : kinds[i];
++				const start = starts[i];
++
++				if (start > cursor) {
++					// the piece from `cursor` to `start` is untouched
++					if (left !== '') str += left;
++					if (right !== '') str += right;
++					if (intro !== '') {
++						str += intro;
++						intro = '';
++					}
++					if (!edited) str += original.slice(cursor, start);
++
++					cursor = start;
++					right = '';
++					if (start === chunkEnd) {
++						left = outro;
++						outro = '';
++					} else {
++						left = '';
++						if (edited) outro = '';
++					}
++				}
++
++				const content = contents[i];
++
++				if (kind === OVERWRITE || kind === REMOVE) {
++					// whatever was prepended to the piece that starts here is
++					// dropped, along with the piece itself
++					if (cursor === chunkStart) intro = '';
++					right = '';
++					if (left !== '') {
++						str += left;
++						left = '';
++					}
++
++					if (kind === OVERWRITE) str += content;
++
++					cursor = ends[i];
++					if (edited || cursor === chunkEnd) outro = '';
++				} else if (kind === APPEND_LEFT) {
++					left = left === '' ? content : left + content;
++				} else if (kind === PREPEND_LEFT) {
++					left = left === '' ? content : content + left;
++				} else if (cursor === chunkStart) {
++					intro =
++						intro === '' ? content : kind === APPEND_RIGHT ? intro + content : content + intro;
++				} else if (kind === APPEND_RIGHT) {
++					right = right === '' ? content : right + content;
++				} else {
++					right = right === '' ? content : content + right;
++				}
++			}
++
++			if (left !== '') str += left;
++			if (right !== '') str += right;
++			if (intro !== '') str += intro;
++			if (cursor < chunkEnd) {
++				if (!edited) str += original.slice(cursor, chunkEnd);
++				if (outro !== '') str += outro;
++			}
++
++			chunk = chunk.next;
++		}
++
++		return str;
++	}
++
+ 	isEmpty() {
+-		let chunk = this.firstChunk;
++		this._flush();
++
++		let chunk = this._firstChunk;
+ 		do {
+ 			if (
+ 				(chunk.intro.length && chunk.intro.trim()) ||
+@@ -649,7 +1265,9 @@ export default class MagicString {
+ 	}
+ 
+ 	length() {
+-		let chunk = this.firstChunk;
++		this._flush();
++
++		let chunk = this._firstChunk;
+ 		let length = 0;
+ 		do {
+ 			length += chunk.intro.length + chunk.content.length + chunk.outro.length;
+@@ -667,11 +1285,12 @@ export default class MagicString {
+ 
+ 	trimEndAborted(charType) {
+ 		const rx = new RegExp((charType || '\\s') + '+$');
++		this._flush();
+ 
+ 		this.outro = this.outro.replace(rx, '');
+ 		if (this.outro.length) return true;
+ 
+-		let chunk = this.lastChunk;
++		let chunk = this._lastChunk;
+ 
+ 		do {
+ 			const end = chunk.end;
+@@ -679,13 +1298,11 @@ export default class MagicString {
+ 
+ 			// if chunk was trimmed, we have a new lastChunk
+ 			if (chunk.end !== end) {
+-				if (this.lastChunk === chunk) {
+-					this.lastChunk = chunk.next;
++				if (this._lastChunk === chunk) {
++					this._lastChunk = chunk.next;
+ 				}
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._chunkListChanged(chunk.next);
+ 			}
+ 
+ 			if (aborted) return true;
+@@ -701,11 +1318,12 @@ export default class MagicString {
+ 	}
+ 	trimStartAborted(charType) {
+ 		const rx = new RegExp('^' + (charType || '\\s') + '+');
++		this._flush();
+ 
+ 		this.intro = this.intro.replace(rx, '');
+ 		if (this.intro.length) return true;
+ 
+-		let chunk = this.firstChunk;
++		let chunk = this._firstChunk;
+ 
+ 		do {
+ 			const end = chunk.end;
+@@ -713,11 +1331,9 @@ export default class MagicString {
+ 
+ 			if (chunk.end !== end) {
+ 				// special case...
+-				if (chunk === this.lastChunk) this.lastChunk = chunk.next;
++				if (chunk === this._lastChunk) this._lastChunk = chunk.next;
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._chunkListChanged(chunk.next);
+ 			}
+ 
+ 			if (aborted) return true;
+@@ -814,6 +1430,13 @@ export default class MagicString {
+ 		return this;
+ 	}
+ 
++	// a chunk was added to the list without going through _splitChunk
++	_chunkListChanged(newChunk) {
++		this.byStartCache = null;
++		this.byEndCache = null;
++		if (this.chunkIndex !== null) this.chunkIndex.add(newChunk);
++	}
++
+ 	replaceAll(searchValue, replacement) {
+ 		if (typeof searchValue === 'string') {
+ 			return this._replaceAllString(searchValue, replacement);
+@@ -828,3 +1451,71 @@ export default class MagicString {
+ 		return this._replaceRegexp(searchValue, replacement);
+ 	}
+ }
++
++function buildChunkMap(firstChunk, key) {
++	const map = {};
++	let chunk = firstChunk;
++	while (chunk !== null) {
++		map[chunk[key]] = chunk;
++		chunk = chunk.next;
++	}
++	return map;
++}
++
++// `byStart` and `byEnd` map character indices to the chunks that start and end
++// there. They are a convenience for debugging and for tools that inspect a
++// MagicString, so rather than maintaining two sparse objects on every single
++// edit – which costs far more than the edit itself – they are derived from the
++// chunk list the first time they are read, and rebuilt after the list changes.
++Object.defineProperties(MagicString.prototype, {
++	firstChunk: {
++		configurable: true,
++		get() {
++			this._flush();
++			return this._firstChunk;
++		},
++		set(value) {
++			this._firstChunk = value;
++		},
++	},
++	lastChunk: {
++		configurable: true,
++		get() {
++			this._flush();
++			return this._lastChunk;
++		},
++		set(value) {
++			this._lastChunk = value;
++		},
++	},
++	storedNames: {
++		configurable: true,
++		get() {
++			this._flush();
++			return this._storedNames;
++		},
++		set(value) {
++			this._storedNames = value;
++		},
++	},
++	byStart: {
++		configurable: true,
++		get() {
++			this._flush();
++			return this.byStartCache || (this.byStartCache = buildChunkMap(this._firstChunk, 'start'));
++		},
++		set(value) {
++			this.byStartCache = value;
++		},
++	},
++	byEnd: {
++		configurable: true,
++		get() {
++			this._flush();
++			return this.byEndCache || (this.byEndCache = buildChunkMap(this._firstChunk, 'end'));
++		},
++		set(value) {
++			this.byEndCache = value;
++		},
++	},
++});
+diff --git a/src/utils/ChunkIndex.js b/src/utils/ChunkIndex.js
+new file mode 100644
+index 0000000..56cc494
+--- /dev/null
++++ b/src/utils/ChunkIndex.js
+@@ -0,0 +1,151 @@
++// An index over the positions at which chunks start, used to answer
++// "which chunk contains this character index?" without walking the chunk list.
++//
++// The starts are kept in a hierarchy of bitmaps – the bottom level has one bit
++// per character index, each level above has one bit per word of the level
++// below – so that the largest start at or below an index can be found in a
++// handful of steps no matter how many chunks there are or in which order the
++// edits arrive. The chunk for a start is looked up in a hash table.
++export default class ChunkIndex {
++	constructor(length) {
++		this.length = length;
++		// the chunks, in an open-addressing hash table keyed by start position
++		this.capacity = 64;
++		this.shift = 26;
++		this.size = 0;
++		this.keys = new Int32Array(this.capacity).fill(-1);
++		this.chunks = new Array(this.capacity);
++
++		const levels = [];
++		let size = length + 1;
++		for (;;) {
++			const words = (size + 31) >>> 5;
++			levels.push(new Uint32Array(words));
++			if (words <= 1) break;
++			size = words;
++		}
++		this.levels = levels;
++	}
++
++	add(chunk) {
++		const start = chunk.start;
++
++		// (a chunk can only start outside the original string if something has
++		// gone wrong elsewhere; it is left out of the table)
++		if (start < 0) return;
++
++		if ((this.size + 1) * 2 > this.capacity) this._grow();
++
++		const keys = this.keys;
++		const mask = this.capacity - 1;
++		let slot = Math.imul(start, 0x9e3779b1) >>> this.shift;
++
++		for (;;) {
++			const key = keys[slot];
++			if (key === start) break;
++			if (key === -1) {
++				keys[slot] = start;
++				this.size += 1;
++				break;
++			}
++			slot = (slot + 1) & mask;
++		}
++		this.chunks[slot] = chunk;
++
++		const levels = this.levels;
++		let index = start;
++		for (let level = 0; level < levels.length; level++) {
++			const words = levels[level];
++			const word = index >> 5;
++			// unsigned, so that it compares equal to the value read back from the array
++			const bit = (1 << (index & 31)) >>> 0;
++
++			if (words[word] & bit) return;
++			words[word] |= bit;
++			// if the word already held other bits, its summary bit is set already
++			if (words[word] !== bit) return;
++
++			index = word;
++		}
++	}
++
++	_grow() {
++		const capacity = this.capacity * 2;
++		const keys = new Int32Array(capacity).fill(-1);
++		const chunks = new Array(capacity);
++		const mask = capacity - 1;
++		const shift = this.shift - 1;
++
++		for (let i = 0; i < this.capacity; i++) {
++			const start = this.keys[i];
++			if (start === -1) continue;
++
++			let slot = Math.imul(start, 0x9e3779b1) >>> shift;
++			while (keys[slot] !== -1) slot = (slot + 1) & mask;
++
++			keys[slot] = start;
++			chunks[slot] = this.chunks[i];
++		}
++
++		this.capacity = capacity;
++		this.shift = shift;
++		this.keys = keys;
++		this.chunks = chunks;
++	}
++
++	get(start) {
++		const keys = this.keys;
++		const mask = this.capacity - 1;
++		let slot = Math.imul(start, 0x9e3779b1) >>> this.shift;
++
++		for (;;) {
++			const key = keys[slot];
++			if (key === start) return this.chunks[slot];
++			if (key === -1) return undefined;
++			slot = (slot + 1) & mask;
++		}
++	}
++
++	// the largest chunk start that is <= index, or -1 if there is none
++	findStart(index) {
++		if (index < 0) return -1;
++		if (index > this.length) index = this.length;
++
++		const levels = this.levels;
++		let level = 0;
++		let word = index >> 5;
++		let bit = index & 31;
++
++		// climb until a word with a set bit at or below `bit` turns up
++		for (;;) {
++			const bits = levels[level][word] & ((2 << bit) - 1);
++			if (bits !== 0) {
++				word = (word << 5) + 31 - Math.clz32(bits);
++				break;
++			}
++
++			// nothing in this word, so look for the highest non-empty word below it
++			level++;
++			if (level === levels.length || word === 0) return -1;
++
++			bit = (word - 1) & 31;
++			word = (word - 1) >> 5;
++		}
++
++		// descend to the bottom level, taking the highest set bit of each word
++		while (level > 0) {
++			level--;
++			word = (word << 5) + 31 - Math.clz32(levels[level][word]);
++		}
++
++		return word;
++	}
++
++	// the chunk with start <= index < end, or null if index is out of bounds
++	chunkAt(index) {
++		if (index < 0 || index > this.length) return null;
++
++		const chunk = this.get(this.findStart(index));
++		return chunk !== undefined && chunk.end >= index ? chunk : null;
++	}
++}
+diff --git a/src/utils/Mappings.js b/src/utils/Mappings.js
+index c517e10..da717fc 100644
+--- a/src/utils/Mappings.js
++++ b/src/utils/Mappings.js
+@@ -25,9 +25,37 @@ export default class Mappings {
+ 
+ 	addUneditedChunk(sourceIndex, chunk, original, loc, sourcemapLocations) {
+ 		let originalCharIndex = chunk.start;
++		const end = chunk.end;
++
++		if (!this.hires && !sourcemapLocations.any()) {
++			// only the first character of each line is mapped, so there is no
++			// need to look at the characters in between
++			while (originalCharIndex < end) {
++				this.rawSegments.push([this.generatedCodeColumn, sourceIndex, loc.line, loc.column]);
++
++				const newline = original.indexOf('\n', originalCharIndex);
++				if (newline === -1 || newline >= end) {
++					const length = end - originalCharIndex;
++					loc.column += length;
++					this.generatedCodeColumn += length;
++					break;
++				}
++
++				loc.line += 1;
++				loc.column = 0;
++				this.generatedCodeLine += 1;
++				this.raw[this.generatedCodeLine] = this.rawSegments = [];
++				this.generatedCodeColumn = 0;
++				originalCharIndex = newline + 1;
++			}
++
++			this.pending = null;
++			return;
++		}
++
+ 		let first = true;
+ 
+-		while (originalCharIndex < chunk.end) {
++		while (originalCharIndex < end) {
+ 			if (this.hires || first || sourcemapLocations.has(originalCharIndex)) {
+ 				this.rawSegments.push([this.generatedCodeColumn, sourceIndex, loc.line, loc.column]);
+ 			}
+@@ -54,15 +82,18 @@ export default class Mappings {
+ 	advance(str) {
+ 		if (!str) return;
+ 
++		if (str.indexOf('\n') === -1) {
++			this.generatedCodeColumn += str.length;
++			return;
++		}
++
+ 		const lines = str.split('\n');
+ 
+-		if (lines.length > 1) {
+-			for (let i = 0; i < lines.length - 1; i++) {
+-				this.generatedCodeLine++;
+-				this.raw[this.generatedCodeLine] = this.rawSegments = [];
+-			}
+-			this.generatedCodeColumn = 0;
++		for (let i = 0; i < lines.length - 1; i++) {
++			this.generatedCodeLine++;
++			this.raw[this.generatedCodeLine] = this.rawSegments = [];
+ 		}
++		this.generatedCodeColumn = 0;
+ 
+ 		this.generatedCodeColumn += lines[lines.length - 1].length;
+ 	}
+diff --git a/src/utils/getLocator.js b/src/utils/getLocator.js
+index e64853c..23ba54a 100644
+--- a/src/utils/getLocator.js
++++ b/src/utils/getLocator.js
+@@ -1,25 +1,42 @@
+ export default function getLocator(source) {
+-	const originalLines = source.split('\n');
+ 	const lineOffsets = [];
+ 
+-	for (let i = 0, pos = 0; i < originalLines.length; i++) {
++	for (let pos = 0; ; ) {
+ 		lineOffsets.push(pos);
+-		pos += originalLines[i].length + 1;
++		const newline = source.indexOf('\n', pos);
++		if (newline === -1) break;
++		pos = newline + 1;
+ 	}
+ 
++	const length = lineOffsets.length;
++	let last = 0;
++	// the same object is returned every time, so callers must use it before
++	// they look up another index
++	const location = { line: 0, column: 0 };
++
+ 	return function locate(index) {
+-		let i = 0;
+-		let j = lineOffsets.length;
+-		while (i < j) {
+-			const m = (i + j) >> 1;
+-			if (index < lineOffsets[m]) {
+-				j = m;
+-			} else {
+-				i = m + 1;
++		// chunks tend to come in order, so try the line we were in last, and
++		// the one after it, before falling back on a binary search
++		let line = last;
++		if (line + 1 < length && index >= lineOffsets[line + 1]) line += 1;
++
++		if (index < lineOffsets[line] || (line + 1 < length && index >= lineOffsets[line + 1])) {
++			let i = 0;
++			let j = length;
++			while (i < j) {
++				const m = (i + j) >> 1;
++				if (index < lineOffsets[m]) {
++					j = m;
++				} else {
++					i = m + 1;
++				}
+ 			}
++			line = i - 1;
+ 		}
+-		const line = i - 1;
+-		const column = index - lineOffsets[line];
+-		return { line, column };
++
++		last = line;
++		location.line = line;
++		location.column = index - lineOffsets[line];
++		return location;
+ 	};
+ }

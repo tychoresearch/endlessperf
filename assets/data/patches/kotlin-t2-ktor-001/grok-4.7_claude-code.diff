@@ -1,0 +1,1126 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+index 71f8ccd..6307d74 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+@@ -16,8 +16,24 @@ import kotlin.coroutines.Continuation
+ import kotlin.jvm.JvmStatic
+ 
+ internal expect val DEVELOPMENT_MODE: Boolean
++
++/**
++ * Resumes a channel reader. On the JVM, readers suspended on the shared default/IO/unconfined
++ * dispatchers are queued instead of running on the writer thread. Every other interceptor,
++ * including test schedulers, is resumed inline.
++ */
++internal expect fun dispatchReadResume(continuation: Continuation<Unit>, hop: Boolean)
++
++/**
++ * Server worker threads batch tiny autoFlush wakes. Test and call-site threads resume immediately
++ * so a single-byte flush still unblocks a waiting reader before the writer returns.
++ */
++internal expect fun deferReaderResume(): Boolean
+ internal const val CHANNEL_MAX_SIZE: Int = 1024 * 1024
+ 
++// Hopping a resume costs more than it saves when the peer only has a small buffer to work on.
++private const val RESUME_HOP_THRESHOLD: Int = 128 * 1024
++
+ /**
+  * Sequential (non-concurrent) byte channel implementation
+  *
+@@ -105,13 +121,27 @@ public class ByteChannel(public val autoFlush: Boolean = false) : ByteReadChanne
+     public override fun flushWriteBuffer() {
+         if (_writeBuffer.exhausted()) return
+ 
+-        synchronized(flushBufferMutex) {
++        val resumeReader = synchronized(flushBufferMutex) {
+             val count = _writeBuffer.size.toInt()
+             flushBuffer.transferFrom(_writeBuffer)
+             flushBufferSize += count
++            // A waiting reader is about to consume this chunk. Move it into the read buffer
++            // before resuming them so flush() does not park us: the next chunk can be produced
++            // while they hash this one. The reader is suspended, so it is not touching _readBuffer.
++            if (suspensionSlot.value is Slot.Read && _readBuffer.exhausted()) {
++                flushBuffer.transferTo(_readBuffer)
++                flushBufferSize = 0
++            }
++            val ready = _readBuffer.size + flushBufferSize
++            // autoFlush body channels flush every socket read. Resuming the parser each time runs
++            // the scan on the decoder thread. On server workers, wait until a full batch is
++            // visible so the decoder can keep reading; close() still wakes via closeSlot.
++            // Channels that flush only when the socket would block (the connection itself) must
++            // wake immediately or a short request never reaches the parser.
++            !autoFlush || !deferReaderResume() || ready >= RESUME_HOP_THRESHOLD
+         }
+ 
+-        resumeSlot<Slot.Read>()
++        if (resumeReader) resumeSlot<Slot.Read>()
+     }
+ 
+     @OptIn(InternalAPI::class)
+@@ -164,7 +194,16 @@ public class ByteChannel(public val autoFlush: Boolean = false) : ByteReadChanne
+     private inline fun <reified Expected : Slot.Task> resumeSlot() {
+         val current = suspensionSlot.value
+         if (current is Expected && suspensionSlot.compareAndSet(current, Slot.Empty)) {
+-            current.resume()
++            // Inline resume runs the peer on this thread. For a large buffer that serializes a body
++            // scan with the consumer (hash). Hop only when there is enough data to hide the switch.
++            // After a handoff the bytes sit in the read buffer and the flush buffer is empty.
++            val hop = when (current) {
++                is Slot.Read ->
++                    flushBufferSize >= RESUME_HOP_THRESHOLD || _readBuffer.size >= RESUME_HOP_THRESHOLD
++                is Slot.Write -> _readBuffer.size >= RESUME_HOP_THRESHOLD
++                else -> false
++            }
++            dispatchReadResume(current.continuation, hop)
+         }
+     }
+ 
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..70dbb58 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -134,7 +134,7 @@ public suspend fun ByteReadChannel.copyAndClose(channel: ByteWriteChannel): Long
+     try {
+         while (!isClosedForRead) {
+             result += readBuffer.transferTo(channel.writeBuffer)
+-            channel.flush()
++            channel.flushIfNeeded()
+             awaitContent()
+         }
+ 
+@@ -173,7 +173,7 @@ public suspend fun ByteReadChannel.copyTo(channel: ByteWriteChannel): Long {
+     try {
+         while (!isClosedForRead) {
+             result += readBuffer.transferTo(channel.writeBuffer)
+-            channel.flush()
++            channel.flushIfNeeded()
+             awaitContent()
+         }
+     } catch (cause: Throwable) {
+@@ -196,7 +196,7 @@ public suspend fun ByteReadChannel.copyTo(channel: ByteWriteChannel, limit: Long
+             val count = minOf(remaining, readBuffer.remaining)
+             readBuffer.readTo(channel.writeBuffer, count)
+             remaining -= count
+-            channel.flush()
++            channel.flushIfNeeded()
+         }
+     } catch (cause: Throwable) {
+         cancel(cause)
+@@ -264,7 +264,15 @@ public suspend fun ByteReadChannel.readAvailable(
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return -1
+ 
+-    return readBuffer.readAvailable(buffer, offset, length)
++    // readAtMostTo returns a single segment. Callers ask for a full buffer; drain every segment
++    // already buffered so one read hands them all of it.
++    var copied = 0
++    while (copied < length && !readBuffer.exhausted()) {
++        val n = readBuffer.readAvailable(buffer, offset + copied, length - copied)
++        if (n <= 0) break
++        copied += n
++    }
++    return copied
+ }
+ 
+ /**
+@@ -393,6 +401,20 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+ private const val CR: Byte = '\r'.code.toByte()
+ private const val LF: Byte = '\n'.code.toByte()
+ 
++private const val UTF8_END_LF = 1
++private const val UTF8_END_CR = 2
++private const val UTF8_END_CRLF = 3
++private const val UTF8_END_CR_PENDING = 4
++
++private fun finishUtf8Line(out: Appendable, carry: Buffer?, max: Int): Boolean {
++    if (carry == null || carry.exhausted()) return false
++    if (carry.size >= max) {
++        throw TooLongLineException("Line exceeds limit of $max characters")
++    }
++    out.append(carry.readString())
++    return true
++}
++
+ /**
+  * Reads a line of UTF-8 characters to the specified [out] buffer.
+  * It recognizes CR, LF and CRLF as a line delimiter.
+@@ -426,62 +448,116 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+ @InternalAPI
+-@OptIn(InternalIoApi::class)
++@OptIn(InternalIoApi::class, UnsafeIoApi::class, InternalAPI::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(
+     out: Appendable,
+     max: Int = Int.MAX_VALUE,
+     lineEnding: LineEndingMode = LineEndingMode.Any,
+ ): Boolean {
+-    if (readBuffer.exhausted()) awaitContent()
+-    if (isClosedForRead) return false
+-
+     fun checkLineEndingAllowed(lineEndingToCheck: LineEndingMode) {
+         if (lineEndingToCheck !in lineEnding) {
+             throw IOException("Unexpected line ending $lineEndingToCheck, while expected $lineEnding")
+         }
+     }
+ 
+-    Buffer().use { lineBuffer ->
+-        while (!isClosedForRead) {
+-            while (!readBuffer.exhausted()) {
+-                when (val b = readBuffer.readByte()) {
+-                    CR -> {
+-                        // Check if LF follows CR after awaiting
+-                        if (readBuffer.exhausted()) awaitContent()
+-                        if (readBuffer.buffer[0] == LF) {
+-                            checkLineEndingAllowed(LineEndingMode.CRLF)
+-                            readBuffer.discard(1)
++    // Only allocated when a line crosses a segment boundary. Chunk-size lines and typical
++    // headers are decoded directly from the head segment.
++    var carry: Buffer? = null
++    try {
++        while (true) {
++            if (isClosedForRead) {
++                return finishUtf8Line(out, carry, max)
++            }
++
++            val source = readBuffer
++            if (source.exhausted()) {
++                val pending = carry
++                if (pending != null && pending.size >= max) {
++                    throw TooLongLineException("Line exceeds limit of $max characters")
++                }
++                if (!awaitContent()) {
++                    return finishUtf8Line(out, carry, max)
++                }
++                continue
++            }
++
++            var ending = 0
++            var line = ""
++            UnsafeBufferOperations.readFromHead(source.buffer) { data, start, end ->
++                var i = start
++                while (i < end) {
++                    val b = data[i]
++                    if (b == LF || b == CR) {
++                        val pending = carry
++                        line = if (pending == null || pending.exhausted()) {
++                            if (i == start) "" else data.decodeToString(start, i)
+                         } else {
+-                            checkLineEndingAllowed(LineEndingMode.CR)
++                            if (i > start) pending.write(data, start, i)
++                            pending.readString()
++                        }
++                        if (b == LF) {
++                            ending = UTF8_END_LF
++                            return@readFromHead i + 1 - start
++                        }
++                        if (i + 1 < end) {
++                            if (data[i + 1] == LF) {
++                                ending = UTF8_END_CRLF
++                                // A rejected CRLF consumes CR only, leaving LF, matching the old readByte path.
++                                val takeLf = LineEndingMode.CRLF in lineEnding
++                                return@readFromHead (if (takeLf) i + 2 else i + 1) - start
++                            }
++                            ending = UTF8_END_CR
++                            return@readFromHead i + 1 - start
+                         }
+-                        out.append(lineBuffer.readString())
+-                        return true
++                        ending = UTF8_END_CR_PENDING
++                        return@readFromHead i + 1 - start
+                     }
++                    i++
++                }
++                val pending = carry ?: Buffer().also { carry = it }
++                pending.write(data, start, end)
++                end - start
++            }
+ 
+-                    LF -> {
+-                        checkLineEndingAllowed(LineEndingMode.LF)
+-                        out.append(lineBuffer.readString())
+-                        return true
+-                    }
++            when (ending) {
++                UTF8_END_LF -> {
++                    checkLineEndingAllowed(LineEndingMode.LF)
++                    out.append(line)
++                    return true
++                }
+ 
+-                    else -> lineBuffer.writeByte(b)
++                UTF8_END_CR -> {
++                    checkLineEndingAllowed(LineEndingMode.CR)
++                    out.append(line)
++                    return true
+                 }
+-            }
+-            if (lineBuffer.size >= max) {
+-                throw TooLongLineException("Line exceeds limit of $max characters")
+-            }
+ 
+-            awaitContent()
+-        }
++                UTF8_END_CRLF -> {
++                    checkLineEndingAllowed(LineEndingMode.CRLF)
++                    out.append(line)
++                    return true
++                }
+ 
+-        return (lineBuffer.size > 0).also { remaining ->
+-            if (remaining) {
+-                out.append(lineBuffer.readString())
++                UTF8_END_CR_PENDING -> {
++                    if (readBuffer.exhausted()) awaitContent()
++                    // Preserve the previous empty-buffer failure: indexing throws if input ended on CR.
++                    if (readBuffer.buffer[0] == LF) {
++                        checkLineEndingAllowed(LineEndingMode.CRLF)
++                        readBuffer.discard(1)
++                    } else {
++                        checkLineEndingAllowed(LineEndingMode.CR)
++                    }
++                    out.append(line)
++                    return true
++                }
+             }
+         }
++    } finally {
++        carry?.close()
+     }
+ }
+ 
++
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend inline fun ByteReadChannel.read(crossinline block: suspend (ByteArray, Int, Int) -> Int): Int {
+     if (isClosedForRead) return -1
+@@ -559,64 +635,380 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+     limit: Long = Long.MAX_VALUE,
+     ignoreMissing: Boolean = false,
++): Long {
++    // Body scans have no per-part length. Run them beside the consumer so the previous chunk can
++    // be hashed while the next one is scanned. A part that is already fully buffered and small
++    // stays on the caller: hopping to the scan pool costs more than the scan. Tight limits
++    // (preamble, headers) stay inline too.
++    if (limit > CHANNEL_MAX_SIZE && !isSmallClosedScan()) {
++        return offloadLargeScan { readUntilImpl(matchString, writeChannel, limit, ignoreMissing) }
++    }
++    return readUntilImpl(matchString, writeChannel, limit, ignoreMissing)
++}
++
++@OptIn(InternalAPI::class)
++private fun ByteReadChannel.isSmallClosedScan(): Boolean {
++    val channel = ((this as? CountedByteReadChannel)?.delegate ?: this) as? ByteChannel ?: return false
++    // A failed channel must take the normal scan path so its close cause surfaces unchanged.
++    // Open channels may still grow past the bytes buffered so far.
++    if (channel.closedCause != null || !channel.isClosedForWrite) return false
++    return channel.readBuffer.remaining < 128 * 1024
++}
++
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
++private suspend fun ByteReadChannel.readUntilImpl(
++    matchString: ByteString,
++    writeChannel: ByteWriteChannel,
++    limit: Long,
++    ignoreMissing: Boolean,
+ ): Long {
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
+-    var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
++    val pattern = matchString.toByteArray()
++    val table = buildPartialMatchTable(matchString)
++    val scan = UntilScan()
++    var k = 0
+     var rc = 0L
+ 
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
++    while (!isClosedForRead) {
++        val source = readBuffer
++        if (source.exhausted()) {
++            if (!awaitContent()) break
++            continue
++        }
++
++        val sink = writeChannel.writeBuffer
++        UnsafeBufferOperations.readFromHead(source.buffer) { data, start, end ->
++            scanHead(data, start, end, pattern, table, k, rc, limit, sink, scan)
++            scan.consume
++        }
++        if (scan.move) {
++            // Whole head segment is literal output: move it instead of copying.
++            source.readTo(sink, scan.moveLen.toLong())
++        }
++        k = scan.k
++        rc += scan.written
++        // flushIfNeeded is suspend even when it does not flush. Match its predicate inline so a
++        // full segment scan does not allocate a continuation.
++        if (writeChannel is ByteChannel) {
++            if (writeChannel.autoFlush || sink.size >= CHANNEL_MAX_SIZE) writeChannel.flush()
++        } else if (sink.size >= CHANNEL_MAX_SIZE) {
++            writeChannel.flush()
++        }
++        if (scan.limitExceeded) {
++            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++        }
++        if (scan.matched) return rc
++    }
++
++    if (ignoreMissing) {
++        if (k > 0) {
++            writeChannel.writeBuffer.write(pattern, 0, k)
++            rc += k
++        }
++        writeChannel.flush()
++        return rc
+     }
+ 
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
++    throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
++}
++
++/**
++ * Scans one buffer segment for [pattern] using the KMP failure function in [table].
++ * [k0] is a prefix of [pattern] already consumed from a previous segment and not yet written.
++ * Committed bytes are written to [sink]; a full literal segment is reported via [UntilScan.move]
++ * so the caller can transfer the segment without copying.
++ */
++private fun scanHead(
++    data: ByteArray,
++    start: Int,
++    end: Int,
++    pattern: ByteArray,
++    table: IntArray,
++    k0: Int,
++    rc: Long,
++    limit: Long,
++    sink: Sink,
++    out: UntilScan,
++) {
++    out.matched = false
++    out.limitExceeded = false
++    out.move = false
++    out.moveLen = 0
++    out.consume = 0
++    out.written = 0L
++    out.k = k0
++
++    val m = pattern.size
++    val p0 = pattern[0]
++    var k = k0
++    var i = start
++    var written = 0L
++
++    if (k > 0) {
++        while (i < end && k > 0) {
++            val b = data[i]
++            while (k > 0 && b != pattern[k]) {
++                val next = table[k - 1]
++                val emit = k - next
++                sink.write(pattern, 0, emit)
++                written += emit
++                k = next
++            }
++            if (k > 0 && b == pattern[k]) {
++                i++
++                k++
++                if (k == m) {
++                    out.consume = i - start
++                    out.written = written
++                    out.k = 0
++                    out.matched = true
++                    out.limitExceeded = written > limit - rc
++                    return
++                }
++            } else {
++                break
++            }
++            if (written > limit - rc) {
++                out.consume = i - start
++                out.written = written
++                out.k = k
++                out.limitExceeded = true
++                return
++            }
++        }
++        if (i == end) {
++            out.consume = end - start
++            out.written = written
++            out.k = k
++            out.limitExceeded = written > limit - rc
++            return
++        }
++        if (written > limit - rc) {
++            out.consume = i - start
++            out.written = written
++            out.k = 0
++            out.limitExceeded = true
++            return
+         }
+     }
+ 
+-    while (!isClosedForRead) {
+-        val byte = readByte()
++    val segStart = i
++    // Body scans run with a huge limit, so a segment cannot trip it. Search the whole span in one
++    // call; the byte loop below stays for callers that pass a tight limit.
++    if (limit - (rc + written) >= (end - segStart).toLong()) {
++        val packed = scanPattern(data, segStart, end, pattern, table)
++        val matchAt = (packed ushr 32).toInt()
++        if (matchAt >= 0) {
++            val committed = matchAt - segStart
++            if (committed > 0) {
++                sink.write(data, segStart, segStart + committed)
++                written += committed
++            }
++            out.consume = matchAt + m - start
++            out.written = written
++            out.k = 0
++            out.matched = true
++            return
++        }
++        val holdFast = (packed and 0xffffffffL).toInt()
++        val committedFast = (end - segStart) - holdFast
++        if (holdFast == 0 && segStart == start && committedFast > 0) {
++            out.move = true
++            out.moveLen = end - start
++            out.consume = 0
++            out.written = written + committedFast
++            out.k = 0
++            return
++        }
++        if (committedFast > 0) {
++            sink.write(data, segStart, segStart + committedFast)
++            written += committedFast
++        }
++        out.consume = end - start
++        out.written = written
++        out.k = holdFast
++        return
++    }
+ 
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
++    var hold = 0
++    var matchedEnd = -1
++    while (i < end && matchedEnd < 0) {
++        if (hold == 0) {
++            i = indexOfByte(data, i, end, p0)
++            val committed = i - segStart
++            if (committed > limit - (rc + written)) {
++                val allowed = (limit - (rc + written) + 1).toInt()
++                sink.write(data, segStart, segStart + allowed)
++                out.consume = segStart + allowed - start
++                out.written = written + allowed
++                out.k = 0
++                out.limitExceeded = true
++                return
++            }
++            if (i == end) break
+         }
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
++        val b = data[i]
++        while (hold > 0 && b != pattern[hold]) {
++            hold = table[hold - 1]
++        }
++        i++
++        if (b == pattern[hold]) {
++            hold++
++            if (hold == m) {
++                matchedEnd = i
++                break
+             }
+         } else {
+-            writeChannel.writeByte(byte)
+-            rc++
++            hold = 0
+         }
++        val committedNow = (i - segStart) - hold
++        if (committedNow > limit - (rc + written)) {
++            sink.write(data, segStart, segStart + committedNow)
++            out.consume = i - start
++            out.written = written + committedNow
++            out.k = 0
++            out.limitExceeded = true
++            return
++        }
++    }
+ 
+-        if (rc > limit) {
+-            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++    if (matchedEnd >= 0) {
++        val committed = (matchedEnd - segStart) - m
++        if (committed > 0) {
++            if (committed > limit - (rc + written)) {
++                val allowed = (limit - (rc + written) + 1).toInt()
++                sink.write(data, segStart, segStart + allowed)
++                out.consume = segStart + allowed - start
++                out.written = written + allowed
++                out.k = 0
++                out.limitExceeded = true
++                return
++            }
++            sink.write(data, segStart, segStart + committed)
++            written += committed
+         }
++        out.consume = matchedEnd - start
++        out.written = written
++        out.k = 0
++        out.matched = true
++        out.limitExceeded = written > limit - rc
++        return
+     }
+ 
+-    if (ignoreMissing) {
+-        appendPartialMatch()
+-        writeChannel.flush()
+-        return rc
++    val committed = (end - segStart) - hold
++    if (hold == 0 && segStart == start && committed > 0) {
++        out.move = true
++        out.moveLen = end - start
++        out.consume = 0
++        out.written = written + committed
++        out.k = 0
++        out.limitExceeded = false
++        return
+     }
++    if (committed > 0) {
++        sink.write(data, segStart, segStart + committed)
++        written += committed
++    }
++    out.consume = end - start
++    out.written = written
++    out.k = hold
++    out.limitExceeded = written > limit - rc
++}
+ 
+-    throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
++/**
++ * First index of [needle] in `data[from, to)`, or [to] if absent.
++ * JVM uses a word-sized search; other targets use [indexOfByteGeneric].
++ */
++internal expect fun indexOfByte(data: ByteArray, from: Int, to: Int, needle: Byte): Int
++
++/**
++ * Scans `data[from, to)` for [pattern].
++ * Returns `matchIndex shl 32` when the pattern occurs (matchIndex >= 0), otherwise
++ * `-1 shl 32` or-ed with the unmatched prefix length at [to].
++ */
++internal expect fun scanPattern(
++    data: ByteArray,
++    from: Int,
++    to: Int,
++    pattern: ByteArray,
++    table: IntArray,
++): Long
++
++internal fun packScan(matchAt: Int, hold: Int): Long =
++    (matchAt.toLong() shl 32) or (hold.toLong() and 0xffffffffL)
++
++internal fun scanPatternGeneric(
++    data: ByteArray,
++    from: Int,
++    to: Int,
++    pattern: ByteArray,
++    table: IntArray,
++): Long {
++    val m = pattern.size
++    val p0 = pattern[0]
++    var i = from
++    var k = 0
++    while (i < to) {
++        if (k == 0) {
++            i = indexOfByteGeneric(data, i, to, p0)
++            if (i == to) return packScan(-1, 0)
++        }
++        val b = data[i]
++        while (k > 0 && b != pattern[k]) {
++            k = table[k - 1]
++        }
++        i++
++        if (b == pattern[k]) {
++            k++
++            if (k == m) return packScan(i - m, 0)
++        } else {
++            k = 0
++        }
++    }
++    return packScan(-1, k)
++}
++
++internal fun indexOfByteGeneric(data: ByteArray, from: Int, to: Int, needle: Byte): Int {
++    var i = from
++    val wideEnd = to - 8
++    while (i <= wideEnd) {
++        if (data[i] == needle) return i
++        if (data[i + 1] == needle) return i + 1
++        if (data[i + 2] == needle) return i + 2
++        if (data[i + 3] == needle) return i + 3
++        if (data[i + 4] == needle) return i + 4
++        if (data[i + 5] == needle) return i + 5
++        if (data[i + 6] == needle) return i + 6
++        if (data[i + 7] == needle) return i + 7
++        i += 8
++    }
++    while (i < to) {
++        if (data[i] == needle) return i
++        i++
++    }
++    return to
+ }
+ 
++private class UntilScan {
++    var consume: Int = 0
++    var moveLen: Int = 0
++    var move: Boolean = false
++    var matched: Boolean = false
++    var limitExceeded: Boolean = false
++    var k: Int = 0
++    var written: Long = 0
++}
++
++
+ /**
+  * Helper function to build the partial match table (also known as "longest prefix suffix" table)
+  */
+diff --git a/ktor-io/common/src/io/ktor/utils/io/OffloadScan.kt b/ktor-io/common/src/io/ktor/utils/io/OffloadScan.kt
+new file mode 100644
+index 0000000..60b85e9
+--- /dev/null
++++ b/ktor-io/common/src/io/ktor/utils/io/OffloadScan.kt
+@@ -0,0 +1,11 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++package io.ktor.utils.io
++
++/**
++ * Runs a large body scan off the caller's dispatcher when that dispatcher is the shared IO/Default
++ * pool. The caller (the part consumer) can then hash bytes already queued while the next chunk is
++ * scanned. Test schedulers and other interceptors run [block] inline.
++ */
++internal expect suspend fun <T> offloadLargeScan(block: suspend () -> T): T
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/ByteChannel.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/ByteChannel.jvm.kt
+index 3ae91d7..83007fd 100644
+--- a/ktor-io/jvm/src/io/ktor/utils/io/ByteChannel.jvm.kt
++++ b/ktor-io/jvm/src/io/ktor/utils/io/ByteChannel.jvm.kt
+@@ -4,7 +4,94 @@
+ 
+ package io.ktor.utils.io
+ 
++import kotlinx.coroutines.CancellableContinuation
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Dispatchers
++import java.lang.reflect.Method
++import java.util.concurrent.Executor
++import java.util.concurrent.Executors
++import kotlin.coroutines.Continuation
++import kotlin.coroutines.ContinuationInterceptor
++
+ private const val DEVELOPMENT_MODE_KEY: String = "io.ktor.development"
+ 
+ internal actual val DEVELOPMENT_MODE: Boolean
+     get() = System.getProperty(DEVELOPMENT_MODE_KEY)?.toBoolean() == true
++
++// Separate from the coroutine scheduler. Resuming a reader with its own dispatcher queues the
++// task on the same worker that is producing, so scan and consume stay serial. Running the
++// continuation undispatched here lets those overlap.
++private val readerExecutor: Executor = Executors.newFixedThreadPool(
++    Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
++) { runnable ->
++    Thread(runnable, "ktor-byte-channel-reader").apply { isDaemon = true }
++}
++
++// Public on CancellableContinuation but marked experimental, so the Kotlin frontend hides it.
++// It runs inline only when the dispatcher argument is the continuation's own dispatcher instance.
++private val resumeUndispatched: Method? = CancellableContinuation::class.java.methods.firstOrNull {
++    it.name == "resumeUndispatched" && it.parameterCount == 2
++}
++
++private val delegateField = run {
++    var type: Class<*>? = Class.forName("kotlinx.coroutines.CancellableContinuationImpl")
++    var found: java.lang.reflect.Field? = null
++    while (type != null && found == null) {
++        found = type.declaredFields.firstOrNull { it.name == "delegate" }
++        type = type.superclass
++    }
++    found?.apply { isAccessible = true }
++}
++
++private val dispatcherField = run {
++    var type: Class<*>? = Class.forName("kotlinx.coroutines.internal.DispatchedContinuation")
++    var found: java.lang.reflect.Field? = null
++    while (type != null && found == null) {
++        found = type.declaredFields.firstOrNull { it.name == "dispatcher" }
++        type = type.superclass
++    }
++    found?.apply { isAccessible = true }
++}
++
++internal actual fun deferReaderResume(): Boolean {
++    val name = Thread.currentThread().name
++    return name.startsWith("DefaultDispatcher") ||
++        name.startsWith("ktor-byte-channel-reader") ||
++        name.startsWith("ktor-body-scan")
++}
++
++internal actual fun dispatchReadResume(continuation: Continuation<Unit>, hop: Boolean) {
++    val dispatcher = continuation.context[ContinuationInterceptor] as? CoroutineDispatcher
++    val name = Thread.currentThread().name
++    val onReader = name.startsWith("ktor-byte-channel-reader")
++    val onScan = name.startsWith("ktor-body-scan")
++    // A body scan lives on its own pool. Put it back there instead of running it on the
++    // decoder or the hasher, including when the batch is still under the hop threshold.
++    if (dispatcher != null && !onScan && isBodyScanDispatcher(dispatcher)) {
++        dispatcher.dispatch(continuation.context, Runnable {
++            continuation.resumeWith(Result.success(Unit))
++        })
++        return
++    }
++    val serverDispatcher = dispatcher === Dispatchers.Unconfined ||
++        dispatcher === Dispatchers.Default ||
++        dispatcher === Dispatchers.IO
++    // Test schedulers and runBlocking event loops stay inline so suspension order does not change.
++    // Small wakes also stay inline, except when this thread is already the hasher or the scanner:
++    // running the peer here would serialize them again.
++    if (!serverDispatcher || (!hop && !onReader && !onScan)) {
++        continuation.resumeWith(Result.success(Unit))
++        return
++    }
++    val cancellable = continuation as? CancellableContinuation<Unit>
++    val resume = resumeUndispatched
++    if (cancellable == null || resume == null) {
++        continuation.resumeWith(Result.success(Unit))
++        return
++    }
++    val delegate = delegateField?.get(cancellable)
++    val carrier = (dispatcherField?.get(delegate) as? CoroutineDispatcher) ?: dispatcher
++    readerExecutor.execute {
++        resume.invoke(cancellable, carrier, Unit)
++    }
++}
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/ByteWriteChannelOperations.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/ByteWriteChannelOperations.jvm.kt
+index 7301bbf..0769d21 100644
+--- a/ktor-io/jvm/src/io/ktor/utils/io/ByteWriteChannelOperations.jvm.kt
++++ b/ktor-io/jvm/src/io/ktor/utils/io/ByteWriteChannelOperations.jvm.kt
+@@ -12,13 +12,13 @@ import java.nio.*
+ @OptIn(InternalAPI::class)
+ public suspend fun ByteWriteChannel.writeByteBuffer(value: ByteBuffer) {
+     writeBuffer.writeByteBuffer(value)
+-    flush()
++    flushIfNeeded()
+ }
+ 
+ @OptIn(InternalAPI::class)
+ public suspend fun ByteWriteChannel.writeFully(value: ByteBuffer) {
+     writeBuffer.writeByteBuffer(value)
+-    flush()
++    flushIfNeeded()
+ }
+ 
+ @OptIn(UnsafeIoApi::class, InternalAPI::class, InternalIoApi::class)
+@@ -28,7 +28,7 @@ public suspend fun ByteWriteChannel.write(min: Int = 1, block: (buffer: ByteBuff
+         block(buffer)
+         return@writeToTail buffer.position() - startIndex
+     }
+-    flush()
++    flushIfNeeded()
+ }
+ 
+ /**
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/IndexOfByte.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/IndexOfByte.jvm.kt
+new file mode 100644
+index 0000000..22f3f18
+--- /dev/null
++++ b/ktor-io/jvm/src/io/ktor/utils/io/IndexOfByte.jvm.kt
+@@ -0,0 +1,176 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++import sun.misc.Unsafe
++
++/**
++ * Word-at-a-time search. A byte loop over cold segment arrays stays around a few cycles per byte;
++ * loading aligned longs and using the SWAR zero-byte trick finds the first candidate much faster,
++ * then confirms it. Important for multipart `readUntil`, which scans every body byte for the boundary.
++ */
++internal actual fun indexOfByte(data: ByteArray, from: Int, to: Int, needle: Byte): Int =
++    indexOfByteSwar(data, from, to, needle)
++
++internal actual fun scanPattern(
++    data: ByteArray,
++    from: Int,
++    to: Int,
++    pattern: ByteArray,
++    table: IntArray,
++): Long {
++    val m = pattern.size
++    var overlaps = false
++    for (entry in table) {
++        if (entry != 0) {
++            overlaps = true
++            break
++        }
++    }
++    // A boundary almost never overlaps itself. Comparing it a word at a time and skipping a
++    // failed prefix is still the earliest match; self-overlapping patterns keep full KMP.
++    if (!overlaps) return scanNoOverlap(data, from, to, pattern)
++    val p0 = pattern[0]
++    val unsafe = ByteSearchUnsafe.UNSAFE
++    val base = ByteSearchUnsafe.BYTE_ARRAY_BASE
++    val mask = (p0.toLong() and 0xffL) * SWAR_LO
++    var i = from
++    var k = 0
++    while (i < to) {
++        if (k == 0) {
++            i = findByte(data, i, to, p0, unsafe, base, mask)
++            if (i == to) return packScan(-1, 0)
++        }
++        val b = data[i]
++        while (k > 0 && b != pattern[k]) {
++            k = table[k - 1]
++        }
++        i++
++        if (b == pattern[k]) {
++            k++
++            if (k == m) return packScan(i - m, 0)
++        } else {
++            k = 0
++        }
++    }
++    return packScan(-1, k)
++}
++
++private fun scanNoOverlap(data: ByteArray, from: Int, to: Int, pattern: ByteArray): Long {
++    val m = pattern.size
++    val p0 = pattern[0]
++    val unsafe = ByteSearchUnsafe.UNSAFE
++    val base = ByteSearchUnsafe.BYTE_ARRAY_BASE
++    val mask = (p0.toLong() and 0xffL) * SWAR_LO
++    var i = from
++    while (i < to) {
++        i = findByte(data, i, to, p0, unsafe, base, mask)
++        if (i == to) return packScan(-1, 0)
++        val avail = to - i
++        val n = if (avail < m) avail else m
++        var j = 0
++        val wide = n - 8
++        while (j <= wide) {
++            val got = unsafe.getLong(data, base + i + j)
++            val expect = unsafe.getLong(pattern, base + j)
++            if (got != expect) break
++            j += 8
++        }
++        while (j < n && data[i + j] == pattern[j]) j++
++        if (j == m) return packScan(i, 0)
++        if (j == avail) return packScan(-1, avail)
++        // pattern[0] does not occur again inside the pattern, so the next possible match
++        // starts at the first byte that differed.
++        i += j
++    }
++    return packScan(-1, 0)
++}
++
++private fun findByte(
++    data: ByteArray,
++    from: Int,
++    to: Int,
++    needle: Byte,
++    unsafe: Unsafe,
++    base: Long,
++    mask: Long,
++): Int {
++    var i = from
++    val misaligned = ((base + i) and 7L).toInt()
++    if (misaligned != 0) {
++        val alignEnd = minOf(to, i + (8 - misaligned))
++        while (i < alignEnd) {
++            if (data[i] == needle) return i
++            i++
++        }
++    }
++    while (i + 16 <= to) {
++        val x0 = unsafe.getLong(data, base + i) xor mask
++        val x1 = unsafe.getLong(data, base + (i + 8)) xor mask
++        val hit = ((x0 - SWAR_LO) and x0.inv() and SWAR_HI) or
++            ((x1 - SWAR_LO) and x1.inv() and SWAR_HI)
++        if (hit != 0L) {
++            val end = i + 16
++            while (i < end) {
++                if (data[i] == needle) return i
++                i++
++            }
++        } else {
++            i += 16
++        }
++    }
++    while (i < to) {
++        if (data[i] == needle) return i
++        i++
++    }
++    return to
++}
++
++private fun indexOfByteSwar(data: ByteArray, from: Int, to: Int, needle: Byte): Int {
++    var i = from
++    val unsafe = ByteSearchUnsafe.UNSAFE
++    val base = ByteSearchUnsafe.BYTE_ARRAY_BASE
++    val misaligned = ((base + i) and 7L).toInt()
++    if (misaligned != 0) {
++        val alignEnd = minOf(to, i + (8 - misaligned))
++        while (i < alignEnd) {
++            if (data[i] == needle) return i
++            i++
++        }
++    }
++
++    val mask = (needle.toLong() and 0xffL) * SWAR_LO
++    val wideEnd = to - 8
++    while (i <= wideEnd) {
++        val word = unsafe.getLong(data, base + i)
++        val xor = word xor mask
++        if (((xor - SWAR_LO) and xor.inv() and SWAR_HI) != 0L) {
++            val end = i + 8
++            var j = i
++            while (j < end) {
++                if (data[j] == needle) return j
++                j++
++            }
++        }
++        i += 8
++    }
++    while (i < to) {
++        if (data[i] == needle) return i
++        i++
++    }
++    return to
++}
++
++private const val SWAR_LO: Long = 0x0101010101010101L
++private const val SWAR_HI: Long = -0x7f7f7f7f7f7f7f80L // 0x8080808080808080
++
++private object ByteSearchUnsafe {
++    val UNSAFE: Unsafe = run {
++        val field = Unsafe::class.java.getDeclaredField("theUnsafe")
++        field.isAccessible = true
++        field.get(null) as Unsafe
++    }
++    val BYTE_ARRAY_BASE: Long = UNSAFE.arrayBaseOffset(ByteArray::class.java).toLong()
++}
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/OffloadScan.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/OffloadScan.jvm.kt
+new file mode 100644
+index 0000000..23816f9
+--- /dev/null
++++ b/ktor-io/jvm/src/io/ktor/utils/io/OffloadScan.jvm.kt
+@@ -0,0 +1,36 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++package io.ktor.utils.io
++
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.asCoroutineDispatcher
++import kotlinx.coroutines.withContext
++import java.util.concurrent.Executors
++import kotlin.coroutines.ContinuationInterceptor
++import kotlin.coroutines.coroutineContext
++
++private const val SCAN_THREAD = "ktor-body-scan"
++
++// Dedicated pool so a body scan is not queued behind the consumer on Dispatchers.IO.
++private val scanDispatcher: CoroutineDispatcher = Executors.newFixedThreadPool(
++    2
++) { runnable ->
++    Thread(runnable, SCAN_THREAD).apply { isDaemon = true }
++}.asCoroutineDispatcher()
++
++internal fun isBodyScanDispatcher(dispatcher: CoroutineDispatcher): Boolean = dispatcher === scanDispatcher
++
++internal actual suspend fun <T> offloadLargeScan(block: suspend () -> T): T {
++    val dispatcher = coroutineContext[ContinuationInterceptor] as? CoroutineDispatcher
++    // CIO parses multipart on Unconfined, which resumes the scanner inline on the hashing thread.
++    if (dispatcher !== Dispatchers.IO &&
++        dispatcher !== Dispatchers.Default &&
++        dispatcher !== Dispatchers.Unconfined
++    ) {
++        return block()
++    }
++    if (Thread.currentThread().name.startsWith(SCAN_THREAD)) return block()
++    return withContext(scanDispatcher) { block() }
++}
+diff --git a/ktor-io/nonJvm/src/io/ktor/utils/io/ByteChannel.nonJvm.kt b/ktor-io/nonJvm/src/io/ktor/utils/io/ByteChannel.nonJvm.kt
+new file mode 100644
+index 0000000..7b349a5
+--- /dev/null
++++ b/ktor-io/nonJvm/src/io/ktor/utils/io/ByteChannel.nonJvm.kt
+@@ -0,0 +1,13 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++import kotlin.coroutines.Continuation
++
++internal actual fun dispatchReadResume(continuation: Continuation<Unit>, hop: Boolean) {
++    continuation.resumeWith(Result.success(Unit))
++}
++
++internal actual fun deferReaderResume(): Boolean = false
+diff --git a/ktor-io/nonJvm/src/io/ktor/utils/io/IndexOfByte.nonJvm.kt b/ktor-io/nonJvm/src/io/ktor/utils/io/IndexOfByte.nonJvm.kt
+new file mode 100644
+index 0000000..1cfb8b1
+--- /dev/null
++++ b/ktor-io/nonJvm/src/io/ktor/utils/io/IndexOfByte.nonJvm.kt
+@@ -0,0 +1,16 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++internal actual fun indexOfByte(data: ByteArray, from: Int, to: Int, needle: Byte): Int =
++    indexOfByteGeneric(data, from, to, needle)
++
++internal actual fun scanPattern(
++    data: ByteArray,
++    from: Int,
++    to: Int,
++    pattern: ByteArray,
++    table: IntArray,
++): Long = scanPatternGeneric(data, from, to, pattern, table)
+diff --git a/ktor-io/nonJvm/src/io/ktor/utils/io/OffloadScan.nonJvm.kt b/ktor-io/nonJvm/src/io/ktor/utils/io/OffloadScan.nonJvm.kt
+new file mode 100644
+index 0000000..31fdeae
+--- /dev/null
++++ b/ktor-io/nonJvm/src/io/ktor/utils/io/OffloadScan.nonJvm.kt
+@@ -0,0 +1,6 @@
++/*
++ * Copyright 2014-2025 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++package io.ktor.utils.io
++
++internal actual suspend fun <T> offloadLargeScan(block: suspend () -> T): T = block()

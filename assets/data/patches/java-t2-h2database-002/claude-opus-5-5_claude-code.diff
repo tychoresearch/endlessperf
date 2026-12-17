@@ -1,0 +1,630 @@
+diff --git a/h2/src/main/org/h2/command/Parser.java b/h2/src/main/org/h2/command/Parser.java
+index 38ba16e..6217272 100644
+--- a/h2/src/main/org/h2/command/Parser.java
++++ b/h2/src/main/org/h2/command/Parser.java
+@@ -3246,7 +3246,12 @@ private IsJsonPredicate readJsonPredicate(Expression left, boolean not, boolean
+     private Expression readLikePredicate(Expression left, LikeType likeType, boolean not, boolean whenOperand) {
+         Expression right = readConcat();
+         Expression esc = readIf("ESCAPE") ? readConcat() : null;
+-        recompileAlways = true;
++        if (!(right instanceof ValueExpression) || esc != null && !(esc instanceof ValueExpression)) {
++            // Pattern or escape character may have different values on
++            // different executions, but the optimization of the predicate
++            // and index conditions depend on them
++            recompileAlways = true;
++        }
+         return new CompareLike(database, left, not, whenOperand, right, esc, likeType);
+     }
+ 
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..d4d17a0 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -154,6 +154,12 @@ static final class OffsetFetch {
+     private int[] lastInPredicateSortTypes;
+     private boolean cacheableChecked;
+     private boolean neverLazy;
++    private long evaluationCount;
++
++    /**
++     * Tables this query depends on, or {@code null} if not collected yet.
++     */
++    private Table[] dependentTables;
+ 
+     boolean checkInit;
+ 
+@@ -206,7 +212,19 @@ public ResultInterface queryMeta() {
+      */
+     protected abstract ResultInterface queryWithoutCache(long limit, ResultTarget target);
+ 
++    /**
++     * Returns the number of times this query was actually evaluated. If this
++     * number didn't change between two invocations of {@link #query(long)},
++     * the second invocation has reused the previous result.
++     *
++     * @return the number of evaluations of this query
++     */
++    public long getEvaluationCount() {
++        return evaluationCount;
++    }
++
+     private ResultInterface queryWithoutCacheLazyCheck(long limit, ResultTarget target) {
++        evaluationCount++;
+         boolean disableLazy = neverLazy && session.isLazyQueryExecution();
+         if (disableLazy) {
+             session.setLazyQueryExecution(false);
+@@ -604,15 +622,25 @@ && sameParameters(params, lastParameters)) {
+     }
+ 
+     private boolean isUpdatedInCurrentTransaction() {
+-        HashSet<DbObject> dependencies = new HashSet<>();
+-        collectDependencies(dependencies);
+-        for (DbObject dependency : dependencies) {
+-            if (dependency instanceof Table) {
+-                Table table = (Table) dependency;
+-                if (session.isUpdatedInCurrentTransaction(table)) {
+-                    return true;
++        if (!session.hasUpdatesInCurrentTransaction()) {
++            return false;
++        }
++        Table[] tables = dependentTables;
++        if (tables == null) {
++            HashSet<DbObject> dependencies = new HashSet<>();
++            collectDependencies(dependencies);
++            ArrayList<Table> list = new ArrayList<>();
++            for (DbObject dependency : dependencies) {
++                if (dependency instanceof Table) {
++                    list.add((Table) dependency);
+                 }
+             }
++            dependentTables = tables = list.toArray(new Table[0]);
++        }
++        for (Table table : tables) {
++            if (session.isUpdatedInCurrentTransaction(table)) {
++                return true;
++            }
+         }
+         return false;
+     }
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..7a93217 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,10 +897,13 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
+-                    QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+-                    if (idx != null && idx.getQuery() != null) {
+-                        idx.getQuery().setNeverLazy(true);
++                if (f != top) {
++                    Index index = f.getIndex();
++                    if (index instanceof QueryExpressionIndex) {
++                        Query query = ((QueryExpressionIndex) index).getQuery();
++                        if (query != null) {
++                            query.setNeverLazy(true);
++                        }
+                     }
+                 }
+             });
+diff --git a/h2/src/main/org/h2/command/query/SelectGroups.java b/h2/src/main/org/h2/command/query/SelectGroups.java
+index 61b3cb3..325fa7c 100644
+--- a/h2/src/main/org/h2/command/query/SelectGroups.java
++++ b/h2/src/main/org/h2/command/query/SelectGroups.java
+@@ -59,6 +59,11 @@ private static final class Grouped extends SelectGroups {
+          */
+         private ValueRow currentGroupsKey;
+ 
++        /**
++         * The key of the group of the previous source row, or {@code null}.
++         */
++        private ValueRow lastSourceKey;
++
+         /**
+          * Cursor for {@link #next()} method.
+          */
+@@ -74,6 +79,7 @@ public void reset() {
+             super.reset();
+             groupByData = new TreeMap<>(session);
+             currentGroupsKey = null;
++            lastSourceKey = null;
+             cursor = null;
+         }
+ 
+@@ -89,7 +95,15 @@ public void nextSource() {
+                     Expression expr = expressions.get(idx);
+                     keyValues[i] = expr.getValue(session);
+                 }
+-                currentGroupsKey = ValueRow.get(keyValues);
++                ValueRow key = ValueRow.get(keyValues);
++                ValueRow previousKey = lastSourceKey;
++                if (previousKey != null && session.compare(key, previousKey) == 0) {
++                    // Rows of the same group are often consecutive, the
++                    // current group is still valid
++                    currentGroupRowId++;
++                    return;
++                }
++                currentGroupsKey = lastSourceKey = key;
+             }
+             Object[] values = groupByData.get(currentGroupsKey);
+             if (values == null) {
+@@ -113,6 +127,7 @@ void updateCurrentGroupExprData() {
+         @Override
+         public void done() {
+             super.done();
++            lastSourceKey = null;
+             if (groupIndex == null && groupByData.size() == 0) {
+                 groupByData.put(ValueRow.EMPTY, createRow());
+             }
+diff --git a/h2/src/main/org/h2/engine/SessionLocal.java b/h2/src/main/org/h2/engine/SessionLocal.java
+index 8e9d9e3..c677b66 100644
+--- a/h2/src/main/org/h2/engine/SessionLocal.java
++++ b/h2/src/main/org/h2/engine/SessionLocal.java
+@@ -973,6 +973,16 @@ public boolean isUpdatedInCurrentTransaction(Table table) {
+         return updates.contains(table);
+     }
+ 
++    /**
++     * Check if any table was updated in the current transaction.
++     *
++     * @return {@code true} if some table was updated in the current
++     *         transaction, {@code false} otherwise
++     */
++    public boolean hasUpdatesInCurrentTransaction() {
++        return !updates.isEmpty();
++    }
++
+     /**
+      * Unlock just this table.
+      *
+diff --git a/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java b/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
+index 9ab293d..ad6a34a 100644
+--- a/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
++++ b/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
+@@ -10,6 +10,7 @@
+ import org.h2.message.DbException;
+ import org.h2.value.TypeInfo;
+ import org.h2.value.Value;
++import org.h2.value.ValueBigint;
+ import org.h2.value.ValueBoolean;
+ import org.h2.value.ValueNull;
+ 
+@@ -41,7 +42,13 @@ void add(SessionLocal session, Value v) {
+             if (value == null) {
+                 value = v.convertTo(dataType.getValueType());
+             } else {
+-                v = v.convertTo(value.getValueType());
++                int valueType = value.getValueType(), type = v.getValueType();
++                if (valueType == Value.BIGINT && type >= Value.TINYINT && type <= Value.BIGINT) {
++                    // Fast path for the most common case
++                    v = type == Value.BIGINT ? v : ValueBigint.get(v.getLong());
++                } else {
++                    v = v.convertTo(valueType);
++                }
+                 value = value.add(v);
+             }
+             break;
+diff --git a/h2/src/main/org/h2/index/Index.java b/h2/src/main/org/h2/index/Index.java
+index 8b601c8..af87dfa 100644
+--- a/h2/src/main/org/h2/index/Index.java
++++ b/h2/src/main/org/h2/index/Index.java
+@@ -421,7 +421,7 @@ public final int compareRows(SearchRow rowData, SearchRow compare) {
+         return 0;
+     }
+ 
+-    private int compareValues(Value a, Value b, int sortType) {
++    final int compareValues(Value a, Value b, int sortType) {
+         if (a == b) {
+             return 0;
+         }
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..ddbaea9 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -6,13 +6,18 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ 
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
+ import org.h2.engine.SessionLocal;
++import org.h2.expression.ExpressionVisitor;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.message.DbException;
++import org.h2.result.ResultInterface;
++import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+@@ -21,12 +26,15 @@
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
+ import org.h2.value.Value;
++import org.h2.value.ValueNull;
+ 
+ /**
+  * A regular query expression index.
+  */
+ public final class RegularQueryExpressionIndex extends QueryExpressionIndex implements SpatialIndex {
+ 
++    private static final Row[] EMPTY_ROWS = new Row[0];
++
+     private final int[] indexMasks;
+ 
+     /**
+@@ -34,6 +42,56 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * Whether conditions on index columns were added to the query.
++     */
++    private boolean conditioned;
++
++    /**
++     * The number of lookups performed with the query with conditions.
++     */
++    private int conditionedLookups;
++
++    /**
++     * Whether lookups in the materialized result of the query without
++     * conditions are disabled.
++     */
++    private boolean materializationDisabled;
++
++    /**
++     * The query without conditions on index columns, or {@code null}.
++     */
++    private Query fullQuery;
++
++    /**
++     * The evaluation count of {@link #fullQuery} at the moment when
++     * {@link #sortedRows} were built.
++     */
++    private long fullQueryEvaluation;
++
++    /**
++     * Rows of the result of {@link #fullQuery} sorted by index columns (the
++     * sort is stable), or {@code null}.
++     */
++    private Row[] sortedRows;
++
++    /**
++     * Positions of {@link #sortedRows} in the original result.
++     */
++    private int[] sortedPositions;
++
++    /**
++     * The number of lookups served by the current {@link #sortedRows}.
++     */
++    private int materializationUses;
++
++    /**
++     * Bounds of the last lookup in {@link #sortedRows} and its result.
++     */
++    private Value[] lastFirst, lastLast;
++
++    private Row[] lastFound;
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -111,6 +169,7 @@ private Query addConditions(QueryExpressionTable table, String querySQL, ArrayLi
+             }
+         }
+         columns = columnList.toArray(new Column[0]);
++        conditioned = len > 0;
+ 
+         // reconstruct the index columns from the masks
+         this.indexColumns = new IndexColumn[indexColumnCount];
+@@ -170,16 +229,14 @@ public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow la
+     }
+ 
+     private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
+-        ArrayList<Parameter> paramList = query.getParameters();
+-        if (originalParameters != null) {
+-            for (Parameter orig : originalParameters) {
+-                if (orig != null) {
+-                    int idx = orig.getIndex();
+-                    Value value = orig.getValue(session);
+-                    setParameter(paramList, idx, value);
+-                }
++        if (conditioned && intersection == null && !materializationDisabled) {
++            Cursor cursor = findInMaterializedResult(session, first, last);
++            if (cursor != null) {
++                return cursor;
+             }
+         }
++        ArrayList<Parameter> paramList = query.getParameters();
++        setOriginalParameters(session, paramList);
+         int len;
+         if (first != null) {
+             len = first.getColumnCount();
+@@ -209,6 +266,274 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         return new QueryExpressionCursor(this, query.query(0), first, last);
+     }
+ 
++    private void setOriginalParameters(SessionLocal session, ArrayList<Parameter> paramList) {
++        if (originalParameters != null) {
++            for (Parameter orig : originalParameters) {
++                if (orig != null) {
++                    int idx = orig.getIndex();
++                    Value value = orig.getValue(session);
++                    setParameter(paramList, idx, value);
++                }
++            }
++        }
++    }
++
++    /**
++     * Performs a lookup in the materialized and sorted result of the query
++     * without conditions on index columns. When the query with conditions
++     * can't use these conditions for its own index lookups, every its
++     * execution evaluates the whole query, so it is cheaper to evaluate the
++     * query without conditions only once and to reuse its result for all
++     * lookups while this result remains valid.
++     *
++     * @param session
++     *            the session
++     * @param first
++     *            the lower bound, or {@code null}
++     * @param last
++     *            the upper bound, or {@code null}
++     * @return the cursor, or {@code null} if the query with conditions should
++     *         be used instead
++     */
++    private Cursor findInMaterializedResult(SessionLocal session, SearchRow first, SearchRow last) {
++        if (session.isLazyQueryExecution() && !query.isNeverLazy()) {
++            return null;
++        }
++        Query q = fullQuery;
++        if (q == null) {
++            if (++conditionedLookups < 2) {
++                return null;
++            }
++            q = prepareFullQuery(session);
++            if (q == null) {
++                materializationDisabled = true;
++                return null;
++            }
++            fullQuery = q;
++        }
++        setOriginalParameters(session, q.getParameters());
++        long evaluations = q.getEvaluationCount();
++        ResultInterface result = q.query(0);
++        long newEvaluations = q.getEvaluationCount();
++        if (sortedRows == null || newEvaluations != evaluations || newEvaluations != fullQueryEvaluation) {
++            if (sortedRows != null && materializationUses < 2
++                    || result.getRowCount() > session.getDatabase().getMaxMemoryRows()) {
++                // Results aren't reused or are too large
++                result.close();
++                disableMaterialization();
++                return null;
++            }
++            materialize(result);
++            fullQueryEvaluation = newEvaluations;
++        }
++        materializationUses++;
++        return lookup(first, last);
++    }
++
++    private Query prepareFullQuery(SessionLocal session) {
++        if (!session.getDatabase().getOptimizeReuseResults()) {
++            return null;
++        }
++        Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
++        if (q.isUnion() || q.getMaxDataModificationId() == Long.MAX_VALUE
++                || !q.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)
++                || !q.isEverything(ExpressionVisitor.INDEPENDENT_VISITOR)) {
++            return null;
++        }
++        q.setNeverLazy(true);
++        q.preparePlan();
++        double fullCost = q.getCost(), cost = query.getCost();
++        if (cost * 2 < fullCost) {
++            // Conditions are used by the query, lookups are cheap
++            return null;
++        }
++        return q;
++    }
++
++    private void disableMaterialization() {
++        materializationDisabled = true;
++        fullQuery = null;
++        sortedRows = null;
++        sortedPositions = null;
++        lastFirst = lastLast = null;
++        lastFound = null;
++    }
++
++    private void materialize(ResultInterface result) {
++        int count = (int) result.getRowCount();
++        Row[] rows = new Row[count];
++        int columnCount = table.getColumns().length;
++        for (int n = 0; n < count; n++) {
++            if (!result.next()) {
++                throw DbException.getInternalError();
++            }
++            Row row = table.getTemplateRow();
++            Value[] values = result.currentRow();
++            for (int i = 0; i < columnCount; i++) {
++                row.setValue(i, i < values.length ? values[i] : ValueNull.INSTANCE);
++            }
++            rows[n] = row;
++        }
++        result.close();
++        Integer[] order = new Integer[count];
++        for (int i = 0; i < count; i++) {
++            order[i] = i;
++        }
++        // Stable sort, rows with the same key remain in the original order
++        Arrays.sort(order, (a, b) -> compareRows(rows[a], rows[b]));
++        Row[] sorted = new Row[count];
++        int[] positions = new int[count];
++        for (int i = 0; i < count; i++) {
++            int p = order[i];
++            sorted[i] = rows[p];
++            positions[i] = p;
++        }
++        sortedRows = sorted;
++        sortedPositions = positions;
++        lastFirst = lastLast = null;
++        lastFound = null;
++        materializationUses = 0;
++    }
++
++    private Cursor lookup(SearchRow first, SearchRow last) {
++        Row[] found = lastFound;
++        if (found == null || !sameBound(first, lastFirst) || !sameBound(last, lastLast)) {
++            found = lookupRows(first, last);
++            // Search rows may be reused by the caller, copy the values
++            lastFirst = getBound(first);
++            lastLast = getBound(last);
++            lastFound = found;
++        }
++        return new RowArrayCursor(found);
++    }
++
++    private Value[] getBound(SearchRow row) {
++        if (row == null) {
++            return null;
++        }
++        int len = indexColumns.length;
++        Value[] values = new Value[len];
++        for (int i = 0; i < len; i++) {
++            values[i] = row.getValue(columnIds[i]);
++        }
++        return values;
++    }
++
++    private boolean sameBound(SearchRow row, Value[] lastValues) {
++        if (row == null || lastValues == null) {
++            return row == null && lastValues == null;
++        }
++        for (int i = 0, len = indexColumns.length; i < len; i++) {
++            Value v1 = row.getValue(columnIds[i]);
++            Value v2 = lastValues[i];
++            if (v1 == null || v2 == null) {
++                if (v1 != v2) {
++                    return false;
++                }
++            } else if (v1 != v2 && compareValues(v1, v2, indexColumns[i].sortType) != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private Row[] lookupRows(SearchRow first, SearchRow last) {
++        Row[] sorted = sortedRows;
++        int[] positions = sortedPositions;
++        int from = 0, to = sorted.length;
++        if (first != null) {
++            // first row with compareRows(row, first) >= 0
++            int l = 0, h = to;
++            while (l < h) {
++                int m = (l + h) >>> 1;
++                if (compareRows(sorted[m], first) < 0) {
++                    l = m + 1;
++                } else {
++                    h = m;
++                }
++            }
++            from = l;
++        }
++        if (last != null) {
++            // first row with compareRows(row, last) > 0
++            int l = from, h = to;
++            while (l < h) {
++                int m = (l + h) >>> 1;
++                if (compareRows(sorted[m], last) <= 0) {
++                    l = m + 1;
++                } else {
++                    h = m;
++                }
++            }
++            to = l;
++        }
++        int count = to - from;
++        if (count <= 0) {
++            return EMPTY_ROWS;
++        }
++        Row[] found = new Row[count];
++        boolean ordered = true;
++        for (int i = from, prev = -1; i < to; i++) {
++            int p = positions[i];
++            if (p < prev) {
++                ordered = false;
++                break;
++            }
++            prev = p;
++        }
++        if (ordered) {
++            System.arraycopy(sorted, from, found, 0, count);
++        } else {
++            // Return rows in the order of the original result
++            int[] p = Arrays.copyOfRange(positions, from, to);
++            Arrays.sort(p);
++            int[] inverse = new int[count];
++            for (int i = from; i < to; i++) {
++                inverse[Arrays.binarySearch(p, positions[i])] = i;
++            }
++            for (int i = 0; i < count; i++) {
++                found[i] = sorted[inverse[i]];
++            }
++        }
++        return found;
++    }
++
++    /**
++     * A cursor over an array of rows.
++     */
++    private static final class RowArrayCursor implements Cursor {
++
++        private final Row[] rows;
++
++        private int index = -1;
++
++        RowArrayCursor(Row[] rows) {
++            this.rows = rows;
++        }
++
++        @Override
++        public Row get() {
++            int i = index;
++            return i >= 0 && i < rows.length ? rows[i] : null;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return get();
++        }
++
++        @Override
++        public boolean next() {
++            return ++index < rows.length;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getInternalError(toString());
++        }
++
++    }
++
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+         if (x >= paramList.size()) {
+             // the parameter may be optimized away as in

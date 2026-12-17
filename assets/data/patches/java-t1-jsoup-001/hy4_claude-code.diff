@@ -1,0 +1,268 @@
+diff --git a/src/main/java/org/jsoup/internal/StringUtil.java b/src/main/java/org/jsoup/internal/StringUtil.java
+index cb2ebec..b4a4401 100644
+--- a/src/main/java/org/jsoup/internal/StringUtil.java
++++ b/src/main/java/org/jsoup/internal/StringUtil.java
+@@ -363,10 +363,15 @@ public final class StringUtil {
+         Validate.notNull(sb);
+         String string = sb.toString();
+ 
+-        if (sb.length() > MaxCachedBuilderSize)
+-            sb = new StringBuilder(MaxCachedBuilderSize); // make sure it hasn't grown too big
++        // Retain (and clear) a builder that has grown, so that the next borrow of a similarly-sized output can reuse
++        // its backing array instead of re-growing from MaxCachedBuilderSize on every serialization. Re-growing a large
++        // buffer allocates a series of transient arrays and copies their contents; Document.html()/Element.outerHtml()
++        // are commonly called repeatedly on the same-sized document, where this reuse is a large win. Truly huge
++        // builders are discarded so that a one-off large serialization does not pin a big buffer to the thread.
++        if (sb.length() > MaxRetainedBuilderSize)
++            sb = new StringBuilder(MaxCachedBuilderSize); // discard an unusually large builder
+         else
+-            sb.delete(0, sb.length()); // make sure it's emptied on release
++            sb.delete(0, sb.length()); // empty, but keep the (grown) capacity for reuse
+ 
+         Stack<StringBuilder> builders = threadLocalBuilders.get();
+         builders.push(sb);
+@@ -395,5 +400,6 @@ public final class StringUtil {
+     }
+ 
+     private static final int MaxCachedBuilderSize = 8 * 1024;
++    private static final int MaxRetainedBuilderSize = 16 * 1024 * 1024; // builders larger than this are not pooled for reuse
+     private static final int MaxIdleBuilders = 8;
+ }
+diff --git a/src/main/java/org/jsoup/nodes/Attribute.java b/src/main/java/org/jsoup/nodes/Attribute.java
+index 3451b23..9d2e895 100644
+--- a/src/main/java/org/jsoup/nodes/Attribute.java
++++ b/src/main/java/org/jsoup/nodes/Attribute.java
+@@ -186,17 +186,66 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+      * @return the original key if it's valid; a key with invalid characters replaced with "_" otherwise; or null if a valid key could not be created.
+      */
+     @Nullable public static String getValidKey(String key, Syntax syntax) {
+-        if (syntax == Syntax.xml && !xmlKeyValid.matcher(key).matches()) {
+-            key = xmlKeyReplace.matcher(key).replaceAll("_");
+-            return xmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++        // isValidKey is a hand-rolled equivalent of the *KeyValid regex .matches() check. Attribute keys are almost
++        // always valid, so avoiding a Matcher allocation + regex evaluation per serialized attribute is a significant
++        // win on attribute-heavy documents. The (rare) coercion path still uses the original regexes.
++        if (syntax == Syntax.xml) {
++            if (!isValidKey(key, syntax)) {
++                key = xmlKeyReplace.matcher(key).replaceAll("_");
++                return xmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++            }
+         }
+-        else if (syntax == Syntax.html && !htmlKeyValid.matcher(key).matches()) {
+-            key = htmlKeyReplace.matcher(key).replaceAll("_");
+-            return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++        else if (syntax == Syntax.html) {
++            if (!isValidKey(key, syntax)) {
++                key = htmlKeyReplace.matcher(key).replaceAll("_");
++                return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++            }
+         }
+         return key;
+     }
+ 
++    // Lookup tables for the first 256 code units. These are derived directly from the *KeyValid regexes above:
++    // html invalid chars are [\x00-\x1f\x7f-\x9f "'/=], and xml name chars are [a-zA-Z_:][-a-zA-Z0-9_:.]*.
++    // All code units >= 0x100 are valid in html (including surrogates; the regex sees them as a single code point),
++    // and invalid in xml. A table lookup per character replaces a chain of comparisons on this hot path.
++    private static final boolean[] htmlValidChars = new boolean[256];
++    private static final boolean[] xmlKeyStart = new boolean[128];
++    private static final boolean[] xmlKeyChar = new boolean[128];
++    static {
++        for (int c = 0; c < 256; c++) {
++            htmlValidChars[c] = !(c <= 0x1f || (c >= 0x7f && c <= 0x9f)
++                || c == ' ' || c == '"' || c == '\'' || c == '/' || c == '=');
++        }
++        for (int c = 0; c < 128; c++) {
++            boolean start = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':';
++            xmlKeyStart[c] = start;
++            xmlKeyChar[c] = start || (c >= '0' && c <= '9') || c == '.' || c == '-';
++        }
++    }
++
++    /**
++     * Fast equivalent of {@code *KeyValid.matcher(key).matches()}, without allocating a Matcher. A key is valid when it
++     * is non-empty and every character is permitted by the output syntax's attribute-name grammar.
++     */
++    private static boolean isValidKey(String key, Syntax syntax) {
++        if (key.isEmpty()) return false;
++        if (syntax == Syntax.xml) {
++            char first = key.charAt(0);
++            if (first >= 128 || !xmlKeyStart[first]) return false;
++            for (int i = 1; i < key.length(); i++) {
++                char c = key.charAt(i);
++                if (c >= 128 || !xmlKeyChar[c]) return false;
++            }
++            return true;
++        } else { // html
++            for (int i = 0; i < key.length(); i++) {
++                char c = key.charAt(i);
++                if (c < 256 && !htmlValidChars[c]) return false;
++            }
++            return true;
++        }
++    }
++
+     /**
+      Get the string representation of this attribute, implemented as {@link #html()}.
+      @return string
+@@ -237,9 +286,14 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+ 
+     // collapse unknown foo=null, known checked=null, checked="", checked=checked; write out others
+     protected static boolean shouldCollapseAttribute(final String key, @Nullable final String val, final Document.OutputSettings out) {
+-        return (
+-            out.syntax() == Syntax.html &&
+-                (val == null || (val.isEmpty() || val.equalsIgnoreCase(key)) && Attribute.isBooleanAttribute(key)));
++        if (out.syntax() != Syntax.html) return false;
++        if (val == null) return true; // a boolean attribute with no value
++        if (val.isEmpty()) return Attribute.isBooleanAttribute(key);
++        // A non-empty value collapses only for a boolean attribute whose value repeats its own name (checked="checked").
++        // equalsIgnoreCase can only match when the lengths are equal, so guard on that first: the overwhelmingly common
++        // case (an ordinary attribute value) then avoids both the case-insensitive compare and the boolean lookup.
++        if (val.length() != key.length()) return false;
++        return Attribute.isBooleanAttribute(key) && val.equalsIgnoreCase(key);
+     }
+ 
+     /**
+diff --git a/src/main/java/org/jsoup/nodes/Entities.java b/src/main/java/org/jsoup/nodes/Entities.java
+index 36720ab..29bb1d2 100644
+--- a/src/main/java/org/jsoup/nodes/Entities.java
++++ b/src/main/java/org/jsoup/nodes/Entities.java
+@@ -174,38 +174,101 @@ public class Entities {
+         final CharsetEncoder encoder = out.encoder();
+         final CoreCharset coreCharset = out.coreCharset; // init in out.prepareEncoder()
+         final int length = string.length();
++        final boolean normalise = (options & Normalise) != 0;
++        final boolean trimLeading = (options & TrimLeading) != 0;
++        final boolean trimTrailing = (options & TrimTrailing) != 0;
+ 
+-        int codePoint;
+         boolean lastWasWhite = false;
+         boolean reachedNonWhite = false;
+         boolean skipped = false;
+-        for (int offset = 0; offset < length; offset += Character.charCount(codePoint)) {
+-            codePoint = string.codePointAt(offset);
+-
+-            if ((options & Normalise) != 0) {
+-                if (StringUtil.isWhitespace(codePoint)) {
+-                    if ((options & TrimLeading) != 0 && !reachedNonWhite) continue;
+-                    if (lastWasWhite) continue;
+-                    if ((options & TrimTrailing) != 0) {
+-                        skipped = true;
+-                        continue;
+-                    }
+-                    accum.append(' ');
+-                    lastWasWhite = true;
+-                    continue;
+-                } else {
+-                    lastWasWhite = false;
+-                    reachedNonWhite = true;
+-                    if (skipped) {
+-                        accum.append(' '); // wasn't the end, so need to place a normalized space
+-                        skipped = false;
+-                    }
++        int offset = 0;
++        while (offset < length) {
++            char c = string.charAt(offset);
++
++            if (normalise && (c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r')) {
++                // Whitespace normalization. These HTML whitespace code points are all single UTF-16 chars, so the
++                // original's per-code-point advance (Character.charCount) is always one here.
++                if (trimLeading && !reachedNonWhite) { offset++; continue; }
++                if (lastWasWhite) { offset++; continue; }
++                if (trimTrailing) { skipped = true; offset++; continue; }
++                accum.append(' ');
++                lastWasWhite = true;
++                offset++;
++                continue;
++            }
++
++            if (normalise) {
++                // Non-whitespace code point (or end of a whitespace run). This bookkeeping is idempotent across a run
++                // of non-whitespace code points, so doing it once per appended run is equivalent to the per-code-point
++                // original.
++                lastWasWhite = false;
++                reachedNonWhite = true;
++                if (skipped) {
++                    accum.append(' '); // wasn't the end, so need to place a normalized space
++                    skipped = false;
+                 }
+             }
+-            appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
++
++            if (isVerbatim(c, normalise, coreCharset, encoder)) {
++                // Fast path: append the maximal run of characters that need no escaping in a single bulk append,
++                // avoiding a per-character Appendable.append call and switch dispatch. Supplementary, special and
++                // control characters are delegated to appendEscaped below.
++                int start = offset;
++                do { offset++; }
++                while (offset < length && isVerbatim(string.charAt(offset), normalise, coreCharset, encoder));
++                if (offset - start == 1) accum.append(c);
++                else accum.append(string, start, offset);
++            } else {
++                int codePoint = string.codePointAt(offset);
++                appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
++                offset += Character.charCount(codePoint);
++            }
++        }
++    }
++
++    // Lookup tables for the first 256 code units, derived from appendEscaped / canEncode. For UTF-* charsets every
++    // higher code unit except a surrogate is verbatim; for US-ASCII none are. Replacing the branch chain with one
++    // array load per character is a significant win, as escaping walks every character of every text and attribute.
++    private static final boolean[] utfVerbatim = new boolean[256];
++    private static final boolean[] utfVerbatimNormalise = new boolean[256];
++    private static final boolean[] asciiVerbatim = new boolean[256];
++    private static final boolean[] asciiVerbatimNormalise = new boolean[256];
++    static {
++        for (int c = 0; c < 256; c++) {
++            boolean special = c == '&' || c == 0xA0 || c == '<' || c == '>' || c == '"' || c == '\'';
++            boolean utf = !special; // no surrogates below 0x100
++            boolean ascii = utf && c < 0x80;
++            utfVerbatim[c] = utf && (c >= 0x20 || c == 0x9 || c == 0xA || c == 0xD);
++            utfVerbatimNormalise[c] = utf && c >= 0x20 && c != ' ';
++            asciiVerbatim[c] = ascii && (c >= 0x20 || c == 0x9 || c == 0xA || c == 0xD);
++            asciiVerbatimNormalise[c] = ascii && c >= 0x20 && c != ' ';
+         }
+     }
+ 
++    /**
++     * Returns true when {@code appendEscaped} (BMP branch) would append {@code c} verbatim (as {@code accum.append(c)})
++     * and {@code c} does not itself require whitespace normalization. Conservative: any character that appendEscaped
++     * might handle specially is excluded and delegated to it, so this only needs to be a subset of the verbatim set.
++     */
++    private static boolean isVerbatim(char c, boolean normalise, CoreCharset coreCharset, CharsetEncoder encoder) {
++        if (coreCharset == CoreCharset.utf) {
++            if (c >= 0x100) return !(c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE);
++            return (normalise ? utfVerbatimNormalise : utfVerbatim)[c];
++        }
++        if (coreCharset == CoreCharset.ascii) {
++            if (c >= 0x100) return false;
++            return (normalise ? asciiVerbatimNormalise : asciiVerbatim)[c];
++        }
++
++        // Fallback charset: encodability depends on the CharsetEncoder, so use the general check.
++        if (c == '&' || c == 0xA0 || c == '<' || c == '>' || c == '"' || c == '\'') return false;
++        if (c < 0x20)
++            return !normalise && (c == 0x9 || c == 0xA || c == 0xD); // tab/LF/CR verbatim only when not normalising
++        if (normalise && c == ' ') return false; // space needs normalization
++        if (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) return false; // handled by code point
++        return canEncode(coreCharset, c, encoder);
++    }
++
+     private static void appendEscaped(Appendable accum, OutputSettings out, int options,
+         int codePoint, EscapeMode escapeMode, CharsetEncoder encoder, CoreCharset coreCharset) throws IOException {
+ 
+@@ -248,8 +311,11 @@ public class Entities {
+             }
+         } else {
+             if (canEncode(coreCharset, c, encoder)) {
+-                String s = new String(Character.toChars(codePoint));
+-                accum.append(s);
++                // Append the surrogate pair directly, without allocating String/char[] (Character.toChars); avoids a
++                // couple of short-lived objects per supplementary-plane character (e.g. emoji) in text/attr values.
++                int cp = codePoint - Character.MIN_SUPPLEMENTARY_CODE_POINT;
++                accum.append((char) (Character.MIN_HIGH_SURROGATE + (cp >> 10)))
++                     .append((char) (Character.MIN_LOW_SURROGATE + (cp & 0x3FF)));
+             } else appendEncoded(accum, escapeMode, codePoint);
+         }
+     }

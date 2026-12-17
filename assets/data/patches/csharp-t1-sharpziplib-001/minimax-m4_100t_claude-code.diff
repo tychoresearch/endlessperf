@@ -1,0 +1,1149 @@
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/Adler32.cs b/src/ICSharpCode.SharpZipLib/Checksum/Adler32.cs
+index b2a0f15..94f5a2a 100644
+--- a/src/ICSharpCode.SharpZipLib/Checksum/Adler32.cs
++++ b/src/ICSharpCode.SharpZipLib/Checksum/Adler32.cs
+@@ -138,6 +138,7 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 			uint s2 = checkValue >> 16;
+ 			var count = segment.Count;
+ 			var offset = segment.Offset;
++			var array = segment.Array;
+ 			while (count > 0)
+ 			{
+ 				// We can defer the modulo operation:
+@@ -149,9 +150,24 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 					n = count;
+ 				}
+ 				count -= n;
++
++				// Four bytes at a time: adding b0..b3 in turn adds 4*s1 + 4*b0 + 3*b1 + 2*b2 + b3
++				// to s2, which keeps the two running sums out of each other's dependency chain.
++				while (n >= 4)
++				{
++					uint b0 = array[offset];
++					uint b1 = array[offset + 1];
++					uint b2 = array[offset + 2];
++					uint b3 = array[offset + 3];
++					s2 += (4 * s1) + (4 * b0) + (3 * b1) + (2 * b2) + b3;
++					s1 += b0 + b1 + b2 + b3;
++					offset += 4;
++					n -= 4;
++				}
++
+ 				while (--n >= 0)
+ 				{
+-					s1 = s1 + (uint)(segment.Array[offset++] & 0xff);
++					s1 = s1 + (uint)(array[offset++] & 0xff);
+ 					s2 = s2 + s1;
+ 				}
+ 				s1 %= BASE;
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs b/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
+index 16cfda0..3b13932 100644
+--- a/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
++++ b/src/ICSharpCode.SharpZipLib/Checksum/BZip2Crc.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Runtime.CompilerServices;
+ 
+ namespace ICSharpCode.SharpZipLib.Checksum
+ {
+@@ -175,13 +176,10 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 		/// <param name = "segment">
+ 		/// The chunk of data to add
+ 		/// </param>
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+ 		public void Update(ArraySegment<byte> segment)
+ 		{
+-			var count = segment.Count;
+-			var offset = segment.Offset;
+-
+-			while (--count >= 0)
+-				Update(segment.Array[offset++]);
++			checkValue = Crc32Engine.UpdateNonReflected(checkValue, segment.Array, segment.Offset, segment.Count);
+ 		}
+ 	}
+ }
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs b/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
+index 9b8ab4b..73ba725 100644
+--- a/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
++++ b/src/ICSharpCode.SharpZipLib/Checksum/Crc32.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Runtime.CompilerServices;
+ 
+ namespace ICSharpCode.SharpZipLib.Checksum
+ {
+@@ -164,13 +165,10 @@ namespace ICSharpCode.SharpZipLib.Checksum
+ 		/// <param name = "segment">
+ 		/// The chunk of data to add
+ 		/// </param>
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+ 		public void Update(ArraySegment<byte> segment)
+ 		{
+-			var count = segment.Count;
+-			var offset = segment.Offset;
+-
+-			while (--count >= 0)
+-				Update(segment.Array[offset++]);
++			checkValue = Crc32Engine.UpdateReflected(checkValue, segment.Array, segment.Offset, segment.Count);
+ 		}
+ 	}
+ }
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/Crc32Engine.cs b/src/ICSharpCode.SharpZipLib/Checksum/Crc32Engine.cs
+new file mode 100644
+index 0000000..efcda7d
+--- /dev/null
++++ b/src/ICSharpCode.SharpZipLib/Checksum/Crc32Engine.cs
+@@ -0,0 +1,309 @@
++using System;
++using System.Runtime.CompilerServices;
++
++namespace ICSharpCode.SharpZipLib.Checksum
++{
++	/// <summary>
++	/// CRC-32 kernels shared by <see cref="Crc32"/> and <see cref="BZip2Crc"/>.
++	/// </summary>
++	/// <remarks>
++	/// Both flavours of the CRC-32 polynomial used by the library are supported: the reflected
++	/// one (Zip/GZip, polynomial 0xEDB88320) and the MSB first one (BZip2, polynomial 0x04C11DB7).
++	/// <para>
++	/// The portable kernel is "slicing-by-16": sixteen 256 entry tables are derived from the
++	/// polynomial and sixteen input bytes are consumed per iteration with sixteen independent
++	/// table lookups, which removes the byte at a time dependency chain of the classic
++	/// implementation.
++	/// </para>
++	/// <para>
++	/// When the runtime exposes the PCLMULQDQ instruction a much faster folding kernel is
++	/// generated at run time and used for blocks of 16 bytes or more, see <see cref="Crc32Pclmul"/>.
++	/// </para>
++	/// </remarks>
++	internal static class Crc32Engine
++	{
++		/// <summary>
++		/// Number of bytes consumed per iteration of the table kernel.
++		/// </summary>
++		private const int SliceWidth = 16;
++
++		/// <summary>
++		/// Entries per slice of the lookup tables.
++		/// </summary>
++		private const int SliceSize = 256;
++
++		/// <summary>
++		/// Shortest block handed to the folding kernel; below this the table kernel is faster.
++		/// </summary>
++		private const int PclmulThreshold = 16;
++
++		/// <summary>
++		/// Slicing tables for the reflected CRC-32 (Zip/GZip).
++		/// </summary>
++		internal static readonly uint[] ReflectedTable = BuildTable(0xEDB88320u, false);
++
++		/// <summary>
++		/// Slicing tables for the MSB first CRC-32 (BZip2).
++		/// </summary>
++		internal static readonly uint[] NonReflectedTable = BuildTable(0x04C11DB7u, true);
++
++		/// <summary>
++		/// Updates a reflected (Zip/GZip) CRC-32 register with <paramref name="count"/> bytes.
++		/// </summary>
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
++		internal static uint UpdateReflected(uint crc, byte[] buffer, int offset, int count)
++		{
++			if (count < PclmulThreshold)
++			{
++				return count > 0 ? UpdateReflectedTail(crc, buffer, offset, count) : crc;
++			}
++
++			// The folding kernel reads whole 16 byte blocks, so it needs the range to be valid.
++			if ((uint)offset > (uint)buffer.Length || (uint)count > (uint)(buffer.Length - offset))
++			{
++				throw new ArgumentOutOfRangeException(nameof(offset));
++			}
++
++			var kernel = Crc32Pclmul.Reflected;
++			return kernel != null
++				? kernel(buffer, offset, count, crc, Crc32Pclmul.ReflectedConstants, ReflectedTable)
++				: UpdateReflectedTable(crc, buffer, offset, count);
++		}
++
++		/// <summary>
++		/// Updates an MSB first (BZip2) CRC-32 register with <paramref name="count"/> bytes.
++		/// </summary>
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
++		internal static uint UpdateNonReflected(uint crc, byte[] buffer, int offset, int count)
++		{
++			if (count < PclmulThreshold)
++			{
++				return count > 0 ? UpdateNonReflectedTail(crc, buffer, offset, count) : crc;
++			}
++
++			// The folding kernel reads whole 16 byte blocks, so it needs the range to be valid.
++			if ((uint)offset > (uint)buffer.Length || (uint)count > (uint)(buffer.Length - offset))
++			{
++				throw new ArgumentOutOfRangeException(nameof(offset));
++			}
++
++			var kernel = Crc32Pclmul.NonReflected;
++			return kernel != null
++				? kernel(buffer, offset, count, crc, Crc32Pclmul.NonReflectedConstants, NonReflectedTable)
++				: UpdateNonReflectedTable(crc, buffer, offset, count);
++		}
++
++		internal static uint UpdateReflectedTable(uint crc, byte[] buffer, int offset, int count)
++		{
++			var table = ReflectedTable;
++
++			while (count >= SliceWidth)
++			{
++				uint one = ReadUInt32LE(buffer, offset) ^ crc;
++				uint two = ReadUInt32LE(buffer, offset + 4);
++				uint three = ReadUInt32LE(buffer, offset + 8);
++				uint four = ReadUInt32LE(buffer, offset + 12);
++
++				crc = table[15 * SliceSize + (one & 0xFF)]
++					^ table[14 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[13 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[12 * SliceSize + (one >> 24)]
++					^ table[11 * SliceSize + (two & 0xFF)]
++					^ table[10 * SliceSize + ((two >> 8) & 0xFF)]
++					^ table[9 * SliceSize + ((two >> 16) & 0xFF)]
++					^ table[8 * SliceSize + (two >> 24)]
++					^ table[7 * SliceSize + (three & 0xFF)]
++					^ table[6 * SliceSize + ((three >> 8) & 0xFF)]
++					^ table[5 * SliceSize + ((three >> 16) & 0xFF)]
++					^ table[4 * SliceSize + (three >> 24)]
++					^ table[3 * SliceSize + (four & 0xFF)]
++					^ table[2 * SliceSize + ((four >> 8) & 0xFF)]
++					^ table[1 * SliceSize + ((four >> 16) & 0xFF)]
++					^ table[four >> 24];
++
++				offset += SliceWidth;
++				count -= SliceWidth;
++			}
++
++			return count > 0 ? UpdateReflectedTail(crc, buffer, offset, count) : crc;
++		}
++
++		/// <summary>
++		/// Finishes a reflected update with fewer than <see cref="SliceWidth"/> bytes.
++		/// </summary>
++		private static uint UpdateReflectedTail(uint crc, byte[] buffer, int offset, int count)
++		{
++			var table = ReflectedTable;
++
++			if (count >= 8)
++			{
++				uint one = ReadUInt32LE(buffer, offset) ^ crc;
++				uint two = ReadUInt32LE(buffer, offset + 4);
++				crc = table[7 * SliceSize + (one & 0xFF)]
++					^ table[6 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[5 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[4 * SliceSize + (one >> 24)]
++					^ table[3 * SliceSize + (two & 0xFF)]
++					^ table[2 * SliceSize + ((two >> 8) & 0xFF)]
++					^ table[1 * SliceSize + ((two >> 16) & 0xFF)]
++					^ table[two >> 24];
++				offset += 8;
++				count -= 8;
++			}
++
++			if (count >= 4)
++			{
++				uint one = ReadUInt32LE(buffer, offset) ^ crc;
++				crc = table[3 * SliceSize + (one & 0xFF)]
++					^ table[2 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[1 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[one >> 24];
++				offset += 4;
++				count -= 4;
++			}
++
++			while (count-- > 0)
++			{
++				crc = table[(crc ^ buffer[offset++]) & 0xFF] ^ (crc >> 8);
++			}
++
++			return crc;
++		}
++
++		internal static uint UpdateNonReflectedTable(uint crc, byte[] buffer, int offset, int count)
++		{
++			var table = NonReflectedTable;
++
++			while (count >= SliceWidth)
++			{
++				uint one = ReadUInt32BE(buffer, offset) ^ crc;
++				uint two = ReadUInt32BE(buffer, offset + 4);
++				uint three = ReadUInt32BE(buffer, offset + 8);
++				uint four = ReadUInt32BE(buffer, offset + 12);
++
++				crc = table[15 * SliceSize + (one >> 24)]
++					^ table[14 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[13 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[12 * SliceSize + (one & 0xFF)]
++					^ table[11 * SliceSize + (two >> 24)]
++					^ table[10 * SliceSize + ((two >> 16) & 0xFF)]
++					^ table[9 * SliceSize + ((two >> 8) & 0xFF)]
++					^ table[8 * SliceSize + (two & 0xFF)]
++					^ table[7 * SliceSize + (three >> 24)]
++					^ table[6 * SliceSize + ((three >> 16) & 0xFF)]
++					^ table[5 * SliceSize + ((three >> 8) & 0xFF)]
++					^ table[4 * SliceSize + (three & 0xFF)]
++					^ table[3 * SliceSize + (four >> 24)]
++					^ table[2 * SliceSize + ((four >> 16) & 0xFF)]
++					^ table[1 * SliceSize + ((four >> 8) & 0xFF)]
++					^ table[four & 0xFF];
++
++				offset += SliceWidth;
++				count -= SliceWidth;
++			}
++
++			return count > 0 ? UpdateNonReflectedTail(crc, buffer, offset, count) : crc;
++		}
++
++		/// <summary>
++		/// Finishes an MSB first update with fewer than <see cref="SliceWidth"/> bytes.
++		/// </summary>
++		private static uint UpdateNonReflectedTail(uint crc, byte[] buffer, int offset, int count)
++		{
++			var table = NonReflectedTable;
++
++			if (count >= 8)
++			{
++				uint one = ReadUInt32BE(buffer, offset) ^ crc;
++				uint two = ReadUInt32BE(buffer, offset + 4);
++				crc = table[7 * SliceSize + (one >> 24)]
++					^ table[6 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[5 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[4 * SliceSize + (one & 0xFF)]
++					^ table[3 * SliceSize + (two >> 24)]
++					^ table[2 * SliceSize + ((two >> 16) & 0xFF)]
++					^ table[1 * SliceSize + ((two >> 8) & 0xFF)]
++					^ table[two & 0xFF];
++				offset += 8;
++				count -= 8;
++			}
++
++			if (count >= 4)
++			{
++				uint one = ReadUInt32BE(buffer, offset) ^ crc;
++				crc = table[3 * SliceSize + (one >> 24)]
++					^ table[2 * SliceSize + ((one >> 16) & 0xFF)]
++					^ table[1 * SliceSize + ((one >> 8) & 0xFF)]
++					^ table[one & 0xFF];
++				offset += 4;
++				count -= 4;
++			}
++
++			while (count-- > 0)
++			{
++				crc = table[(byte)((crc >> 24) ^ buffer[offset++])] ^ (crc << 8);
++			}
++
++			return crc;
++		}
++
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
++		private static uint ReadUInt32LE(byte[] buffer, int index)
++		{
++			return (uint)(buffer[index]
++				| (buffer[index + 1] << 8)
++				| (buffer[index + 2] << 16)
++				| (buffer[index + 3] << 24));
++		}
++
++		[MethodImpl(MethodImplOptions.AggressiveInlining)]
++		private static uint ReadUInt32BE(byte[] buffer, int index)
++		{
++			return (uint)((buffer[index] << 24)
++				| (buffer[index + 1] << 16)
++				| (buffer[index + 2] << 8)
++				| buffer[index + 3]);
++		}
++
++		/// <summary>
++		/// Builds the sixteen slicing tables for a CRC-32 polynomial.
++		/// </summary>
++		/// <param name="polynomial">The polynomial, in the bit order used by the CRC.</param>
++		/// <param name="msbFirst">True for the MSB first (BZip2) variant, false for the reflected one.</param>
++		/// <remarks>
++		/// Slice <c>k</c> holds the register value produced by the byte <c>b</c> followed by
++		/// <c>k</c> zero bytes, so sixteen message bytes can be folded with a single xor tree.
++		/// </remarks>
++		private static uint[] BuildTable(uint polynomial, bool msbFirst)
++		{
++			var single = new uint[SliceSize];
++			for (uint i = 0; i < SliceSize; i++)
++			{
++				uint c = msbFirst ? i << 24 : i;
++				for (int bit = 0; bit < 8; bit++)
++				{
++					c = msbFirst
++						? ((c & 0x80000000) != 0 ? (c << 1) ^ polynomial : (c << 1))
++						: ((c & 1) != 0 ? (c >> 1) ^ polynomial : (c >> 1));
++				}
++
++				single[i] = c;
++			}
++
++			var table = new uint[SliceWidth * SliceSize];
++			Array.Copy(single, 0, table, 0, SliceSize);
++			for (int slice = 1; slice < SliceWidth; slice++)
++			{
++				for (int i = 0; i < SliceSize; i++)
++				{
++					uint previous = table[((slice - 1) * SliceSize) + i];
++					table[(slice * SliceSize) + i] = msbFirst
++						? single[previous >> 24] ^ (previous << 8)
++						: single[previous & 0xFF] ^ (previous >> 8);
++				}
++			}
++
++			return table;
++		}
++	}
++}
+diff --git a/src/ICSharpCode.SharpZipLib/Checksum/Crc32Pclmul.cs b/src/ICSharpCode.SharpZipLib/Checksum/Crc32Pclmul.cs
+new file mode 100644
+index 0000000..3cc50b2
+--- /dev/null
++++ b/src/ICSharpCode.SharpZipLib/Checksum/Crc32Pclmul.cs
+@@ -0,0 +1,738 @@
++using System;
++using System.Reflection;
++using System.Reflection.Emit;
++
++namespace ICSharpCode.SharpZipLib.Checksum
++{
++	/// <summary>
++	/// CRC-32 folding kernels built at run time on top of the PCLMULQDQ instruction.
++	/// </summary>
++	/// <remarks>
++	/// <para>
++	/// Folding a message with carry-less multiplication replaces the byte (or slice) at a time
++	/// dependency chain by a handful of independent 128 bit operations, which is roughly an order
++	/// of magnitude faster than the table kernel.  The library targets netstandard2.0, which
++	/// predates both <c>System.Runtime.Intrinsics</c> and <c>DynamicMethod</c>, so the
++	/// kernel cannot be written in C#: a small method is emitted at run time instead, reaching
++	/// the intrinsics and the dynamic method builder through reflection.
++	/// </para>
++	/// <para>
++	/// Everything the generated code touches is a managed array, read through bounds checked
++	/// element references, so it is fully GC safe and needs no pinning.  If the runtime does not
++	/// expose what is required, or the generated method does not reproduce the reference
++	/// results, the kernel is left null and <see cref="Crc32Engine"/> falls back to the table
++	/// kernel.
++	/// </para>
++	/// </remarks>
++	internal static class Crc32Pclmul
++	{
++		/// <summary>
++		/// Signature of the generated kernels.
++		/// </summary>
++		/// <param name="buffer">Message bytes.</param>
++		/// <param name="offset">Index of the first byte to fold.</param>
++		/// <param name="length">Number of bytes to fold, at least 16.</param>
++		/// <param name="crc">Register value the fold starts from.</param>
++		/// <param name="constants">Folding constants, see <see cref="BuildConstants"/>.</param>
++		/// <param name="table">Slicing tables used to reduce the final register.</param>
++		internal delegate uint Kernel(byte[] buffer, int offset, int length, uint crc, long[] constants, uint[] table);
++
++		/// <summary>
++		/// Index of the first tail constant pair (folds by 1..15 bytes).
++		/// </summary>
++		private const int TailConstantIndex = 6;
++
++		/// <summary>
++		/// Index of the first tail mask pair.
++		/// </summary>
++		private const int TailMaskIndex = TailConstantIndex + (2 * 15);
++
++		/// <summary>
++		/// Constants for the reflected (Zip/GZip) CRC-32.
++		/// </summary>
++		internal static readonly long[] ReflectedConstants = BuildConstants(false);
++
++		/// <summary>
++		/// Constants for the MSB first (BZip2) CRC-32.
++		/// </summary>
++		internal static readonly long[] NonReflectedConstants = BuildConstants(true);
++
++		/// <summary>
++		/// Kernel for the reflected (Zip/GZip) CRC-32, or null when it is not available.
++		/// </summary>
++		internal static readonly Kernel Reflected = Create(false);
++
++		/// <summary>
++		/// Kernel for the MSB first (BZip2) CRC-32, or null when it is not available.
++		/// </summary>
++		internal static readonly Kernel NonReflected = Create(true);
++
++		/// <summary>
++		/// Raises <c>x</c> to the power <paramref name="exponent"/> modulo the CRC-32 polynomial.
++		/// </summary>
++		/// <param name="exponent">The exponent, may be negative.</param>
++		/// <param name="msbFirst">Bit order of the CRC.</param>
++		private static uint XPow(int exponent, bool msbFirst)
++		{
++			uint c = msbFirst ? 1u : 0x80000000u;
++
++			if (exponent >= 0)
++			{
++				for (int i = 0; i < exponent; i++)
++				{
++					c = msbFirst
++						? ((c & 0x80000000u) != 0 ? (c << 1) ^ 0x04C11DB7u : (c << 1))
++						: ((c & 1u) != 0 ? (c >> 1) ^ 0xEDB88320u : (c >> 1));
++				}
++			}
++			else
++			{
++				// Multiplication by x is invertible modulo the polynomial, so negative powers exist.
++				for (int i = 0; i < -exponent; i++)
++				{
++					c = msbFirst
++						? ((c & 1u) != 0 ? (c >> 1) ^ 0x82608EDBu : (c >> 1))
++						: ((c & 0x80000000u) != 0 ? (c << 1) ^ 0xDB710641u : (c << 1));
++				}
++			}
++
++			return c;
++		}
++
++		/// <summary>
++		/// Builds the constants used by the generated kernels.
++		/// </summary>
++		/// <remarks>
++		/// The layout is: fold-by-64-bytes pair, fold-by-16-bytes pair, byte reverse shuffle mask,
++		/// then one fold pair and one mask per tail length of 1 to 15 bytes.
++		/// <para>
++		/// A fold by <c>n</c> bits replaces the register <c>x</c> by
++		/// <c>clmul(x.lo, kA) ^ clmul(x.hi, kB)</c>, where <c>kA</c> and <c>kB</c> are
++		/// <c>x^(n+64)</c> and <c>x^n</c> modulo the polynomial for the MSB first CRC.  The
++		/// reflected CRC works on bit reversed operands, which shifts the exponents by 32 and
++		/// requires 33 bit constants.
++		/// </para>
++		/// </remarks>
++		private static long[] BuildConstants(bool msbFirst)
++		{
++			var constants = new long[TailMaskIndex + (2 * 15)];
++
++			void Set(int slot, int exponent, bool widen)
++			{
++				long value = XPow(exponent, msbFirst);
++				constants[slot] = widen ? value << 1 : value;
++			}
++
++			// Folding a register forward by n bits: the low half of the register is multiplied
++			// by x^(n+64), the high half by x^n (MSB first), or x^(n+32) / x^(n-32) (reflected).
++			void SetFoldPair(int slot, int bits)
++			{
++				if (msbFirst)
++				{
++					Set(slot, bits, false);
++					Set(slot + 1, bits + 64, false);
++				}
++				else
++				{
++					Set(slot, bits + 32, true);
++					Set(slot + 1, bits - 32, true);
++				}
++			}
++
++			SetFoldPair(0, 512);
++			SetFoldPair(2, 128);
++
++			// Byte reverse mask for the MSB first kernel.
++			constants[4] = unchecked((long)0x08090A0B0C0D0E0FUL);
++			constants[5] = unchecked((long)0x0001020304050607UL);
++
++			for (int n = 1; n <= 15; n++)
++			{
++				SetFoldPair(TailConstantIndex + (2 * (n - 1)), n * 8);
++
++				// Keep the n bytes of the tail that belong to the register, zero the rest.
++				long low = 0, high = 0;
++				for (int b = 0; b < 16; b++)
++				{
++					if (msbFirst ? b < n : b >= 16 - n)
++					{
++						if (b < 8)
++						{
++							low |= (long)0xFF << (b * 8);
++						}
++						else
++						{
++							high |= (long)0xFF << ((b - 8) * 8);
++						}
++					}
++				}
++
++				int mask = TailMaskIndex + (2 * (n - 1));
++				constants[mask] = low;
++				constants[mask + 1] = high;
++			}
++
++			return constants;
++		}
++
++		/// <summary>
++		/// Emits and verifies a folding kernel, returning null when it cannot be used.
++		/// </summary>
++		private static Kernel Create(bool msbFirst)
++		{
++			try
++			{
++				var kernel = Emit(msbFirst);
++				return Verify(kernel, msbFirst) ? kernel : null;
++			}
++			catch (Exception)
++			{
++				// Any unexpected runtime shape simply means no accelerated kernel.
++				return null;
++			}
++		}
++
++		/// <summary>
++		/// Checks the kernel against the table kernel on a handful of block shapes.
++		/// </summary>
++		private static bool Verify(Kernel kernel, bool msbFirst)
++		{
++			if (kernel == null)
++			{
++				return false;
++			}
++
++			var buffer = new byte[600];
++			uint seed = 0x12345678;
++			for (int i = 0; i < buffer.Length; i++)
++			{
++				seed = (seed * 1103515245u) + 12345u;
++				buffer[i] = (byte)(seed >> 16);
++			}
++
++			var table = msbFirst ? Crc32Engine.NonReflectedTable : Crc32Engine.ReflectedTable;
++			var constants = msbFirst ? NonReflectedConstants : ReflectedConstants;
++
++			for (int length = 16; length <= 320; length += 17)
++			{
++				for (int offset = 0; offset <= 3; offset++)
++				{
++					uint expected = msbFirst
++						? Crc32Engine.UpdateNonReflectedTable(0x9E3779B9u, buffer, offset, length)
++						: Crc32Engine.UpdateReflectedTable(0x9E3779B9u, buffer, offset, length);
++					if (kernel(buffer, offset, length, 0x9E3779B9u, constants, table) != expected)
++					{
++						return false;
++					}
++				}
++			}
++
++			return true;
++		}
++
++		/// <summary>
++		/// Emits the folding kernel.
++		/// </summary>
++		/// <remarks>
++		/// The generated method folds four 128 bit lanes 512 bits at a time, reduces them to a
++		/// single lane, folds the remaining 16 byte blocks into it, folds the trailing 1 to 15
++		/// bytes by their exact length and finally reduces the register to 32 bits with one
++		/// slicing-by-16 step.
++		/// </remarks>
++		private static Kernel Emit(bool msbFirst)
++		{
++			var sse2 = Type.GetType("System.Runtime.Intrinsics.X86.Sse2", false);
++			var sse2X64 = Type.GetType("System.Runtime.Intrinsics.X86.Sse2+X64", false);
++			var ssse3 = Type.GetType("System.Runtime.Intrinsics.X86.Ssse3", false);
++			var pclmul = Type.GetType("System.Runtime.Intrinsics.X86.Pclmulqdq", false);
++			if (sse2 == null || sse2X64 == null || ssse3 == null || pclmul == null || IntPtr.Size != 8)
++			{
++				return null;
++			}
++
++			if (!IsSupported(sse2) || !IsSupported(sse2X64) || !IsSupported(ssse3) || !IsSupported(pclmul))
++			{
++				return null;
++			}
++
++			// The intrinsics only have pointer overloads for loads; their return types are used
++			// to name the vector types, the generated code itself loads through ldobj.
++			var vectorByte = sse2.GetMethod("LoadVector128", new[] { typeof(byte*) }).ReturnType;
++			var vectorLong = sse2.GetMethod("LoadVector128", new[] { typeof(long*) }).ReturnType;
++			var xor = sse2.GetMethod("Xor", new[] { vectorLong, vectorLong });
++			var and = sse2.GetMethod("And", new[] { vectorLong, vectorLong });
++			var unpackHigh = sse2.GetMethod("UnpackHigh", new[] { vectorLong, vectorLong });
++			var unpackLow = sse2.GetMethod("UnpackLow", new[] { vectorLong, vectorLong });
++			var shuffle = ssse3.GetMethod("Shuffle", new[] { vectorByte, vectorByte });
++			var carrylessMultiply = pclmul.GetMethod("CarrylessMultiply", new[] { vectorLong, vectorLong, typeof(byte) });
++			var moveToScalar = sse2X64.GetMethod("ConvertToInt64", new[] { vectorLong });
++			var scalarToVector = sse2X64.GetMethod("ConvertScalarToVector128Int64", new[] { typeof(long) });
++
++			var vector128 = vectorByte.GetGenericTypeDefinition().Assembly.GetType("System.Runtime.Intrinsics.Vector128");
++			if (vector128 == null)
++			{
++				return null;
++			}
++
++			MethodInfo asInt64 = null;
++			foreach (var candidate in vector128.GetMethods(BindingFlags.Public | BindingFlags.Static))
++			{
++				if (candidate.Name == "AsInt64" && candidate.IsGenericMethodDefinition && candidate.GetParameters().Length == 1)
++				{
++					asInt64 = candidate.MakeGenericMethod(typeof(byte));
++					break;
++				}
++			}
++
++			if (asInt64 == null)
++			{
++				return null;
++			}
++
++			// DynamicMethod, ILGenerator and LocalBuilder are not part of netstandard2.0, so
++			// they are reached through reflection; OpCode and OpCodes are available directly.
++			var dynamicMethod = Type.GetType("System.Reflection.Emit.DynamicMethod", false)
++				?? Type.GetType("System.Reflection.Emit.DynamicMethod, System.Reflection.Emit.Lightweight", false);
++			if (dynamicMethod == null)
++			{
++				return null;
++			}
++
++			var constructor = dynamicMethod.GetConstructor(new[] { typeof(string), typeof(Type), typeof(Type[]), typeof(Type), typeof(bool) });
++			var getILGenerator = dynamicMethod.GetMethod("GetILGenerator", Type.EmptyTypes);
++			var createDelegate = dynamicMethod.GetMethod("CreateDelegate", new[] { typeof(Type) });
++			if (constructor == null || getILGenerator == null || createDelegate == null)
++			{
++				return null;
++			}
++
++			var builder = constructor.Invoke(new object[]
++			{
++				msbFirst ? "crc32_fold_msb" : "crc32_fold",
++				typeof(uint),
++				new[] { typeof(byte[]), typeof(int), typeof(int), typeof(uint), typeof(long[]), typeof(uint[]) },
++				typeof(Crc32Pclmul),
++				true,
++			});
++
++			var il = new Emitter(getILGenerator.Invoke(builder, null));
++			if (!il.IsValid)
++			{
++				return null;
++			}
++
++			int x1 = il.DeclareLocal(vectorLong);
++			int x2 = il.DeclareLocal(vectorLong);
++			int x3 = il.DeclareLocal(vectorLong);
++			int x4 = il.DeclareLocal(vectorLong);
++			int foldBy64 = il.DeclareLocal(vectorLong);
++			int foldBy16 = il.DeclareLocal(vectorLong);
++			int reverseMask = il.DeclareLocal(vectorByte);
++			int index = il.DeclareLocal(typeof(int));
++			int end = il.DeclareLocal(typeof(int));
++			int low = il.DeclareLocal(typeof(long));
++			int high = il.DeclareLocal(typeof(long));
++			int crc = il.DeclareLocal(typeof(uint));
++			int[] words =
++			{
++				il.DeclareLocal(typeof(uint)),
++				il.DeclareLocal(typeof(uint)),
++				il.DeclareLocal(typeof(uint)),
++				il.DeclareLocal(typeof(uint)),
++			};
++
++			// constants[0..1] and constants[2..3] are the fold by 64 and fold by 16 pairs.
++			void LoadConstantPair(int slot, int target, bool asBytes)
++			{
++				il.Emit(OpCodes.Ldarg, 4);
++				il.Emit(OpCodes.Ldc_I4, slot);
++				il.Emit(OpCodes.Ldelema, typeof(long));
++				il.Emit(OpCodes.Ldobj, asBytes ? vectorByte : vectorLong);
++				il.Emit(OpCodes.Stloc, target);
++			}
++
++			LoadConstantPair(0, foldBy64, false);
++			LoadConstantPair(2, foldBy16, false);
++			if (msbFirst)
++			{
++				LoadConstantPair(4, reverseMask, true);
++			}
++
++			// Pushes buffer[index] as a Vector128<long>; the MSB first variant reads it reversed.
++			void FinishBlockLoad()
++			{
++				il.Emit(OpCodes.Ldelema, typeof(byte));
++				il.Emit(OpCodes.Ldobj, vectorByte);
++				if (msbFirst)
++				{
++					il.Emit(OpCodes.Ldloc, reverseMask);
++					il.Emit(OpCodes.Call, shuffle);
++				}
++
++				il.Emit(OpCodes.Call, asInt64);
++			}
++
++			// Pushes buffer[offset + displacement] as a Vector128<long>.
++			void LoadBlockAtOffset(int displacement)
++			{
++				il.Emit(OpCodes.Ldarg_0);
++				il.Emit(OpCodes.Ldarg_1);
++				if (displacement != 0)
++				{
++					il.Emit(OpCodes.Ldc_I4, displacement);
++					il.Emit(OpCodes.Add);
++				}
++
++				FinishBlockLoad();
++			}
++
++			// Pushes buffer[position + displacement] as a Vector128<long>.
++			void LoadBlockAt(int position, int displacement)
++			{
++				il.Emit(OpCodes.Ldarg_0);
++				il.Emit(OpCodes.Ldloc, position);
++				if (displacement != 0)
++				{
++					il.Emit(OpCodes.Ldc_I4, displacement);
++					il.Emit(OpCodes.Add);
++				}
++
++				FinishBlockLoad();
++			}
++
++			// Leaves clmul(x.lo, k.lo) ^ clmul(x.hi, k.hi) on the stack.
++			void Fold(int x, int k)
++			{
++				il.Emit(OpCodes.Ldloc, x);
++				il.Emit(OpCodes.Ldloc, k);
++				il.Emit(OpCodes.Ldc_I4, 0x00);
++				il.Emit(OpCodes.Call, carrylessMultiply);
++				il.Emit(OpCodes.Ldloc, x);
++				il.Emit(OpCodes.Ldloc, k);
++				il.Emit(OpCodes.Ldc_I4, 0x11);
++				il.Emit(OpCodes.Call, carrylessMultiply);
++				il.Emit(OpCodes.Call, xor);
++			}
++
++			// The first 16 bytes seed the lane; the register is xored into it.
++			LoadBlockAtOffset(0);
++			if (msbFirst)
++			{
++				// The register occupies the most significant 32 bits of the lane.
++				il.Emit(OpCodes.Ldc_I8, 0L);
++				il.Emit(OpCodes.Call, scalarToVector);
++				il.Emit(OpCodes.Ldarg_3);
++				il.Emit(OpCodes.Conv_U8);
++				il.Emit(OpCodes.Ldc_I4, 32);
++				il.Emit(OpCodes.Shl);
++				il.Emit(OpCodes.Call, scalarToVector);
++				il.Emit(OpCodes.Call, unpackLow);
++			}
++			else
++			{
++				il.Emit(OpCodes.Ldarg_3);
++				il.Emit(OpCodes.Conv_U8);
++				il.Emit(OpCodes.Call, scalarToVector);
++			}
++
++			il.Emit(OpCodes.Call, xor);
++			il.Emit(OpCodes.Stloc, x1);
++
++			il.Emit(OpCodes.Ldarg_1);
++			il.Emit(OpCodes.Ldc_I4, 16);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Stloc, index);
++			il.Emit(OpCodes.Ldarg_1);
++			il.Emit(OpCodes.Ldarg_2);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Stloc, end);
++
++			// Four lanes pay off from 64 bytes on; shorter blocks fold 16 bytes at a time.
++			var loop16 = il.DefineLabel();
++			il.Emit(OpCodes.Ldarg_2);
++			il.Emit(OpCodes.Ldc_I4, 64);
++			il.Emit(OpCodes.Blt, loop16);
++
++			LoadBlockAtOffset(16);
++			il.Emit(OpCodes.Stloc, x2);
++			LoadBlockAtOffset(32);
++			il.Emit(OpCodes.Stloc, x3);
++			LoadBlockAtOffset(48);
++			il.Emit(OpCodes.Stloc, x4);
++			il.Emit(OpCodes.Ldarg_1);
++			il.Emit(OpCodes.Ldc_I4, 64);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Stloc, index);
++
++			// Fold 64 bytes at a time.
++			int[] lanes = { x1, x2, x3, x4 };
++			var loop64 = il.DefineLabel();
++			var done64 = il.DefineLabel();
++			il.MarkLabel(loop64);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 64);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Ldloc, end);
++			il.Emit(OpCodes.Bgt, done64);
++			for (int lane = 0; lane < 4; lane++)
++			{
++				Fold(lanes[lane], foldBy64);
++				LoadBlockAt(index, lane * 16);
++				il.Emit(OpCodes.Call, xor);
++				il.Emit(OpCodes.Stloc, lanes[lane]);
++			}
++
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 64);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Stloc, index);
++			il.Emit(OpCodes.Br, loop64);
++			il.MarkLabel(done64);
++
++			// Reduce the four lanes to one, oldest first.
++			for (int lane = 1; lane < 4; lane++)
++			{
++				Fold(x1, foldBy16);
++				il.Emit(OpCodes.Ldloc, lanes[lane]);
++				il.Emit(OpCodes.Call, xor);
++				il.Emit(OpCodes.Stloc, x1);
++			}
++
++			// Fold the remaining 16 byte blocks.
++			var done16 = il.DefineLabel();
++			il.MarkLabel(loop16);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 16);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Ldloc, end);
++			il.Emit(OpCodes.Bgt, done16);
++			Fold(x1, foldBy16);
++			LoadBlockAt(index, 0);
++			il.Emit(OpCodes.Call, xor);
++			il.Emit(OpCodes.Stloc, x1);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 16);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Stloc, index);
++			il.Emit(OpCodes.Br, loop16);
++			il.MarkLabel(done16);
++
++			// Fold the 1 to 15 trailing bytes: the lane is advanced by exactly their length and
++			// the last 16 bytes of the buffer, masked, are xored in.
++			var noTail = il.DefineLabel();
++			il.Emit(OpCodes.Ldloc, end);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Sub);
++			il.Emit(OpCodes.Stloc, index);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Brfalse, noTail);
++			il.Emit(OpCodes.Ldarg, 4);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 1);
++			il.Emit(OpCodes.Sub);
++			il.Emit(OpCodes.Ldc_I4, 2);
++			il.Emit(OpCodes.Mul);
++			il.Emit(OpCodes.Ldc_I4, TailConstantIndex);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Ldelema, typeof(long));
++			il.Emit(OpCodes.Ldobj, vectorLong);
++			il.Emit(OpCodes.Stloc, foldBy64);
++			Fold(x1, foldBy64);
++			il.Emit(OpCodes.Ldarg, 4);
++			il.Emit(OpCodes.Ldloc, index);
++			il.Emit(OpCodes.Ldc_I4, 1);
++			il.Emit(OpCodes.Sub);
++			il.Emit(OpCodes.Ldc_I4, 2);
++			il.Emit(OpCodes.Mul);
++			il.Emit(OpCodes.Ldc_I4, TailMaskIndex);
++			il.Emit(OpCodes.Add);
++			il.Emit(OpCodes.Ldelema, typeof(long));
++			il.Emit(OpCodes.Ldobj, vectorLong);
++			il.Emit(OpCodes.Stloc, foldBy16);
++			LoadBlockAt(end, -16);
++			il.Emit(OpCodes.Ldloc, foldBy16);
++			il.Emit(OpCodes.Call, and);
++			il.Emit(OpCodes.Call, xor);
++			il.Emit(OpCodes.Stloc, x1);
++			il.MarkLabel(noTail);
++
++			// The lane now stands for the whole message: reduce it with one slicing step.
++			il.Emit(OpCodes.Ldloc, x1);
++			il.Emit(OpCodes.Call, moveToScalar);
++			il.Emit(OpCodes.Stloc, low);
++			il.Emit(OpCodes.Ldloc, x1);
++			il.Emit(OpCodes.Ldloc, x1);
++			il.Emit(OpCodes.Call, unpackHigh);
++			il.Emit(OpCodes.Call, moveToScalar);
++			il.Emit(OpCodes.Stloc, high);
++
++			for (int w = 0; w < 4; w++)
++			{
++				// The lane is stored little endian, so for the MSB first CRC the message words
++				// run from the high half of the high lane down to the low half of the low lane.
++				bool useHigh = msbFirst ? w < 2 : w >= 2;
++				int shift = (w & 1) == 0
++					? (msbFirst ? 32 : 0)
++					: (msbFirst ? 0 : 32);
++				il.Emit(OpCodes.Ldloc, useHigh ? high : low);
++				if (shift != 0)
++				{
++					il.Emit(OpCodes.Ldc_I4, shift);
++					il.Emit(OpCodes.Shr_Un);
++				}
++
++				il.Emit(OpCodes.Conv_U4);
++			}
++
++			for (int w = 3; w >= 0; w--)
++			{
++				il.Emit(OpCodes.Stloc, words[w]);
++			}
++
++			for (int w = 0; w < 4; w++)
++			{
++				for (int b = 0; b < 4; b++)
++				{
++					int slice = 15 - ((w * 4) + b);
++					int shift = msbFirst ? 24 - (b * 8) : b * 8;
++					il.Emit(OpCodes.Ldarg, 5);
++					il.Emit(OpCodes.Ldloc, words[w]);
++					if (shift != 0)
++					{
++						il.Emit(OpCodes.Ldc_I4, shift);
++						il.Emit(OpCodes.Shr_Un);
++					}
++
++					il.Emit(OpCodes.Ldc_I4, 0xFF);
++					il.Emit(OpCodes.And);
++					if (slice != 0)
++					{
++						il.Emit(OpCodes.Ldc_I4, slice * 256);
++						il.Emit(OpCodes.Add);
++					}
++
++					il.Emit(OpCodes.Ldelem_U4);
++					if (w == 0 && b == 0)
++					{
++						il.Emit(OpCodes.Stloc, crc);
++					}
++					else
++					{
++						il.Emit(OpCodes.Ldloc, crc);
++						il.Emit(OpCodes.Xor);
++						il.Emit(OpCodes.Stloc, crc);
++					}
++				}
++			}
++
++			il.Emit(OpCodes.Ldloc, crc);
++			il.Emit(OpCodes.Ret);
++
++			return (Kernel)createDelegate.Invoke(builder, new object[] { typeof(Kernel) });
++		}
++
++		private static bool IsSupported(Type type)
++		{
++			var property = type.GetProperty("IsSupported", BindingFlags.Public | BindingFlags.Static);
++			return property != null && (bool)property.GetValue(null);
++		}
++
++		/// <summary>
++		/// Thin reflection wrapper over <c>System.Reflection.Emit.ILGenerator</c>.
++		/// </summary>
++		/// <remarks>
++		/// The emitter is not part of the netstandard2.0 surface, so its methods are looked up
++		/// once and invoked reflectively.  Labels and locals are passed around untyped; locals
++		/// are referenced by index.
++		/// </remarks>
++		private sealed class Emitter
++		{
++			private readonly object generator;
++			private readonly MethodInfo emitOpCode;
++			private readonly MethodInfo emitInt32;
++			private readonly MethodInfo emitInt64;
++			private readonly MethodInfo emitType;
++			private readonly MethodInfo emitMethod;
++			private readonly MethodInfo emitLabel;
++			private readonly MethodInfo declareLocal;
++			private readonly MethodInfo defineLabel;
++			private readonly MethodInfo markLabel;
++			private readonly PropertyInfo localIndex;
++
++			internal Emitter(object generator)
++			{
++				this.generator = generator;
++				var type = generator.GetType();
++
++				defineLabel = type.GetMethod("DefineLabel", Type.EmptyTypes);
++				declareLocal = type.GetMethod("DeclareLocal", new[] { typeof(Type) });
++				emitOpCode = type.GetMethod("Emit", new[] { typeof(OpCode) });
++				emitInt32 = type.GetMethod("Emit", new[] { typeof(OpCode), typeof(int) });
++				emitInt64 = type.GetMethod("Emit", new[] { typeof(OpCode), typeof(long) });
++				emitType = type.GetMethod("Emit", new[] { typeof(OpCode), typeof(Type) });
++				emitMethod = type.GetMethod("Emit", new[] { typeof(OpCode), typeof(MethodInfo) });
++				if (defineLabel != null)
++				{
++					var label = defineLabel.ReturnType;
++					markLabel = type.GetMethod("MarkLabel", new[] { label });
++					emitLabel = type.GetMethod("Emit", new[] { typeof(OpCode), label });
++				}
++
++				if (declareLocal != null)
++				{
++					localIndex = declareLocal.ReturnType.GetProperty("LocalIndex");
++				}
++			}
++
++			internal bool IsValid =>
++				emitOpCode != null && emitInt32 != null && emitInt64 != null && emitType != null
++				&& emitMethod != null && emitLabel != null && declareLocal != null && localIndex != null
++				&& defineLabel != null && markLabel != null;
++
++			internal int DeclareLocal(Type type)
++			{
++				return (int)localIndex.GetValue(declareLocal.Invoke(generator, new object[] { type }));
++			}
++
++			internal object DefineLabel()
++			{
++				return defineLabel.Invoke(generator, null);
++			}
++
++			internal void MarkLabel(object label)
++			{
++				markLabel.Invoke(generator, new[] { label });
++			}
++
++			internal void Emit(OpCode opCode)
++			{
++				emitOpCode.Invoke(generator, new object[] { opCode });
++			}
++
++			internal void Emit(OpCode opCode, int argument)
++			{
++				emitInt32.Invoke(generator, new object[] { opCode, argument });
++			}
++
++			internal void Emit(OpCode opCode, long argument)
++			{
++				emitInt64.Invoke(generator, new object[] { opCode, argument });
++			}
++
++			internal void Emit(OpCode opCode, Type argument)
++			{
++				emitType.Invoke(generator, new object[] { opCode, argument });
++			}
++
++			internal void Emit(OpCode opCode, MethodInfo argument)
++			{
++				emitMethod.Invoke(generator, new object[] { opCode, argument });
++			}
++
++			internal void Emit(OpCode opCode, object label)
++			{
++				emitLabel.Invoke(generator, new[] { opCode, label });
++			}
++		}
++	}
++}

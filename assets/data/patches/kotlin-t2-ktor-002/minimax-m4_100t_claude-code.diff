@@ -1,0 +1,236 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..02eed6e 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -356,6 +356,14 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+     return max - remaining
+ }
+ 
++private const val CR_BYTE: Byte = '\r'.code.toByte()
++private const val LF_BYTE: Byte = '\n'.code.toByte()
++
++private const val NEED_MORE_DATA = 0
++private const val LINE_SEPARATOR_CONSUMED = 1
++private const val CARRIAGE_RETURN_CONSUMED = 2
++private const val LIMIT_REACHED = 3
++
+ /**
+  * Reads a line of UTF-8 characters to the specified [out] buffer.
+  * It recognizes CR, LF and CRLF as a line delimiter.
+@@ -366,67 +374,176 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  * @return `true` if a new line separator was found or max bytes appended. `false` if no new line separator and no bytes read.
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+-@OptIn(InternalAPI::class, InternalIoApi::class)
++@OptIn(InternalAPI::class, InternalIoApi::class, UnsafeIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return false
+ 
++    // The number of bytes consumed for the current line, used to enforce the `max` limit.
+     var consumed = 0
+-    while (!isClosedForRead) {
+-        awaitContent()
+-
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++    // A multi-byte character cut by the end of the available data: its leading byte and the packed remaining bytes.
++    // It is kept instead of being decoded as a broken one, so that the next chunk completes it.
++    var pendingLead = 0
++    var pending = 0
++    var pendingSize = 0
++
++    while (true) {
++        var buffer = readBuffer.buffer
++        if (buffer.exhausted()) {
++            awaitContent()
++            buffer = readBuffer.buffer
++            if (buffer.exhausted()) break
++        }
+ 
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
+-            if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
+-            } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
++        var state = NEED_MORE_DATA
++        // Whether a line separator is still available in the buffer when the `max` limit is reached.
++        var separatorAhead = false
++
++        while (state == NEED_MORE_DATA) {
++            // The number of bytes in the buffer before its head segment is processed; it tells whether the head
++            // segment is the last one, i.e. whether more data may follow its tail later on.
++            val available = buffer.size
++
++            UnsafeBufferOperations.readFromHead(buffer) { array, start, end ->
++                var from = start
++
++                // A multi-byte character started in the previously processed data: complete it first.
++                if (pendingSize != 0) {
++                    val taken = minOf(utf8SequenceLength(pendingLead) - pendingSize, end - from)
++                    for (i in 0 until taken) {
++                        pending = (pending shl 8) or (array[from + i].toInt() and 0xFF)
++                    }
++                    consumed += taken
++                    from += taken
++                    pendingSize += taken
++
++                    if (pendingSize < utf8SequenceLength(pendingLead)) {
++                        // Still not complete, the rest of the character is expected in the next segment.
++                        return@readFromHead from - start
++                    }
++
++                    out.append(decodePending(pendingLead, pending, pendingSize))
++                    pendingLead = 0
++                    pending = 0
++                    pendingSize = 0
++                }
++
++                var index = from
++                while (index < end && array[index] != CR_BYTE && array[index] != LF_BYTE) index++
++
++                val separatorFound = index < end
++                val budget = if (max == Int.MAX_VALUE) Int.MAX_VALUE else max - consumed
++                val count = minOf(index - from, budget)
++                // The last bytes of the available data may be a multi-byte character that is not complete yet.
++                val tail = if (count == end - from && available == (end - start).toLong()) {
++                    incompleteUtf8TailLength(array, from, end)
++                } else {
++                    0
++                }
++
++                if (count - tail > 0) {
++                    out.append(array.decodeToString(from, from + count - tail))
++                }
++                if (tail != 0) {
++                    pendingLead = array[end - tail].toInt() and 0xFF
++                    pending = 0
++                    for (i in end - tail + 1 until end) {
++                        pending = (pending shl 8) or (array[i].toInt() and 0xFF)
++                    }
++                    pendingSize = tail
++                }
+                 consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
+ 
+-                if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
++                if (separatorFound && count == index - from) {
++                    state = if (array[index] == CR_BYTE) CARRIAGE_RETURN_CONSUMED else LINE_SEPARATOR_CONSUMED
++                    return@readFromHead from - start + count + 1
++                }
++
++                if (count < end - from) {
++                    // The limit is reached before the end of the segment.
++                    state = LIMIT_REACHED
++                    separatorAhead = separatorFound
++                    return@readFromHead from - start + count
++                }
++
++                from - start + count
+             }
+ 
+-            continue
++            if (state != NEED_MORE_DATA || buffer.exhausted()) break
+         }
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
+-        }
++        when (state) {
++            NEED_MORE_DATA -> continue
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++            LINE_SEPARATOR_CONSUMED -> return true
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
++            CARRIAGE_RETURN_CONSUMED -> {
++                // A LF right after the CR is a part of the same line separator.
++                if (readBuffer.exhausted()) awaitContent()
++                val next = readBuffer.buffer
++                if (!next.exhausted() && next[0] == LF_BYTE) next.skip(1)
++                return true
+             }
+ 
+-            return true
++            else -> {
++                if (pendingSize != 0) {
++                    out.append(decodePending(pendingLead, pending, pendingSize))
++                    pendingSize = 0
++                }
++                if (!separatorAhead &&
++                    buffer.indexOf(CR_BYTE) == -1L &&
++                    buffer.indexOf(LF_BYTE) == -1L
++                ) {
++                    throw TooLongLineException("Line exceeds limit of $max characters")
++                }
++                return true
++            }
+         }
++    }
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
++    if (pendingSize != 0) {
++        out.append(decodePending(pendingLead, pending, pendingSize))
++    }
++    return true
++}
++
++/**
++ * Returns the number of bytes of the last, not yet complete, multi-byte UTF-8 sequence in `[from, end)`,
++ * or 0 if the range ends on a character boundary.
++ */
++private fun incompleteUtf8TailLength(array: ByteArray, from: Int, end: Int): Int {
++    var size = 1
++    while (size <= 3 && end - size >= from) {
++        val byte = array[end - size].toInt() and 0xFF
++        if (byte and 0xC0 != 0x80) {
++            // Not a continuation byte, so it starts a sequence; the sequence is cut if it has no room for the rest.
++            return if (byte >= 0xC0 && size < utf8SequenceLength(byte)) size else 0
+         }
++        size++
+     }
++    return 0
++}
+ 
+-    return true
++/**
++ * Returns the length of the UTF-8 sequence started by the given leading byte.
++ */
++private fun utf8SequenceLength(lead: Int): Int = when {
++    lead and 0xE0 == 0xC0 -> 2
++    lead and 0xF0 == 0xE0 -> 3
++    lead and 0xF8 == 0xF0 -> 4
++    else -> 1
++}
++
++/**
++ * Decodes the multi-byte character composed of [lead] followed by the [size] bytes packed into [tail].
++ */
++private fun decodePending(lead: Int, tail: Int, size: Int): String {
++    val bytes = ByteArray(size)
++    bytes[0] = lead.toByte()
++    for (i in 1 until size) {
++        bytes[size - i] = (tail ushr (8 * (i - 1))).toByte()
++    }
++    return bytes.decodeToString()
+ }
+ 
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)

@@ -1,0 +1,3749 @@
+diff --git a/modules/caddyhttp/caddyhttp.go b/modules/caddyhttp/caddyhttp.go
+index 467b40f..8f04e0b 100644
+--- a/modules/caddyhttp/caddyhttp.go
++++ b/modules/caddyhttp/caddyhttp.go
+@@ -51,6 +51,7 @@ type App struct {
+ 	Servers     map[string]*Server `json:"servers,omitempty"`
+ 
+ 	servers []*http.Server
++	fast    []*fastListener
+ 
+ 	ctx caddy.Context
+ }
+@@ -165,16 +166,26 @@ func (app *App) Start() error {
+ 					httpPort = DefaultHTTPPort
+ 				}
+ 				_, port, _ := net.SplitHostPort(addr)
++				tlsListener := false
+ 				if len(srv.TLSConnPolicies) > 0 && port != strconv.Itoa(httpPort) {
+ 					tlsCfg, err := srv.TLSConnPolicies.TLSConfig(app.ctx)
+ 					if err != nil {
+ 						return fmt.Errorf("%s/%s: making TLS configuration: %v", network, addr, err)
+ 					}
+ 					ln = tls.NewListener(ln, tlsCfg)
++					tlsListener = true
+ 				}
+ 
+-				go s.Serve(ln)
+-				app.servers = append(app.servers, s)
++				// Cleartext HTTP/1 is parsed in-process. TLS keeps net/http
++				// so HTTP/2 and ACME ALPN still work.
++				if tlsListener {
++					go s.Serve(ln)
++					app.servers = append(app.servers, s)
++				} else {
++					fl := &fastListener{Listener: ln, conns: make(map[net.Conn]struct{})}
++					app.fast = append(app.fast, fl)
++					go srv.serveCleartext(fl, s)
++				}
+ 			}
+ 		}
+ 	}
+@@ -190,13 +201,16 @@ func (app *App) Stop() error {
+ 		ctx, cancel = context.WithTimeout(ctx, time.Duration(app.GracePeriod))
+ 		defer cancel()
+ 	}
++	var shutErr error
+ 	for _, s := range app.servers {
+-		err := s.Shutdown(ctx)
+-		if err != nil {
+-			return err
++		if err := s.Shutdown(ctx); err != nil && shutErr == nil {
++			shutErr = err
+ 		}
+ 	}
+-	return nil
++	for _, ln := range app.fast {
++		ln.shutdown()
++	}
++	return shutErr
+ }
+ 
+ func (app *App) automaticHTTPS() error {
+diff --git a/modules/caddyhttp/fasthttp.go b/modules/caddyhttp/fasthttp.go
+new file mode 100644
+index 0000000..4d6653a
+--- /dev/null
++++ b/modules/caddyhttp/fasthttp.go
+@@ -0,0 +1,1651 @@
++// Copyright 2015 Matthew Holt and The Caddy Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package caddyhttp
++
++import (
++	"bufio"
++	"bytes"
++	"io"
++	"log"
++	"net"
++	"net/http"
++	"net/textproto"
++	"net/url"
++	"runtime/debug"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unsafe"
++)
++
++// fastListener tracks connections accepted by the cleartext HTTP/1 server
++// so Stop can drop them. Close is forwarded to the underlying listener,
++// which for Caddy is a fakeCloseListener.
++type fastListener struct {
++	net.Listener
++	mu    sync.Mutex
++	conns map[net.Conn]struct{}
++	down  bool
++}
++
++func (f *fastListener) track(c net.Conn) bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.down {
++		return false
++	}
++	f.conns[c] = struct{}{}
++	return true
++}
++
++func (f *fastListener) untrack(c net.Conn) {
++	f.mu.Lock()
++	delete(f.conns, c)
++	f.mu.Unlock()
++}
++
++func (f *fastListener) shutdown() {
++	_ = f.Close()
++	f.mu.Lock()
++	f.down = true
++	for c := range f.conns {
++		_ = c.Close()
++	}
++	f.mu.Unlock()
++}
++
++// serveCleartext reads HTTP/1 requests without net/http's parser and
++// writes one response per request. Anything this parser does not cover
++// (chunked bodies, upgrades, CONNECT, TLS) is replayed into http.Server.
++func (s *Server) serveCleartext(fl *fastListener, hs *http.Server) {
++	var delay time.Duration
++	for {
++		c, err := fl.Accept()
++		if err != nil {
++			if isTempNetErr(err) {
++				if delay == 0 {
++					delay = 5 * time.Millisecond
++				} else {
++					delay *= 2
++				}
++				if delay > time.Second {
++					delay = time.Second
++				}
++				time.Sleep(delay)
++				continue
++			}
++			return
++		}
++		delay = 0
++		if !fl.track(c) {
++			_ = c.Close()
++			continue
++		}
++		go func(c net.Conn) {
++			defer fl.untrack(c)
++			s.serveFastConn(c, hs)
++		}(c)
++	}
++}
++
++func isTempNetErr(err error) bool {
++	ne, ok := err.(interface{ Temporary() bool })
++	return ok && ne.Temporary()
++}
++
++func (s *Server) serveFastConn(c net.Conn, hs *http.Server) {
++	closeConn := true
++	defer func() {
++		if rec := recover(); rec != nil {
++			log.Printf("[ERROR] panic serving %v: %v\n%s", c.RemoteAddr(), rec, debug.Stack())
++			closeConn = true
++		}
++		if closeConn {
++			_ = c.Close()
++		}
++	}()
++
++	remote := ""
++	if a := c.RemoteAddr(); a != nil {
++		remote = a.String()
++	}
++	timed := hs != nil && (hs.ReadTimeout != 0 || hs.ReadHeaderTimeout != 0 || hs.WriteTimeout != 0 || hs.IdleTimeout != 0)
++	maxHdr := 1 << 20
++	if hs != nil && hs.MaxHeaderBytes > 0 {
++		maxHdr = hs.MaxHeaderBytes
++	}
++
++	buf := make([]byte, 0, 8192)
++	var names canonCache
++	for {
++		var req *http.Request
++		var consumed int
++		var vals *[]string
++		var ownURL bool
++		var action fastAct
++		var code int
++		buf, req, consumed, vals, ownURL, action, code = readFastRequest(c, buf, remote, hs, timed, maxHdr, &names)
++		switch action {
++		case actEOF:
++			return
++		case actBad:
++			writeFastError(c, code)
++			return
++		case actFallback:
++			closeConn = false
++			serveHandoff(c, hs, buf)
++			return
++		}
++
++		w := rwPool.Get().(*fastRW)
++		op := outPool.Get().(*[]byte)
++		bp := respBodyPool.Get().(*[]byte)
++		ap := strArenaPool.Get().(*[]string)
++		*w = fastRW{
++			c:         c,
++			req:       req,
++			h:         respHdrPool.Get().(http.Header),
++			body:      (*bp)[:0],
++			bodyPtr:   bp,
++			out:       (*op)[:0],
++			outPtr:    op,
++			arena:     (*ap)[:0],
++			arenaPtr:  ap,
++			wantClose: req.Close,
++			minor:     req.ProtoMinor,
++		}
++		if consumed < len(buf) {
++			w.rest = buf[consumed:]
++		}
++
++		if timed {
++			// Header read deadline must not fire while the handler runs.
++			_ = c.SetDeadline(time.Time{})
++			if hs.WriteTimeout > 0 {
++				_ = c.SetWriteDeadline(time.Now().Add(hs.WriteTimeout))
++			}
++		}
++		s.ServeHTTP(w, req)
++		if w.hijacked {
++			closeConn = false
++			releaseParsed(req, vals, ownURL, &names, false)
++			w.releaseBuffers()
++			*w = fastRW{}
++			rwPool.Put(w)
++			return
++		}
++		keep, err := w.finish()
++		releaseParsed(req, vals, ownURL, &names, true)
++		w.releaseBuffers()
++		*w = fastRW{}
++		rwPool.Put(w)
++		if err != nil || !keep {
++			return
++		}
++		if timed {
++			_ = c.SetDeadline(time.Time{})
++		}
++		if consumed < len(buf) {
++			copy(buf, buf[consumed:])
++			buf = buf[:len(buf)-consumed]
++		} else {
++			buf = buf[:0]
++		}
++	}
++}
++
++type fastAct int
++
++const (
++	actOK fastAct = iota
++	actEOF
++	actBad
++	actFallback
++)
++
++// readFastRequest parses one HTTP/1 request from c into buf.
++// Header values alias buf and stay valid until the caller finishes
++// the request and reuses buf.
++func readFastRequest(c net.Conn, buf []byte, remote string, hs *http.Server, timed bool, maxHdr int, names *canonCache) ([]byte, *http.Request, int, *[]string, bool, fastAct, int) {
++	if timed {
++		d := hs.ReadHeaderTimeout
++		if d == 0 {
++			d = hs.ReadTimeout
++		}
++		if d == 0 {
++			d = hs.IdleTimeout
++		}
++		if d > 0 {
++			_ = c.SetReadDeadline(time.Now().Add(d))
++		}
++	}
++
++	hdrEnd := -1
++	for {
++		hdrEnd = findCRLFCRLF(buf)
++		if hdrEnd >= 0 {
++			break
++		}
++		if len(buf) > maxHdr {
++			return buf, nil, 0, nil, false, actBad, http.StatusRequestHeaderFieldsTooLarge
++		}
++		var err error
++		var n int
++		buf, n, err = readMore(c, buf)
++		hdrEnd = findCRLFCRLF(buf)
++		if hdrEnd >= 0 {
++			break
++		}
++		if err != nil {
++			if err == io.EOF && len(buf) == 0 {
++				return buf, nil, 0, nil, false, actEOF, 0
++			}
++			if len(buf) == 0 || err == io.EOF {
++				return buf, nil, 0, nil, false, actEOF, 0
++			}
++			return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++		}
++		if n == 0 {
++			return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++		}
++	}
++	if hdrEnd > maxHdr {
++		return buf, nil, 0, nil, false, actBad, http.StatusRequestHeaderFieldsTooLarge
++	}
++
++	base := 0
++	for base+1 < hdrEnd && buf[base] == '\r' && buf[base+1] == '\n' {
++		base += 2
++	}
++	lineEnd := bytes.Index(buf[base:hdrEnd], bCRLF)
++	if lineEnd < 0 {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	lineEnd += base
++	methodB, uriB, protoB, ok := splitRequestLine(buf[base:lineEnd])
++	if !ok {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	// Indexes, not the slice: the body read below may grow buf.
++	uriS := offsetOf(buf, uriB)
++	uriE := uriS + len(uriB)
++	minor, ok := httpVersion(protoB)
++	if !ok {
++		return buf, nil, 0, nil, false, actFallback, 0
++	}
++	method, ok := methodString(methodB)
++	if !ok {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	if method == "CONNECT" {
++		return buf, nil, 0, nil, false, actFallback, 0
++	}
++
++	// spans lives on the connection cache so this frame is not
++	// memclr'd on every request. Only the first nspan entries are read.
++	nspan := 0
++	var hostS, hostE int
++	hostSeen := false
++	var cl int64
++	var hasCL bool
++	fallback := false
++
++	p := lineEnd + 2
++	limit := hdrEnd - 2
++	for p < limit {
++		nl := bytes.IndexByte(buf[p:hdrEnd], '\n')
++		if nl <= 0 || buf[p+nl-1] != '\r' {
++			return buf, nil, 0, nil, false, actFallback, 0
++		}
++		line := buf[p : p+nl-1]
++		p += nl + 1
++		if len(line) == 0 {
++			break
++		}
++		if line[0] == ' ' || line[0] == '\t' {
++			return buf, nil, 0, nil, false, actFallback, 0
++		}
++		colon := bytes.IndexByte(line, ':')
++		if colon <= 0 {
++			return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++		}
++		name := line[:colon]
++		val := line[colon+1:]
++		val = trimOWS(val)
++		if !validHeaderName(name) || !validHeaderValue(val) {
++			return buf, nil, 0, nil, false, actFallback, 0
++		}
++		switch classifyHeader(name) {
++		case hdrHost:
++			if hostSeen {
++				return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++			}
++			hostSeen = true
++			hostS, hostE = spanOff(buf, val)
++			continue
++		case hdrContentLength:
++			n, ok := parseI64(val)
++			if !ok {
++				return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++			}
++			if hasCL && n != cl {
++				return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++			}
++			if hasCL {
++				continue
++			}
++			hasCL = true
++			cl = n
++		case hdrTransferEnc, hdrExpect, hdrUpgrade:
++			fallback = true
++		case hdrConnection:
++			if headerHasToken(val, "upgrade") {
++				fallback = true
++			}
++		}
++		if nspan == len(names.spans) {
++			return buf, nil, 0, nil, false, actFallback, 0
++		}
++		ks, ke := spanOff(buf, name)
++		vs, ve := spanOff(buf, val)
++		names.spans[nspan] = hspan{ks: ks, ke: ke, vs: vs, ve: ve}
++		nspan++
++	}
++	if fallback {
++		return buf, nil, 0, nil, false, actFallback, 0
++	}
++	if minor == 1 && !hostSeen {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	// net/http rejects a non-zero Content-Length on HEAD.
++	if method == "HEAD" && hasCL && cl != 0 {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	if cl < 0 {
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++	// Large bodies stay on net/http, which can stream them.
++	const maxFastBody = 1 << 20
++	if cl > maxFastBody {
++		return buf, nil, 0, nil, false, actFallback, 0
++	}
++
++	need := hdrEnd + int(cl)
++	if timed && cl > 0 && hs.ReadTimeout > 0 {
++		_ = c.SetReadDeadline(time.Now().Add(hs.ReadTimeout))
++	}
++	for len(buf) < need {
++		var err error
++		var n int
++		buf, n, err = readMore(c, buf)
++		if len(buf) >= need {
++			break
++		}
++		if err != nil || n == 0 {
++			return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++		}
++	}
++
++	// Buffer is stable: header strings may alias it until the request ends.
++	uriB = buf[uriS:uriE]
++	// Pool objects are zeroed before Put. A second clear here showed
++	// up as a per-request memclr of two structs.
++	req := reqPool.Get().(*http.Request)
++	u := urlPool.Get().(*url.URL)
++	ownURL := true
++
++	req.Method = method
++	req.ProtoMajor = 1
++	req.ProtoMinor = minor
++	if minor == 1 {
++		req.Proto = "HTTP/1.1"
++	} else {
++		req.Proto = "HTTP/1.0"
++	}
++	req.Host = b2s(buf[hostS:hostE])
++	req.RemoteAddr = remote
++	req.Body = http.NoBody
++	req.ContentLength = 0
++
++	if !fillURL(req, u, buf, uriB, &ownURL) {
++		releaseFastReq(req, nil, true)
++		// fillURL may have swapped the URL; put the unused pool URL back
++		// only when ownURL stayed true. On failure ownURL is still true
++		// and req.URL is either nil or the pooled one.
++		return buf, nil, 0, nil, false, actBad, http.StatusBadRequest
++	}
++
++	h, vp := buildFastHeaders(names, buf, names.spans[:nspan])
++	req.Header = h
++	applyPragmaAndClose(names, req, h, minor)
++
++	if cl > 0 {
++		req.ContentLength = cl
++		req.Body = &memBody{b: buf[hdrEnd:need]}
++	}
++	return buf, req, need, vp, ownURL, actOK, 0
++}
++
++// buildFastHeaders fills the request header map. Repeated keep-alive
++// requests with the same header names update the cached one-element
++// slices in place and return a nil vals pointer (the cache owns it).
++func buildFastHeaders(names *canonCache, buf []byte, spans []hspan) (http.Header, *[]string) {
++	nspan := len(spans)
++	if names.stable && names.norder == nspan && sameHeaderNames(names, buf, spans) && headersAliased(names) {
++		vals := names.vals
++		for i := 0; i < nspan; i++ {
++			sp := spans[i]
++			if sp.ve > sp.vs {
++				vals[i] = b2s(buf[sp.vs:sp.ve])
++			} else {
++				vals[i] = ""
++			}
++		}
++		return names.h, nil
++	}
++	return rebuildFastHeaders(names, buf, spans)
++}
++
++func sameHeaderNames(names *canonCache, buf []byte, spans []hspan) bool {
++	for i := range spans {
++		sp := spans[i]
++		if !bytes.Equal(names.order[i], buf[sp.ks:sp.ke]) {
++			return false
++		}
++	}
++	return true
++}
++
++// headersAliased reports whether the cached map still has exactly the
++// keys we inserted. Add, Del, and the Pragma Cache-Control injection
++// change the length. In-repo handlers do not replace an existing
++// request header slice without also changing the key count (reverse
++// proxy clones the map first).
++func headersAliased(c *canonCache) bool {
++	h := c.h
++	return h != nil && len(h) == c.norder && len(c.vals) == c.norder
++}
++
++func rebuildFastHeaders(names *canonCache, buf []byte, spans []hspan) (http.Header, *[]string) {
++	nspan := len(spans)
++	h := hdrPool.Get().(http.Header)
++	for k := range h {
++		delete(h, k)
++	}
++	vp := valPool.Get().(*[]string)
++	vals := (*vp)[:0]
++	if cap(vals) < nspan {
++		vals = make([]string, nspan)
++	} else {
++		vals = vals[:nspan]
++	}
++	stable := nspan <= len(names.keys)
++	vi := 0
++	for i := 0; i < nspan; i++ {
++		sp := spans[i]
++		raw := buf[sp.ks:sp.ke]
++		key := names.lookup(raw)
++		var sval string
++		if sp.ve > sp.vs {
++			sval = b2s(buf[sp.vs:sp.ve])
++		}
++		if cur := h[key]; cur != nil {
++			nv := make([]string, len(cur)+1)
++			copy(nv, cur)
++			nv[len(cur)] = sval
++			h[key] = nv
++			stable = false
++			continue
++		}
++		vals[vi] = sval
++		h[key] = vals[vi : vi+1 : vi+1]
++		if stable {
++			names.keys[vi] = key
++		}
++		vi++
++	}
++	if stable && vi == nspan {
++		vals = vals[:vi]
++		for i := 0; i < nspan; i++ {
++			raw := buf[spans[i].ks:spans[i].ke]
++			ob := names.order[i]
++			if cap(ob) < len(raw) {
++				ob = make([]byte, len(raw))
++			} else {
++				ob = ob[:len(raw)]
++			}
++			copy(ob, raw)
++			names.order[i] = ob
++		}
++		names.norder = nspan
++		names.vals = vals
++		names.h = h
++		names.connIdx = -1
++		names.pragmaIdx = -1
++		for i := 0; i < nspan; i++ {
++			switch names.keys[i] {
++			case "Connection":
++				names.connIdx = i
++			case "Pragma":
++				names.pragmaIdx = i
++			}
++		}
++		names.stable = true
++		// The cache owns h and vals. One pool wrapper per connection is not reclaimed.
++		return h, nil
++	}
++	names.stable = false
++	*vp = vals
++	return h, vp
++}
++
++func applyPragmaAndClose(names *canonCache, req *http.Request, h http.Header, minor int) {
++	if names.stable && headerMapPtr(h) == headerMapPtr(names.h) {
++		req.Close = false
++		if names.connIdx >= 0 {
++			cv := names.vals[names.connIdx]
++			if headerHasToken([]byte(cv), "close") {
++				req.Close = true
++			} else if minor == 0 && !headerHasToken([]byte(cv), "keep-alive") {
++				req.Close = true
++			}
++		} else if minor == 0 {
++			req.Close = true
++		}
++		if names.pragmaIdx >= 0 {
++			if _, hasCC := h["Cache-Control"]; !hasCC && headerHasToken([]byte(names.vals[names.pragmaIdx]), "no-cache") {
++				h["Cache-Control"] = []string{"no-cache"}
++				names.stable = false
++			}
++		}
++		return
++	}
++	if pragma, ok := h["Pragma"]; ok {
++		if _, hasCC := h["Cache-Control"]; !hasCC {
++			for _, v := range pragma {
++				if headerHasToken([]byte(v), "no-cache") {
++					h["Cache-Control"] = []string{"no-cache"}
++					break
++				}
++			}
++		}
++	}
++	req.Close = false
++	if hasTokSlice(h["Connection"], "close") {
++		req.Close = true
++	} else if minor == 0 && !hasTokSlice(h["Connection"], "keep-alive") {
++		req.Close = true
++	}
++}
++
++type hspan struct {
++	ks, ke int
++	vs, ve int
++}
++
++func fillURL(req *http.Request, u *url.URL, buf, uri []byte, ownURL *bool) bool {
++	req.URL = u
++	if len(uri) == 0 {
++		return false
++	}
++	if uri[0] == '*' && len(uri) == 1 {
++		u.Path = "*"
++		req.RequestURI = "*"
++		return true
++	}
++	// Percent-encoding in the query is left raw; only the path has to
++	// round-trip through ParseRequestURI so RawPath stays correct.
++	if uri[0] == '/' && bytes.IndexByte(uri, '#') < 0 && bytes.IndexByte(uri, ' ') < 0 {
++		pathb := uri
++		var queryb []byte
++		force := false
++		if i := bytes.IndexByte(uri, '?'); i >= 0 {
++			pathb = uri[:i]
++			queryb = uri[i+1:]
++			if len(queryb) == 0 {
++				force = true
++			}
++		}
++		if bytes.IndexByte(pathb, '%') < 0 {
++			u.Path = b2s(pathb)
++			if len(queryb) > 0 {
++				u.RawQuery = b2s(queryb)
++			}
++			u.ForceQuery = force
++			req.RequestURI = b2s(uri)
++			return true
++		}
++	}
++	pu, err := url.ParseRequestURI(b2s(uri))
++	if err != nil {
++		return false
++	}
++	*u = url.URL{}
++	urlPool.Put(u)
++	*ownURL = false
++	req.URL = pu
++	req.RequestURI = b2s(uri)
++	if pu.Host != "" {
++		req.Host = pu.Host
++	}
++	return true
++}
++
++// releaseParsed returns a parsed request to its pools. When the header
++// map is the connection cache, it is left intact so the next keep-alive
++// request can overwrite values in place. Hijack clears it so a caller
++// that retained the map does not observe a later request.
++func releaseParsed(req *http.Request, vals *[]string, ownURL bool, names *canonCache, keep bool) {
++	if req != nil && names != nil && req.Header != nil && names.h != nil && headerMapPtr(req.Header) == headerMapPtr(names.h) {
++		if !keep {
++			for k := range names.h {
++				delete(names.h, k)
++			}
++			names.h = nil
++			names.stable = false
++			names.norder = 0
++		}
++		req.Header = nil
++		vals = nil
++	}
++	releaseFastReq(req, vals, ownURL)
++}
++
++func headerMapPtr(h http.Header) uintptr {
++	return *(*uintptr)(unsafe.Pointer(&h))
++}
++
++func releaseFastReq(req *http.Request, vals *[]string, ownURL bool) {
++	if req == nil {
++		return
++	}
++	if h := req.Header; h != nil {
++		for k := range h {
++			delete(h, k)
++		}
++		hdrPool.Put(h)
++	}
++	if vals != nil {
++		*vals = (*vals)[:0]
++		valPool.Put(vals)
++	}
++	if ownURL && req.URL != nil {
++		u := req.URL
++		*u = url.URL{}
++		urlPool.Put(u)
++	}
++	*req = http.Request{}
++	reqPool.Put(req)
++}
++
++type memBody struct {
++	b []byte
++	i int
++}
++
++func (m *memBody) Read(p []byte) (int, error) {
++	if m.i >= len(m.b) {
++		return 0, io.EOF
++	}
++	n := copy(p, m.b[m.i:])
++	m.i += n
++	return n, nil
++}
++
++func (m *memBody) Close() error {
++	m.i = len(m.b)
++	return nil
++}
++
++func readMore(c net.Conn, buf []byte) ([]byte, int, error) {
++	if len(buf) == cap(buf) {
++		ncap := cap(buf) * 2
++		if ncap < 8192 {
++			ncap = 8192
++		}
++		if ncap > 2<<20 && cap(buf) < 2<<20 {
++			ncap = 2 << 20
++		}
++		nb := make([]byte, len(buf), ncap)
++		copy(nb, buf)
++		buf = nb
++	}
++	n, err := c.Read(buf[len(buf):cap(buf)])
++	return buf[:len(buf)+n], n, err
++}
++
++func findCRLFCRLF(b []byte) int {
++	i := bytes.Index(b, bCRLFCRLF)
++	if i < 0 {
++		return -1
++	}
++	return i + 4
++}
++
++func splitRequestLine(line []byte) (method, uri, proto []byte, ok bool) {
++	s1 := bytes.IndexByte(line, ' ')
++	if s1 <= 0 {
++		return
++	}
++	rest := line[s1+1:]
++	s2 := bytes.IndexByte(rest, ' ')
++	if s2 <= 0 || s2+1 >= len(rest) {
++		return
++	}
++	if bytes.IndexByte(rest[s2+1:], ' ') >= 0 {
++		return
++	}
++	return line[:s1], rest[:s2], rest[s2+1:], true
++}
++
++func httpVersion(b []byte) (minor int, ok bool) {
++	if eqBytes(b, "HTTP/1.1") {
++		return 1, true
++	}
++	if eqBytes(b, "HTTP/1.0") {
++		return 0, true
++	}
++	return 0, false
++}
++
++func methodString(b []byte) (string, bool) {
++	switch len(b) {
++	case 3:
++		if eqBytes(b, "GET") {
++			return "GET", true
++		}
++		if eqBytes(b, "PUT") {
++			return "PUT", true
++		}
++	case 4:
++		if eqBytes(b, "HEAD") {
++			return "HEAD", true
++		}
++		if eqBytes(b, "POST") {
++			return "POST", true
++		}
++	case 5:
++		if eqBytes(b, "PATCH") {
++			return "PATCH", true
++		}
++		if eqBytes(b, "TRACE") {
++			return "TRACE", true
++		}
++	case 6:
++		if eqBytes(b, "DELETE") {
++			return "DELETE", true
++		}
++	case 7:
++		if eqBytes(b, "OPTIONS") {
++			return "OPTIONS", true
++		}
++		if eqBytes(b, "CONNECT") {
++			return "CONNECT", true
++		}
++	}
++	if !validToken(b) {
++		return "", false
++	}
++	return string(b), true
++}
++
++func eqBytes(b []byte, s string) bool {
++	if len(b) != len(s) {
++		return false
++	}
++	for i := 0; i < len(b); i++ {
++		if b[i] != s[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func asciiEqFold(a []byte, lower string) bool {
++	if len(a) != len(lower) {
++		return false
++	}
++	for i := 0; i < len(a); i++ {
++		c := a[i]
++		if c >= 'A' && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		if c != lower[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func trimOWS(b []byte) []byte {
++	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
++		b = b[1:]
++	}
++	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
++		b = b[:len(b)-1]
++	}
++	return b
++}
++
++func validToken(b []byte) bool {
++	return validHeaderName(b)
++}
++
++func validHeaderName(b []byte) bool {
++	if len(b) == 0 {
++		return false
++	}
++	for i := 0; i < len(b); i++ {
++		if !tokenByte[b[i]] {
++			return false
++		}
++	}
++	return true
++}
++
++func validHeaderValue(b []byte) bool {
++	for i := 0; i < len(b); i++ {
++		if !valueByte[b[i]] {
++			return false
++		}
++	}
++	return true
++}
++
++const (
++	hdrOther = iota
++	hdrHost
++	hdrContentLength
++	hdrTransferEnc
++	hdrExpect
++	hdrUpgrade
++	hdrConnection
++)
++
++func classifyHeader(name []byte) int {
++	if len(name) == 0 {
++		return hdrOther
++	}
++	switch name[0] | 0x20 {
++	case 'h':
++		if asciiEqFold(name, "host") {
++			return hdrHost
++		}
++	case 'c':
++		if len(name) == 10 && asciiEqFold(name, "connection") {
++			return hdrConnection
++		}
++		if len(name) == 14 && asciiEqFold(name, "content-length") {
++			return hdrContentLength
++		}
++	case 't':
++		if asciiEqFold(name, "transfer-encoding") {
++			return hdrTransferEnc
++		}
++	case 'e':
++		if asciiEqFold(name, "expect") {
++			return hdrExpect
++		}
++	case 'u':
++		if asciiEqFold(name, "upgrade") {
++			return hdrUpgrade
++		}
++	}
++	return hdrOther
++}
++
++// canonCache remembers header names on one connection. Keep-alive
++// clients repeat the same names, so canonicalizing them once avoids
++// textproto and the process-wide map on later requests.
++//
++// When the sequence of header names is unchanged and the handler did
++// not replace the value slices, h is reused: each value string is
++// overwritten in the existing one-element slots.
++type canonCache struct {
++	n     int
++	raw   [24][]byte
++	canon [24]string
++
++	h         http.Header
++	vals      []string
++	order     [48][]byte
++	keys      [48]string
++	norder    int
++	connIdx   int
++	pragmaIdx int
++	stable    bool
++	spans     [48]hspan
++}
++
++func (c *canonCache) lookup(raw []byte) string {
++	for i := 0; i < c.n; i++ {
++		if bytes.Equal(c.raw[i], raw) {
++			return c.canon[i]
++		}
++	}
++	s := canonHeaderName(raw)
++	if c.n < len(c.raw) {
++		cp := make([]byte, len(raw))
++		copy(cp, raw)
++		c.raw[c.n] = cp
++		c.canon[c.n] = s
++		c.n++
++	}
++	return s
++}
++
++var (
++	tokenByte [256]bool
++	valueByte [256]bool
++)
++
++func init() {
++	for i := 0; i < 256; i++ {
++		c := byte(i)
++		if c > ' ' && c < 127 && strings.IndexByte(tokenSeps, c) < 0 {
++			tokenByte[i] = true
++		}
++		if c == '\t' || (c >= ' ' && c != 127) {
++			valueByte[i] = true
++		}
++	}
++	refreshHTTPDate()
++	go func() {
++		for {
++			now := time.Now()
++			next := now.Truncate(time.Second).Add(time.Second)
++			time.Sleep(time.Until(next))
++			refreshHTTPDate()
++		}
++	}()
++}
++
++func parseI64(b []byte) (int64, bool) {
++	if len(b) == 0 {
++		return 0, false
++	}
++	var n int64
++	for _, c := range b {
++		if c < '0' || c > '9' {
++			return 0, false
++		}
++		n = n*10 + int64(c-'0')
++		if n < 0 {
++			return 0, false
++		}
++	}
++	return n, true
++}
++
++func offsetOf(buf, sub []byte) int {
++	if len(sub) == 0 || len(buf) == 0 {
++		return 0
++	}
++	return int(uintptr(unsafe.Pointer(&sub[0])) - uintptr(unsafe.Pointer(&buf[0])))
++}
++
++func spanOff(buf, sub []byte) (int, int) {
++	if len(sub) == 0 {
++		return 0, 0
++	}
++	s := offsetOf(buf, sub)
++	return s, s + len(sub)
++}
++
++func headerHasToken(v []byte, token string) bool {
++	for len(v) > 0 {
++		var part []byte
++		if i := bytes.IndexByte(v, ','); i >= 0 {
++			part = v[:i]
++			v = v[i+1:]
++		} else {
++			part = v
++			v = nil
++		}
++		part = trimOWS(part)
++		if len(part) == len(token) && asciiEqFold(part, token) {
++			return true
++		}
++	}
++	return false
++}
++
++func hasTokSlice(vals []string, token string) bool {
++	for _, v := range vals {
++		if headerHasToken([]byte(v), token) {
++			return true
++		}
++	}
++	return false
++}
++
++func canonHeaderName(raw []byte) string {
++	switch len(raw) {
++	case 4:
++		if eqBytes(raw, "Host") {
++			return "Host"
++		}
++	case 6:
++		if eqBytes(raw, "Accept") {
++			return "Accept"
++		}
++		if eqBytes(raw, "Cookie") {
++			return "Cookie"
++		}
++	case 7:
++		if eqBytes(raw, "Referer") {
++			return "Referer"
++		}
++		if eqBytes(raw, "Upgrade") {
++			return "Upgrade"
++		}
++	case 10:
++		if eqBytes(raw, "User-Agent") {
++			return "User-Agent"
++		}
++		if eqBytes(raw, "Connection") {
++			return "Connection"
++		}
++	case 12:
++		if eqBytes(raw, "Content-Type") {
++			return "Content-Type"
++		}
++		if eqBytes(raw, "X-Request-Id") {
++			return "X-Request-Id"
++		}
++	case 13:
++		if eqBytes(raw, "Authorization") {
++			return "Authorization"
++		}
++		if eqBytes(raw, "Cache-Control") {
++			return "Cache-Control"
++		}
++	case 14:
++		if eqBytes(raw, "Content-Length") {
++			return "Content-Length"
++		}
++	case 15:
++		if eqBytes(raw, "Accept-Encoding") {
++			return "Accept-Encoding"
++		}
++		if eqBytes(raw, "Accept-Language") {
++			return "Accept-Language"
++		}
++	case 16:
++		if eqBytes(raw, "Content-Encoding") {
++			return "Content-Encoding"
++		}
++	case 17:
++		if eqBytes(raw, "Transfer-Encoding") {
++			return "Transfer-Encoding"
++		}
++	}
++	s := b2s(raw)
++	if v, ok := headerIntern.Load(s); ok {
++		return v.(string)
++	}
++	c := textproto.CanonicalMIMEHeaderKey(string(raw))
++	if atomic.LoadInt32(&internCount) > 4096 {
++		return c
++	}
++	key := c
++	if len(raw) != len(c) || b2s(raw) != c {
++		key = string(raw)
++	}
++	if _, loaded := headerIntern.LoadOrStore(key, c); !loaded {
++		atomic.AddInt32(&internCount, 1)
++	}
++	return c
++}
++
++func b2s(b []byte) string {
++	if len(b) == 0 {
++		return ""
++	}
++	return *(*string)(unsafe.Pointer(&b))
++}
++
++var (
++	headerIntern sync.Map
++	internCount  int32
++
++	bCRLF     = []byte("\r\n")
++	bCRLFCRLF = []byte("\r\n\r\n")
++	tokenSeps = "()<>@,;:\\\"/[]?={}"
++
++	hdrPool = sync.Pool{New: func() interface{} {
++		return make(http.Header, 16)
++	}}
++	respHdrPool = sync.Pool{New: func() interface{} {
++		return make(http.Header, 8)
++	}}
++	valPool = sync.Pool{New: func() interface{} {
++		s := make([]string, 0, 32)
++		return &s
++	}}
++	urlPool = sync.Pool{New: func() interface{} {
++		return new(url.URL)
++	}}
++	outPool = sync.Pool{New: func() interface{} {
++		b := make([]byte, 0, 4096)
++		return &b
++	}}
++	respBodyPool = sync.Pool{New: func() interface{} {
++		b := make([]byte, 0, 2048)
++		return &b
++	}}
++	rwPool = sync.Pool{New: func() interface{} {
++		return new(fastRW)
++	}}
++	strArenaPool = sync.Pool{New: func() interface{} {
++		s := make([]string, 0, 8)
++		return &s
++	}}
++
++	httpDateSec int64
++	httpDateVal atomic.Value
++)
++
++func refreshHTTPDate() {
++	now := time.Now().UTC()
++	httpDateVal.Store(now.Format(http.TimeFormat))
++	atomic.StoreInt64(&httpDateSec, now.Unix())
++}
++
++func httpDateNow() string {
++	if v := httpDateVal.Load(); v != nil {
++		return v.(string)
++	}
++	refreshHTTPDate()
++	return httpDateVal.Load().(string)
++}
++
++// fastRW is an http.ResponseWriter that buffers a finished handler and
++// writes status, headers, and body in one shot. Flush switches to
++// chunked encoding, matching a handler that streams.
++type fastRW struct {
++	c           net.Conn
++	req         *http.Request
++	h           http.Header
++	code        int
++	wroteHeader bool
++	wantClose   bool
++	minor       int
++	body        []byte
++	bodyPtr     *[]byte
++	out         []byte
++	outPtr      *[]byte
++	arena       []string
++	arenaPtr    *[]string
++	rest        []byte
++	sent        bool
++	chunking    bool
++	hijacked    bool
++}
++
++// HeaderVals returns an n-long slice for one response header's values.
++// The backing store lives until releaseBuffers, which is after finish
++// has copied the strings onto the wire. Cap equals len so a handler
++// append cannot spill into the next header's slots.
++func (w *fastRW) HeaderVals(n int) []string {
++	if n <= 0 {
++		return zeroHeaderVals
++	}
++	if cap(w.arena)-len(w.arena) < n {
++		nc := cap(w.arena) * 2
++		if nc < len(w.arena)+n {
++			nc = len(w.arena) + n
++		}
++		if nc < 8 {
++			nc = 8
++		}
++		na := make([]string, len(w.arena), nc)
++		copy(na, w.arena)
++		w.arena = na
++	}
++	start := len(w.arena)
++	w.arena = w.arena[:start+n]
++	return w.arena[start : start+n : start+n]
++}
++
++// zeroHeaderVals is a shared empty header value list. Cap is 0, so
++// appending allocates and does not alias another header.
++var zeroHeaderVals = []string{}
++
++func (w *fastRW) Header() http.Header { return w.h }
++
++// BufBody is the buffered response body. Handlers that build a body
++// append into it directly instead of copying through ResponseWriter.Write.
++func (w *fastRW) BufBody() *[]byte { return &w.body }
++
++func (w *fastRW) WriteHeader(code int) {
++	if w.wroteHeader || w.hijacked || w.sent {
++		return
++	}
++	w.wroteHeader = true
++	w.code = code
++}
++
++func (w *fastRW) Write(p []byte) (int, error) {
++	if w.hijacked {
++		return 0, http.ErrHijacked
++	}
++	if !w.wroteHeader {
++		w.WriteHeader(http.StatusOK)
++	}
++	if !bodyAllowedStatus(w.code) {
++		return 0, http.ErrBodyNotAllowed
++	}
++	if w.sent {
++		return w.writeChunk(p)
++	}
++	w.body = append(w.body, p...)
++	return len(p), nil
++}
++
++func (w *fastRW) Flush() {
++	if w.hijacked || w.sent && !w.chunking {
++		return
++	}
++	if !w.wroteHeader {
++		w.WriteHeader(http.StatusOK)
++	}
++	if !w.sent {
++		if w.minor == 0 {
++			// HTTP/1.0 has no chunked encoding. Flush what we have and
++			// close; further writes append and finish() sends them raw.
++			return
++		}
++		w.chunking = true
++		if err := w.writeHead(0, true, nil); err != nil {
++			return
++		}
++		w.sent = true
++	}
++	if len(w.body) > 0 {
++		_, _ = w.writeChunk(w.body)
++		w.body = w.body[:0]
++	}
++}
++
++func (w *fastRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
++	if w.hijacked {
++		return nil, nil, http.ErrHijacked
++	}
++	if w.sent {
++		return nil, nil, http.ErrHijacked
++	}
++	w.hijacked = true
++	rest := append([]byte(nil), w.rest...)
++	pc := &prefixConn{Conn: w.c, buf: rest}
++	br := bufio.NewReader(pc)
++	bw := bufio.NewWriter(pc)
++	return pc, bufio.NewReadWriter(br, bw), nil
++}
++
++func (w *fastRW) finish() (keep bool, err error) {
++	if w.hijacked {
++		return false, nil
++	}
++	if !w.wroteHeader {
++		w.code = http.StatusOK
++		w.wroteHeader = true
++	}
++	if w.chunking {
++		if len(w.body) > 0 {
++			if _, err = w.writeChunk(w.body); err != nil {
++				return false, err
++			}
++		}
++		_, err = w.c.Write([]byte("0\r\n\r\n"))
++		return !w.wantClose && err == nil, err
++	}
++	allow := bodyAllowedStatus(w.code)
++	head := w.req != nil && w.req.Method == "HEAD"
++	body := w.body
++	bodyLen := len(body)
++	if !allow {
++		body = nil
++		bodyLen = 0
++	}
++	var send []byte
++	if allow && !head && len(body) > 0 {
++		send = body
++	}
++	err = w.writeHead(bodyLen, false, send)
++	if err != nil {
++		return false, err
++	}
++	closeAfter := w.wantClose || hasTokSlice(w.h["Connection"], "close")
++	return !closeAfter, nil
++}
++
++func (w *fastRW) writeHead(bodyLen int, chunked bool, extra []byte) error {
++
++	h := w.h
++	code := w.code
++	if code == 0 {
++		code = http.StatusOK
++	}
++	allow := bodyAllowedStatus(code)
++	head := w.req != nil && w.req.Method == "HEAD"
++	suppressCL := !allow || chunked
++	suppressCT := code == http.StatusNotModified
++
++	var keys [16]string
++	ks := keys[:0]
++	nkeys := 0
++	for k, vv := range h {
++		if len(vv) == 0 {
++			continue
++		}
++		if suppressCL && k == "Content-Length" {
++			continue
++		}
++		if suppressCT && k == "Content-Type" {
++			continue
++		}
++		if (!allow || chunked) && k == "Transfer-Encoding" {
++			continue
++		}
++		nkeys++
++		if nkeys <= 16 {
++			ks = append(ks, k)
++		}
++	}
++	if nkeys > 16 {
++		all := make([]string, 0, nkeys)
++		for k, vv := range h {
++			if len(vv) == 0 {
++				continue
++			}
++			if suppressCL && k == "Content-Length" {
++				continue
++			}
++			if suppressCT && k == "Content-Type" {
++				continue
++			}
++			if (!allow || chunked) && k == "Transfer-Encoding" {
++				continue
++			}
++			all = append(all, k)
++		}
++		ks = all
++	}
++	for i := 1; i < len(ks); i++ {
++		j := i
++		for j > 0 && ks[j] < ks[j-1] {
++			ks[j], ks[j-1] = ks[j-1], ks[j]
++			j--
++		}
++	}
++
++	_, haveType := h["Content-Type"]
++	var sniffed string
++	if !haveType && allow && len(w.body) > 0 && headerFirstEmpty(h, "Content-Encoding") && !chunked {
++		sniffed = http.DetectContentType(w.body)
++	}
++	addCL := allow && !chunked && headerFirstEmpty(h, "Content-Length") && (!head || bodyLen > 0)
++	_, haveDate := h["Date"]
++
++	closeAfter := w.wantClose || hasTokSlice(h["Connection"], "close")
++	addConn := ""
++	if closeAfter && w.minor >= 1 && !hasTokSlice(h["Connection"], "close") {
++		addConn = "close"
++	} else if !closeAfter && w.minor == 0 && len(h["Connection"]) == 0 && (addCL || head || !allow) {
++		addConn = "keep-alive"
++	}
++
++	out := w.out[:0]
++	if w.minor >= 1 && code == http.StatusOK {
++		out = append(out, "HTTP/1.1 200 OK\r\n"...)
++	} else if w.minor == 0 && code == http.StatusOK {
++		out = append(out, "HTTP/1.0 200 OK\r\n"...)
++	} else {
++		if w.minor >= 1 {
++			out = append(out, "HTTP/1.1 "...)
++		} else {
++			out = append(out, "HTTP/1.0 "...)
++		}
++		out = strconv.AppendInt(out, int64(code), 10)
++		out = append(out, ' ')
++		if text := http.StatusText(code); text != "" {
++			out = append(out, text...)
++		} else {
++			out = append(out, "status code "...)
++			out = strconv.AppendInt(out, int64(code), 10)
++		}
++		out = append(out, "\r\n"...)
++	}
++	for _, k := range ks {
++		for _, v := range h[k] {
++			v = cleanHeaderVal(v)
++			out = append(out, k...)
++			out = append(out, ": "...)
++			out = append(out, v...)
++			out = append(out, "\r\n"...)
++		}
++	}
++	if !haveDate {
++		out = append(out, "Date: "...)
++		out = append(out, httpDateNow()...)
++		out = append(out, "\r\n"...)
++	}
++	if addCL {
++		out = append(out, "Content-Length: "...)
++		out = strconv.AppendInt(out, int64(bodyLen), 10)
++		out = append(out, "\r\n"...)
++	}
++	if sniffed != "" {
++		out = append(out, "Content-Type: "...)
++		out = append(out, sniffed...)
++		out = append(out, "\r\n"...)
++	}
++	if addConn != "" {
++		out = append(out, "Connection: "...)
++		out = append(out, addConn...)
++		out = append(out, "\r\n"...)
++	}
++	if chunked {
++		out = append(out, "Transfer-Encoding: chunked\r\n"...)
++	}
++	out = append(out, "\r\n"...)
++	if len(extra) > 0 {
++		out = append(out, extra...)
++	}
++	w.out = out
++	if w.outPtr != nil {
++		*w.outPtr = out
++	}
++	_, err := w.c.Write(out)
++	return err
++}
++
++func (w *fastRW) writeChunk(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	var hdr [16]byte
++	s := strconv.AppendInt(hdr[:0], int64(len(p)), 16)
++	s = append(s, "\r\n"...)
++	if _, err := w.c.Write(s); err != nil {
++		return 0, err
++	}
++	if _, err := w.c.Write(p); err != nil {
++		return 0, err
++	}
++	if _, err := w.c.Write(bCRLF); err != nil {
++		return 0, err
++	}
++	return len(p), nil
++}
++
++func (w *fastRW) releaseBuffers() {
++	if w.h != nil {
++		for k := range w.h {
++			delete(w.h, k)
++		}
++		respHdrPool.Put(w.h)
++		w.h = nil
++	}
++	if w.bodyPtr != nil {
++		b := w.body
++		if cap(b) <= 64<<10 {
++			*w.bodyPtr = b[:0]
++			respBodyPool.Put(w.bodyPtr)
++		}
++		w.bodyPtr = nil
++	}
++	if w.outPtr != nil {
++		b := w.out
++		if cap(b) <= 64<<10 {
++			*w.outPtr = b[:0]
++			outPool.Put(w.outPtr)
++		}
++		w.outPtr = nil
++	}
++	if w.arenaPtr != nil {
++		a := w.arena
++		if cap(a) <= 256 {
++			*w.arenaPtr = a[:0]
++			strArenaPool.Put(w.arenaPtr)
++		}
++		w.arenaPtr = nil
++		w.arena = nil
++	}
++}
++
++// headerFirstEmpty reports whether key is missing or its first value is
++// empty, matching http.Header.Get without canonicalizing the key.
++func headerFirstEmpty(h http.Header, key string) bool {
++	vv := h[key]
++	return len(vv) == 0 || vv[0] == ""
++}
++
++func cleanHeaderVal(v string) string {
++	if v == "" {
++		return v
++	}
++	// Common values have no CR/LF and no leading or trailing space.
++	if v[0] > ' ' && v[len(v)-1] > ' ' && strings.IndexByte(v, '\n') < 0 && strings.IndexByte(v, '\r') < 0 {
++		return v
++	}
++	if strings.IndexByte(v, '\n') < 0 && strings.IndexByte(v, '\r') < 0 {
++		return textproto.TrimString(v)
++	}
++	r := strings.NewReplacer("\n", " ", "\r", " ")
++	return textproto.TrimString(r.Replace(v))
++}
++
++func bodyAllowedStatus(status int) bool {
++	switch {
++	case status >= 100 && status <= 199:
++		return false
++	case status == 204:
++		return false
++	case status == 304:
++		return false
++	}
++	return true
++}
++
++func writeFastError(c net.Conn, code int) {
++	if code == 0 {
++		code = http.StatusBadRequest
++	}
++	text := http.StatusText(code)
++	if text == "" {
++		text = "Error"
++	}
++	body := text + "\n"
++	var b []byte
++	b = append(b, "HTTP/1.1 "...)
++	b = strconv.AppendInt(b, int64(code), 10)
++	b = append(b, ' ')
++	b = append(b, text...)
++	b = append(b, "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "...)
++	b = strconv.AppendInt(b, int64(len(body)), 10)
++	b = append(b, "\r\nDate: "...)
++	b = append(b, httpDateNow()...)
++	b = append(b, "\r\n\r\n"...)
++	b = append(b, body...)
++	_, _ = c.Write(b)
++}
++
++func serveHandoff(c net.Conn, hs *http.Server, prefix []byte) {
++	pc := &prefixConn{Conn: c, buf: prefix}
++	ln := &onceListener{c: pc, stop: make(chan struct{})}
++	srv := &http.Server{Handler: hs.Handler}
++	if hs != nil {
++		srv.ReadTimeout = hs.ReadTimeout
++		srv.ReadHeaderTimeout = hs.ReadHeaderTimeout
++		srv.WriteTimeout = hs.WriteTimeout
++		srv.IdleTimeout = hs.IdleTimeout
++		srv.MaxHeaderBytes = hs.MaxHeaderBytes
++		srv.ErrorLog = hs.ErrorLog
++	}
++	srv.ConnState = func(_ net.Conn, st http.ConnState) {
++		if st == http.StateClosed || st == http.StateHijacked {
++			ln.Close()
++		}
++	}
++	_ = c.SetDeadline(time.Time{})
++	_ = srv.Serve(ln)
++}
++
++type prefixConn struct {
++	net.Conn
++	buf []byte
++	off int
++}
++
++func (p *prefixConn) Read(b []byte) (int, error) {
++	if p.off < len(p.buf) {
++		n := copy(b, p.buf[p.off:])
++		p.off += n
++		return n, nil
++	}
++	return p.Conn.Read(b)
++}
++
++type onceListener struct {
++	c    net.Conn
++	got  int32
++	stop chan struct{}
++	once sync.Once
++}
++
++func (l *onceListener) Accept() (net.Conn, error) {
++	if atomic.CompareAndSwapInt32(&l.got, 0, 1) {
++		return l.c, nil
++	}
++	<-l.stop
++	return nil, net.ErrClosed
++}
++
++func (l *onceListener) Close() error {
++	l.once.Do(func() { close(l.stop) })
++	return nil
++}
++
++func (l *onceListener) Addr() net.Addr { return l.c.LocalAddr() }
++
++var (
++	_ http.ResponseWriter = (*fastRW)(nil)
++	_ http.Flusher        = (*fastRW)(nil)
++	_ http.Hijacker       = (*fastRW)(nil)
++)
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..735f223 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -15,11 +15,12 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/textproto"
+ 	"path"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+@@ -28,73 +29,724 @@ import (
+ // ... TODO: Should we just use templates? :-/ yeesh...
+ 
+ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
+-	httpVars := func() map[string]string {
+-		m := make(map[string]string)
+-		if req != nil {
+-			m["http.request.host"] = func() string {
+-				host, _, err := net.SplitHostPort(req.Host)
+-				if err != nil {
+-					return req.Host // OK; there probably was no port
+-				}
+-				return host
+-			}()
+-			m["http.request.hostport"] = req.Host // may include both host and port
+-			m["http.request.method"] = req.Method
+-			m["http.request.port"] = func() string {
+-				// if there is no port, there will be an error; in
+-				// that case, port is the empty string anyway
+-				_, port, _ := net.SplitHostPort(req.Host)
+-				return port
+-			}()
+-			m["http.request.scheme"] = func() string {
+-				if req.TLS != nil {
+-					return "https"
+-				}
+-				return "http"
+-			}()
+-			m["http.request.uri"] = req.URL.RequestURI()
+-			m["http.request.uri.path"] = req.URL.Path
+-			m["http.request.uri.path.file"] = func() string {
+-				_, file := path.Split(req.URL.Path)
+-				return file
+-			}()
+-			m["http.request.uri.path.dir"] = func() string {
+-				dir, _ := path.Split(req.URL.Path)
+-				return dir
+-			}()
+-			m["http.request.uri.query"] = req.URL.RawQuery
+-
+-			for param, vals := range req.URL.Query() {
+-				m["http.request.uri.query."+param] = strings.Join(vals, ",")
+-			}
+-			for field, vals := range req.Header {
+-				m["http.request.header."+strings.ToLower(field)] = strings.Join(vals, ",")
+-			}
+-			for _, cookie := range req.Cookies() {
+-				m["http.request.cookie."+cookie.Name] = cookie.Value
+-			}
+-
+-			hostLabels := strings.Split(req.Host, ".")
+-			for i, label := range hostLabels {
+-				key := fmt.Sprintf("http.request.host.labels.%d", len(hostLabels)-i-1)
+-				m[key] = label
+-			}
+-
+-			pathParts := strings.Split(req.URL.Path, "/")
+-			for i, label := range pathParts {
+-				key := fmt.Sprintf("http.request.uri.path.%d", i)
+-				m[key] = label
+-			}
+-		}
+-
+-		if w != nil {
+-			for field, vals := range w.Header() {
+-				m["http.response.header."+strings.ToLower(field)] = strings.Join(vals, ",")
+-			}
+-		}
+-
+-		return m
+-	}
+-
+-	repl.Map(httpVars)
++	v := httpVarPool.Get().(*httpVars)
++	*v = httpVars{req: req, w: w}
++	caddy.AddReplacementLookupFull(repl, v, v, v)
++}
++
++var httpVarPool = sync.Pool{New: func() interface{} { return new(httpVars) }}
++
++// httpVars resolves http.request.* and http.response.header.* placeholders
++// without building a map of every header, cookie, and query parameter.
++type httpVars struct {
++	req *http.Request
++	w   http.ResponseWriter
++
++	hostReady bool
++	hostSnap  string
++	host      string
++	port      string
++
++	uriOK     bool
++	uri       string
++	uriPath   string
++	uriQuery  string
++	uriOpaque string
++	uriForce  bool
++
++	qcache  urlValues
++	qraw    string
++	qOK     bool
++	qSeen   bool
++	qSimple bool
++
++	cookies   map[string]string
++	cookieKey string // snapshot of the Cookie header line(s) joined
++	cookieOK  bool
++}
++
++// urlValues is the subset of url.Values we store. Named so the
++// field doesn't force an import cycle in comments; actual type
++// is assigned from req.URL.Query().
++type urlValues = map[string][]string
++
++func (v *httpVars) Release() {
++	// Drop references before returning to the pool. Cached maps are
++	// discarded; they alias request data that must not outlive it.
++	*v = httpVars{}
++	httpVarPool.Put(v)
++}
++
++func (v *httpVars) Lookup(key string) (string, bool) {
++	const reqPfx = "http.request."
++	const respPfx = "http.response.header."
++	if strings.HasPrefix(key, reqPfx) {
++		return v.lookupReq(key[len(reqPfx):])
++	}
++	if v.w != nil && strings.HasPrefix(key, respPfx) {
++		return headerJoined(v.w.Header(), key[len(respPfx):])
++	}
++	return "", false
++}
++
++func (v *httpVars) lookupReq(k string) (string, bool) {
++	req := v.req
++	if req == nil {
++		return "", false
++	}
++	switch k {
++	case "host":
++		v.ensureHost()
++		return v.host, true
++	case "hostport":
++		return req.Host, true
++	case "method":
++		return req.Method, true
++	case "port":
++		// Always defined. Empty when the Host header has no port,
++		// which ReplaceAll then substitutes with the empty arg.
++		v.ensureHost()
++		return v.port, true
++	case "scheme":
++		if req.TLS != nil {
++			return "https", true
++		}
++		return "http", true
++	case "uri":
++		return v.requestURI(), true
++	case "uri.path":
++		return req.URL.Path, true
++	case "uri.path.file":
++		_, file := path.Split(req.URL.Path)
++		return file, true
++	case "uri.path.dir":
++		dir, _ := path.Split(req.URL.Path)
++		return dir, true
++	case "uri.query":
++		return req.URL.RawQuery, true
++	}
++	if strings.HasPrefix(k, "header.") {
++		return headerJoined(req.Header, k[len("header."):])
++	}
++	if strings.HasPrefix(k, "cookie.") {
++		return v.cookie(k[len("cookie."):])
++	}
++	if strings.HasPrefix(k, "uri.query.") {
++		return v.queryParam(k[len("uri.query."):])
++	}
++	if strings.HasPrefix(k, "uri.path.") {
++		idx, ok := parseIdx(k[len("uri.path."):])
++		if !ok {
++			return "", false
++		}
++		return nthSeg(req.URL.Path, '/', idx)
++	}
++	if strings.HasPrefix(k, "host.labels.") {
++		idx, ok := parseIdx(k[len("host.labels."):])
++		if !ok {
++			return "", false
++		}
++		// Labels come from the raw Host header, port included.
++		return hostLabel(req.Host, idx)
++	}
++	return "", false
++}
++
++func (v *httpVars) ensureHost() {
++	h := v.req.Host
++	if v.hostReady && v.hostSnap == h {
++		return
++	}
++	v.hostSnap = h
++	v.hostReady = true
++	host, port, err := net.SplitHostPort(h)
++	if err != nil {
++		v.host = h
++		v.port = ""
++		return
++	}
++	v.host = host
++	v.port = port
++}
++
++func (v *httpVars) requestURI() string {
++	u := v.req.URL
++	if v.uriOK && v.uriPath == u.Path && v.uriQuery == u.RawQuery && v.uriOpaque == u.Opaque && v.uriForce == u.ForceQuery {
++		return v.uri
++	}
++	v.uri = u.RequestURI()
++	v.uriPath = u.Path
++	v.uriQuery = u.RawQuery
++	v.uriOpaque = u.Opaque
++	v.uriForce = u.ForceQuery
++	v.uriOK = true
++	return v.uri
++}
++
++func (v *httpVars) queryParam(name string) (string, bool) {
++	u := v.req.URL
++	if u == nil {
++		return "", false
++	}
++	raw := u.RawQuery
++	if raw == "" {
++		return "", false
++	}
++	// Query strings without percent-encoding, '+', or ';' match
++	// url.ParseQuery with no allocations: values are raw substrings.
++	// Several placeholders often read the same query, so the scan that
++	// decides "simple" is done once per distinct RawQuery.
++	if !v.qSeen || v.qraw != raw {
++		v.qraw = raw
++		v.qSeen = true
++		v.qSimple = queryIsSimple(raw)
++		v.qOK = false
++	}
++	if v.qSimple {
++		return queryScan(raw, name)
++	}
++	if !v.qOK {
++		v.qcache = u.Query()
++		v.qOK = true
++	}
++	vals, ok := v.qcache[name]
++	if !ok {
++		return "", false
++	}
++	if len(vals) == 1 {
++		return vals[0], true
++	}
++	return strings.Join(vals, ","), true
++}
++
++func (v *httpVars) AppendLookup(dst []byte, key string) ([]byte, bool) {
++	const reqPfx = "http.request."
++	if len(key) > len(reqPfx) && strings.HasPrefix(key, reqPfx) {
++		switch key[len(reqPfx):] {
++		case "method":
++			if v.req == nil {
++				return dst, false
++			}
++			if v.req.Method != "" {
++				dst = append(dst, v.req.Method...)
++			}
++			return dst, true
++		case "uri":
++			if v.req == nil || v.req.URL == nil {
++				return dst, false
++			}
++			return v.appendRequestURI(dst), true
++		case "uri.path":
++			if v.req == nil {
++				return dst, false
++			}
++			dst = append(dst, v.req.URL.Path...)
++			return dst, true
++		case "uri.query":
++			if v.req == nil {
++				return dst, false
++			}
++			if v.req.URL.RawQuery != "" {
++				dst = append(dst, v.req.URL.RawQuery...)
++			}
++			return dst, true
++		case "host":
++			if v.req == nil {
++				return dst, false
++			}
++			v.ensureHost()
++			if v.host != "" {
++				dst = append(dst, v.host...)
++			}
++			return dst, true
++		case "hostport":
++			if v.req == nil {
++				return dst, false
++			}
++			if v.req.Host != "" {
++				dst = append(dst, v.req.Host...)
++			}
++			return dst, true
++		case "port":
++			if v.req == nil {
++				return dst, false
++			}
++			v.ensureHost()
++			if v.port != "" {
++				dst = append(dst, v.port...)
++			}
++			return dst, true
++		case "scheme":
++			if v.req == nil {
++				return dst, false
++			}
++			if v.req.TLS != nil {
++				dst = append(dst, "https"...)
++			} else {
++				dst = append(dst, "http"...)
++			}
++			return dst, true
++		}
++	}
++	val, ok := v.Lookup(key)
++	if !ok {
++		return dst, false
++	}
++	if val != "" {
++		dst = append(dst, val...)
++	}
++	return dst, true
++}
++
++// appendRequestURI matches net/url.URL.RequestURI without building an
++// intermediate string when the path needs no extra escaping.
++func (v *httpVars) appendRequestURI(dst []byte) []byte {
++	u := v.req.URL
++	if u.Opaque != "" {
++		if strings.HasPrefix(u.Opaque, "//") {
++			dst = append(dst, u.Scheme...)
++			dst = append(dst, ':')
++		}
++		dst = append(dst, u.Opaque...)
++	} else {
++		p := u.Path
++		if p == "" {
++			p = "/"
++		} else if u.RawPath != "" || pathNeedsEscape(p) {
++			// EscapedPath honors RawPath and percent-encodes bytes
++			// that cannot appear raw. Clean paths skip that scan.
++			p = u.EscapedPath()
++			if p == "" {
++				p = "/"
++			}
++		}
++		dst = append(dst, p...)
++	}
++	if u.ForceQuery || u.RawQuery != "" {
++		dst = append(dst, '?')
++		dst = append(dst, u.RawQuery...)
++	}
++	return dst
++}
++
++// pathNeedsEscape reports whether URL.Path must be passed through
++// EscapedPath for encodePath. Unreserved bytes and the reserved bytes
++// that package net/url leaves raw in a path do not need it.
++func pathNeedsEscape(s string) bool {
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
++			continue
++		}
++		switch c {
++		case '-', '_', '.', '~', '$', '&', '+', ',', '/', ':', ';', '=', '@':
++			continue
++		default:
++			return true
++		}
++	}
++	return false
++}
++
++// queryIsSimple reports whether raw can be split on '&' and '=' without
++// decoding. Go's ParseQuery also splits on ';' and turns '+' / %XX into
++// decoded text, so those go through the standard parser.
++func queryIsSimple(raw string) bool {
++	for i := 0; i < len(raw); i++ {
++		switch raw[i] {
++		case '%', '+', ';':
++			return false
++		}
++	}
++	return true
++}
++
++// queryScan returns the comma-joined values of name. Empty segments and
++// empty keys are ignored, matching net/url.ParseQuery.
++func queryScan(raw, name string) (string, bool) {
++	if name == "" {
++		return "", false
++	}
++	first := ""
++	found := false
++	var extra []string
++	for raw != "" {
++		pair := raw
++		if i := strings.IndexByte(raw, '&'); i >= 0 {
++			pair, raw = raw[:i], raw[i+1:]
++		} else {
++			raw = ""
++		}
++		if pair == "" {
++			continue
++		}
++		key, value := pair, ""
++		if i := strings.IndexByte(pair, '='); i >= 0 {
++			key, value = pair[:i], pair[i+1:]
++		}
++		if key == "" || key != name {
++			continue
++		}
++		if !found {
++			first = value
++			found = true
++			continue
++		}
++		extra = append(extra, value)
++	}
++	if !found {
++		return "", false
++	}
++	if len(extra) == 0 {
++		return first, true
++	}
++	all := make([]string, 1+len(extra))
++	all[0] = first
++	copy(all[1:], extra)
++	return strings.Join(all, ","), true
++}
++
++func (v *httpVars) cookie(name string) (string, bool) {
++	// Fast path for the usual single Cookie header without quotes.
++	if c, ok := cookieFast(v.req.Header, name); ok {
++		return c, true
++	}
++	// cookieFast reports ok=false both for "not found" and "not the
++	// fast-path shape". Distinguish by re-checking only when the header
++	// looks complicated; a missing simple cookie stays missing.
++	if cookieFastApplies(v.req.Header) {
++		return "", false
++	}
++	key := cookieSnapshot(v.req.Header)
++	if !v.cookieOK || v.cookieKey != key {
++		cookies := v.req.Cookies()
++		if v.cookies == nil {
++			v.cookies = make(map[string]string, len(cookies))
++		} else {
++			for k := range v.cookies {
++				delete(v.cookies, k)
++			}
++		}
++		for _, c := range cookies {
++			v.cookies[c.Name] = c.Value // last duplicate wins
++		}
++		v.cookieKey = key
++		v.cookieOK = true
++	}
++	val, ok := v.cookies[name]
++	return val, ok
++}
++
++// headerJoined returns the comma-joined values of a request or response
++// header. The placeholder key is the lower-cased canonical header name;
++// any uppercase letter means the placeholder does not match.
++func headerJoined(h http.Header, field string) (string, bool) {
++	if field == "" || h == nil {
++		return "", false
++	}
++	var vals []string
++	var ok bool
++	// Names the parser stores as string constants. The map then compares
++	// pointers and skips memequal. A length miss falls through.
++	if canon, hit := commonHeaderCanon(field); hit {
++		vals, ok = h[canon]
++	} else {
++		for i := 0; i < len(field); i++ {
++			c := field[i]
++			if c >= 'A' && c <= 'Z' {
++				return "", false
++			}
++		}
++		vals, ok = canonicalHeader(h, field)
++	}
++	if !ok {
++		return "", false
++	}
++	if len(vals) == 1 {
++		return vals[0], true
++	}
++	return strings.Join(vals, ","), true
++}
++
++// commonHeaderCanon is the canonical MIME form of a lower-case placeholder
++// field when that form is a string constant the request parser also uses
++// as the map key. ok is false for every other name, including those with
++// an uppercase letter.
++func commonHeaderCanon(field string) (string, bool) {
++	switch len(field) {
++	case 6:
++		if field == "accept" {
++			return "Accept", true
++		}
++		if field == "cookie" {
++			return "Cookie", true
++		}
++	case 7:
++		if field == "referer" {
++			return "Referer", true
++		}
++		if field == "upgrade" {
++			return "Upgrade", true
++		}
++	case 10:
++		if field == "user-agent" {
++			return "User-Agent", true
++		}
++		if field == "connection" {
++			return "Connection", true
++		}
++	case 12:
++		if field == "content-type" {
++			return "Content-Type", true
++		}
++		if field == "x-request-id" {
++			return "X-Request-Id", true
++		}
++	case 13:
++		if field == "authorization" {
++			return "Authorization", true
++		}
++		if field == "cache-control" {
++			return "Cache-Control", true
++		}
++	case 14:
++		if field == "content-length" {
++			return "Content-Length", true
++		}
++	case 15:
++		if field == "accept-encoding" {
++			return "Accept-Encoding", true
++		}
++		if field == "accept-language" {
++			return "Accept-Language", true
++		}
++	case 16:
++		if field == "content-encoding" {
++			return "Content-Encoding", true
++		}
++	case 17:
++		if field == "transfer-encoding" {
++			return "Transfer-Encoding", true
++		}
++	}
++	return "", false
++}
++
++// canonicalHeader looks up field (already known to be lower-case) in h
++// using its canonical MIME form, without allocating for short names.
++func canonicalHeader(h http.Header, field string) ([]string, bool) {
++	if len(field) > 96 {
++		canon := textproto.CanonicalMIMEHeaderKey(field)
++		vals, ok := h[canon]
++		return vals, ok
++	}
++	// Reject bytes that CanonicalMIMEHeaderKey would not case-map
++	// the usual way, and fall back for those.
++	for i := 0; i < len(field); i++ {
++		c := field[i]
++		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
++			c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
++			c == '*' || c == '+' || c == '.' || c == '^' || c == '`' || c == '|' || c == '~') {
++			canon := textproto.CanonicalMIMEHeaderKey(field)
++			vals, ok := h[canon]
++			return vals, ok
++		}
++	}
++	var buf [96]byte
++	upper := true
++	for i := 0; i < len(field); i++ {
++		c := field[i]
++		if upper && c >= 'a' && c <= 'z' {
++			c -= 'a' - 'A'
++		}
++		buf[i] = c
++		upper = c == '-'
++	}
++	// The compiler elides the allocation of string(buf) used as a map key.
++	vals, ok := h[string(buf[:len(field)])]
++	return vals, ok
++}
++
++// nthSeg returns the idx'th segment of s split on sep (0-based).
++// An empty segment is a real value (ok true).
++func nthSeg(s string, sep byte, idx int) (string, bool) {
++	if idx < 0 {
++		return "", false
++	}
++	n := 0
++	start := 0
++	for i := 0; i <= len(s); i++ {
++		if i == len(s) || s[i] == sep {
++			if n == idx {
++				return s[start:i], true
++			}
++			n++
++			start = i + 1
++		}
++	}
++	return "", false
++}
++
++// hostLabel returns the label idx positions from the right.
++func hostLabel(host string, idxFromRight int) (string, bool) {
++	if idxFromRight < 0 || host == "" && idxFromRight > 0 {
++		return "", false
++	}
++	nsep := 0
++	for i := 0; i < len(host); i++ {
++		if host[i] == '.' {
++			nsep++
++		}
++	}
++	left := nsep - idxFromRight
++	if left < 0 {
++		return "", false
++	}
++	return nthSeg(host, '.', left)
++}
++
++// parseIdx parses a non-negative decimal index with no leading zeros
++// (except the number 0 itself) and no sign.
++func parseIdx(s string) (int, bool) {
++	if s == "" || (len(s) > 1 && s[0] == '0') {
++		return 0, false
++	}
++	n := 0
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c < '0' || c > '9' {
++			return 0, false
++		}
++		if n > (int(^uint(0)>>1))/10 {
++			return 0, false
++		}
++		n = n*10 + int(c-'0')
++	}
++	return n, true
++}
++
++// cookieFastApplies reports whether every Cookie header line is simple
++// enough for cookieFast (no quotes). A missing Cookie header counts as
++// simple: the cookie is absent.
++func cookieFastApplies(h http.Header) bool {
++	lines := h["Cookie"]
++	for _, line := range lines {
++		if strings.IndexByte(line, '"') >= 0 {
++			return false
++		}
++	}
++	return true
++}
++
++// cookieFast returns the last cookie named name. The second result is
++// false when the cookie is absent OR the header is not a simple shape
++// (caller checks cookieFastApplies).
++func cookieFast(h http.Header, name string) (string, bool) {
++	if name == "" {
++		return "", false
++	}
++	lines := h["Cookie"]
++	if len(lines) == 0 {
++		return "", false
++	}
++	var val string
++	found := false
++	for _, line := range lines {
++		if strings.IndexByte(line, '"') >= 0 {
++			return "", false
++		}
++		for len(line) > 0 {
++			var part string
++			if i := strings.IndexByte(line, ';'); i >= 0 {
++				part = line[:i]
++				line = line[i+1:]
++			} else {
++				part = line
++				line = ""
++			}
++			part = trimASCII(part)
++			if part == "" {
++				continue
++			}
++			eq := strings.IndexByte(part, '=')
++			var n, raw string
++			if eq >= 0 {
++				n = part[:eq]
++				raw = part[eq+1:]
++			} else {
++				n = part
++			}
++			if n != name {
++				continue
++			}
++			if !validCookieName(n) {
++				continue
++			}
++			cv, ok := parseSimpleCookieValue(raw)
++			if !ok {
++				continue
++			}
++			val = cv
++			found = true
++		}
++	}
++	return val, found
++}
++
++func cookieSnapshot(h http.Header) string {
++	lines := h["Cookie"]
++	if len(lines) == 0 {
++		return ""
++	}
++	if len(lines) == 1 {
++		return lines[0]
++	}
++	return strings.Join(lines, "\n")
++}
++
++func trimASCII(s string) string {
++	for len(s) > 0 {
++		c := s[0]
++		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
++			break
++		}
++		s = s[1:]
++	}
++	for len(s) > 0 {
++		c := s[len(s)-1]
++		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
++			break
++		}
++		s = s[:len(s)-1]
++	}
++	return s
++}
++
++func validCookieName(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c >= 127 || !isCookieToken(c) {
++			return false
++		}
++	}
++	return true
++}
++
++func isCookieToken(c byte) bool {
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
++		c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
++		c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
++}
++
++func parseSimpleCookieValue(raw string) (string, bool) {
++	for i := 0; i < len(raw); i++ {
++		b := raw[i]
++		if !(0x20 <= b && b < 0x7f && b != '"' && b != ';' && b != '\\') {
++			return "", false
++		}
++	}
++	return raw, true
+ }
+diff --git a/modules/caddyhttp/routes.go b/modules/caddyhttp/routes.go
+index b0672b1..b632f70 100644
+--- a/modules/caddyhttp/routes.go
++++ b/modules/caddyhttp/routes.go
+@@ -113,7 +113,7 @@ func (routes RouteList) BuildCompositeRoute(req *http.Request) Handler {
+ 	}
+ 
+ 	var mid []Middleware
+-	groups := make(map[string]struct{})
++	var groups map[string]struct{}
+ 
+ 	for _, route := range routes {
+ 		// route must match at least one of the matcher sets
+@@ -124,6 +124,9 @@ func (routes RouteList) BuildCompositeRoute(req *http.Request) Handler {
+ 		// if route is part of a group, ensure only the
+ 		// first matching route in the group is applied
+ 		if route.Group != "" {
++			if groups == nil {
++				groups = make(map[string]struct{})
++			}
+ 			_, ok := groups[route.Group]
+ 			if ok {
+ 				// this group has already been satisfied
+diff --git a/modules/caddyhttp/server.go b/modules/caddyhttp/server.go
+index d79d8d3..f1ba8c0 100644
+--- a/modules/caddyhttp/server.go
++++ b/modules/caddyhttp/server.go
+@@ -20,8 +20,11 @@ import (
+ 	"log"
+ 	"net"
+ 	"net/http"
++	"reflect"
+ 	"strconv"
+ 	"strings"
++	"sync"
++	"unsafe"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ 	"github.com/caddyserver/caddy/v2/modules/caddytls"
+@@ -43,11 +46,22 @@ type Server struct {
+ 	StrictSNIHost     bool                        `json:"strict_sni_host,omitempty"` // TODO: see if we can turn this on by default when clientauth is configured
+ 
+ 	tlsApp *caddytls.TLS
++
++	// fast is the handler chain compiled once for routes that do not
++	// depend on the request (no matchers, no groups). fastOnce guards
++	// initialization, which happens on the first request so routes
++	// added during Start (automatic HTTPS) are included.
++	fastOnce sync.Once
++	fast     Handler
++	fastOK   bool
+ }
+ 
+ // ServeHTTP is the entry point for all HTTP requests.
+ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+-	w.Header().Set("Server", "Caddy")
++	// Assign the canonical "Server" value directly. Set would allocate a
++	// fresh one-element slice on every request. The backing array has
++	// cap==len, so Header.Add appends into a new array.
++	w.Header()["Server"] = serverCaddyHeader
+ 
+ 	if s.tlsApp.HandleHTTPChallenge(w, r) {
+ 		return
+@@ -55,17 +69,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// set up the context for the request
+ 	repl := caddy.NewReplacer()
+-	ctx := context.WithValue(r.Context(), caddy.ReplacerCtxKey, repl)
+-	ctx = context.WithValue(ctx, ServerCtxKey, s)
+-	ctx = context.WithValue(ctx, TableCtxKey, make(map[string]interface{})) // TODO: Implement this
+-	r = r.WithContext(ctx)
++	defer caddy.ReleaseReplacer(repl)
++
++	// One context value instead of three WithValue layers, and a shallow
++	// request copy that does not clone the URL (WithContext does, only to
++	// isolate later URL mutations from the server's copy). Method, body
++	// and content length stay on the copy so rewrites do not leak back
++	// into net/http's view of the original request.
++	tbl := tablePool.Get().(map[string]interface{})
++	defer releaseTable(tbl)
++	hc := &httpContext{
++		Context: r.Context(),
++		repl:    repl,
++		server:  s,
++		table:   tbl,
++	}
++	r2 := reqPool.Get().(*http.Request)
++	*r2 = *r
++	setReqContext(r2, hc)
++	defer releaseReq(r2)
++	r = r2
+ 
+ 	// once the pointer to the request won't change
+ 	// anymore, finish setting up the replacer
+ 	addHTTPVarsToReplacer(repl, r, w)
+ 
+ 	// build and execute the main handler chain
+-	err := s.executeCompositeRoute(w, r, s.Routes)
++	var err error
++	if h := s.preparedHandler(); h != nil {
++		err = s.executePrepared(h, w, r)
++	} else {
++		err = s.executeCompositeRoute(w, r, s.Routes)
++	}
+ 	if err != nil {
+ 		// add the raw error value to the request context
+ 		// so it can be accessed by error handlers
+@@ -100,6 +135,49 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
++// preparedHandler returns a handler chain compiled once when every route
++// is request-independent. It returns nil if any route has a matcher or a
++// group, in which case the chain must be built per request.
++func (s *Server) preparedHandler() Handler {
++	s.fastOnce.Do(func() {
++		if len(s.Routes) == 0 {
++			return
++		}
++		for i := range s.Routes {
++			if len(s.Routes[i].matcherSets) > 0 || s.Routes[i].Group != "" {
++				return
++			}
++		}
++		s.fast = s.wrapPrimaryRoute(s.Routes.BuildCompositeRoute(nil))
++		s.fastOK = true
++	})
++	if !s.fastOK {
++		return nil
++	}
++	return s.fast
++}
++
++// executePrepared runs a precompiled handler, honoring rehandle the same
++// way executeCompositeRoute does. Re-running is correct because the chain
++// does not depend on request matchers.
++func (s *Server) executePrepared(h Handler, w http.ResponseWriter, r *http.Request) error {
++	maxRehandles := 0
++	if s.MaxRehandles != nil {
++		maxRehandles = *s.MaxRehandles
++	}
++	var err error
++	for i := -1; i <= maxRehandles; i++ {
++		err = h.ServeHTTP(w, r)
++		if err != ErrRehandle {
++			break
++		}
++		if i >= maxRehandles-1 {
++			return fmt.Errorf("too many rehandles")
++		}
++	}
++	return err
++}
++
+ // executeCompositeRoute compiles a composite route from routeList and executes
+ // it using w and r. This function handles the sentinel ErrRehandle error value,
+ // which reprocesses requests through the stack again. Any error value returned
+@@ -228,3 +306,67 @@ const (
+ 	// For the request's variable table (TODO: implement this)
+ 	TableCtxKey caddy.CtxKey = "table"
+ )
++
++// serverCaddyHeader is the static Server response header.
++var serverCaddyHeader = []string{"Caddy"}
++
++// httpContext carries the per-request values previously stored with
++// three context.WithValue calls. Value serves those keys; everything
++// else is delegated to the parent so cancellation still works.
++type httpContext struct {
++	context.Context
++	repl   caddy.Replacer
++	server *Server
++	table  map[string]interface{}
++}
++
++func (c *httpContext) Value(key interface{}) interface{} {
++	if ck, ok := key.(caddy.CtxKey); ok {
++		switch ck {
++		case caddy.ReplacerCtxKey:
++			return c.repl
++		case ServerCtxKey:
++			return c.server
++		case TableCtxKey:
++			return c.table
++		}
++	}
++	return c.Context.Value(key)
++}
++
++var tablePool = sync.Pool{New: func() interface{} {
++	return make(map[string]interface{})
++}}
++
++func releaseTable(tbl map[string]interface{}) {
++	for k := range tbl {
++		delete(tbl, k)
++	}
++	tablePool.Put(tbl)
++}
++
++var reqPool = sync.Pool{New: func() interface{} {
++	return new(http.Request)
++}}
++
++func releaseReq(r *http.Request) {
++	*r = http.Request{}
++	reqPool.Put(r)
++}
++
++// reqCtxOffset is the offset of the unexported Request.ctx field.
++// WithContext also clones the URL; setting the field on a shallow copy
++// avoids that allocation. The offset is computed once so a stdlib change
++// fails at init instead of silently corrupting memory.
++var reqCtxOffset = func() uintptr {
++	var req http.Request
++	f := reflect.ValueOf(&req).Elem().FieldByName("ctx")
++	if !f.IsValid() {
++		panic("net/http.Request has no ctx field")
++	}
++	return f.UnsafeAddr() - uintptr(unsafe.Pointer(&req))
++}()
++
++func setReqContext(r *http.Request, ctx context.Context) {
++	*(*context.Context)(unsafe.Pointer(uintptr(unsafe.Pointer(r)) + reqCtxOffset)) = ctx
++}
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..4d13fb6 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,9 +15,10 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
+ 	"net/http"
+ 	"strconv"
++	"strings"
++	"sync"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+@@ -35,6 +36,58 @@ type StaticResponse struct {
+ 	Headers    http.Header `json:"headers"`
+ 	Body       string      `json:"body"`
+ 	Close      bool        `json:"close"`
++
++	// Precompiled forms of the fields above. Filled in by Provision;
++	// zero when the handler was built in code and not provisioned.
++	ready      bool
++	codeStatic bool
++	codeVal    int
++	hdrs       []compiledHeader
++	bodyTpl    phTpl
++}
++
++func (s *StaticResponse) Provision(_ caddy.Context) error {
++	codeStr := s.StatusCode.String()
++	if codeStr == "" {
++		s.codeStatic = true
++		s.codeVal = http.StatusOK
++	} else if strings.IndexByte(codeStr, '{') < 0 {
++		if n, err := strconv.Atoi(codeStr); err == nil {
++			s.codeStatic = true
++			s.codeVal = n
++		}
++	}
++
++	if len(s.Headers) > 0 {
++		s.hdrs = make([]compiledHeader, 0, len(s.Headers))
++		for field, vals := range s.Headers {
++			ch := compiledHeader{
++				field: parsePhTpl(field),
++				vals:  make([]phTpl, len(vals)),
++				orig:  vals,
++			}
++			plainVals := true
++			for i, v := range vals {
++				ch.vals[i] = parsePhTpl(v)
++				if c, ok := compileCoded(v); ok {
++					ch.vals[i].coded = c
++					ch.vals[i].codedOK = true
++				}
++				if !ch.vals[i].plain {
++					plainVals = false
++				}
++			}
++			ch.allPlain = ch.field.plain && plainVals
++			s.hdrs = append(s.hdrs, ch)
++		}
++	}
++	s.bodyTpl = parsePhTpl(s.Body)
++	if c, ok := compileCoded(s.Body); ok {
++		s.bodyTpl.coded = c
++		s.bodyTpl.codedOK = true
++	}
++	s.ready = true
++	return nil
+ }
+ 
+ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Handler) error {
+@@ -43,6 +96,82 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 	// close the connection after responding
+ 	r.Close = s.Close
+ 
++	if s.ready {
++		return s.serveReady(w, repl)
++	}
++	return s.serveSlow(w, repl)
++}
++
++func (s StaticResponse) serveReady(w http.ResponseWriter, repl caddy.Replacer) error {
++	get := getterOf(repl)
++	hv := httpVarsOf(repl)
++	hdr := w.Header()
++	fw, _ := w.(*fastRW)
++	var scratch []byte
++	for i := range s.hdrs {
++		ch := &s.hdrs[i]
++		if ch.allPlain {
++			hdr[ch.field.raw] = ch.orig
++			continue
++		}
++		field := ch.field.raw
++		if !ch.field.plain {
++			field, scratch = renderTpl(&ch.field, get, repl, hv, scratch)
++		}
++		var newVals []string
++		if fw != nil {
++			newVals = fw.HeaderVals(len(ch.vals))
++		} else {
++			newVals = headerValBuf(w, len(ch.vals))
++		}
++		for j := range ch.vals {
++			newVals[j], scratch = renderTpl(&ch.vals[j], get, repl, hv, scratch)
++		}
++		hdr[field] = newVals
++	}
++
++	// do not allow Go to sniff the content-type
++	if ct := hdr["Content-Type"]; len(ct) == 0 || ct[0] == "" {
++		hdr["Content-Type"] = nil
++	}
++
++	statusCode := http.StatusOK
++	if s.codeStatic {
++		statusCode = s.codeVal
++	} else if codeStr := s.StatusCode.String(); codeStr != "" {
++		replaced := repl.ReplaceAll(codeStr, "")
++		intVal, err := strconv.Atoi(replaced)
++		if err != nil {
++			return Error(http.StatusInternalServerError, err)
++		}
++		statusCode = intVal
++	}
++
++	w.WriteHeader(statusCode)
++
++	if s.Body != "" {
++		// Append into the server's body buffer when the writer offers
++		// one. Otherwise Write copies, and a pool buffer copies again.
++		if fw != nil {
++			fw.body = renderBody(fw.body, &s.bodyTpl, s.Body, get, repl, hv)
++			return nil
++		}
++		if s.bodyTpl.plain {
++			_, _ = w.Write([]byte(s.Body))
++			return nil
++		}
++		bp := bodyBufPool.Get().(*[]byte)
++		buf := renderBody((*bp)[:0], &s.bodyTpl, s.Body, get, repl, hv)
++		_, _ = w.Write(buf)
++		if cap(buf) <= 64<<10 {
++			*bp = buf[:0]
++			bodyBufPool.Put(bp)
++		}
++	}
++	return nil
++}
++
++func (s StaticResponse) serveSlow(w http.ResponseWriter, repl caddy.Replacer) error {
+ 	// set all headers
+ 	for field, vals := range s.Headers {
+ 		field = repl.ReplaceAll(field, "")
+@@ -68,16 +197,392 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 		statusCode = intVal
+ 	}
+ 
+-	// write headers
+ 	w.WriteHeader(statusCode)
+ 
+-	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		_, _ = ioWriteString(w, repl.ReplaceAll(s.Body, ""))
++	}
++	return nil
++}
++
++// compiledHeader is one response header after placeholder parsing.
++type compiledHeader struct {
++	field    phTpl
++	vals     []phTpl
++	orig     []string
++	allPlain bool
++}
++
++// phTpl is a string split into literal pieces and placeholder keys.
++// plain is set when there are no placeholders (and no unclosed '{').
++// ambiguous is set when braces nest or are unclosed; callers then
++// fall back to Replacer.ReplaceAll so the scan semantics match.
++type phTpl struct {
++	raw       string
++	segs      []phSeg
++	plain     bool
++	ambiguous bool
++
++	// coded is a direct placeholder plan. It is valid only when the
++	// replacer has no static values and its only lookup is httpVars
++	// (see httpVarsOf). Otherwise AppendReplace is used.
++	coded   []codedSeg
++	codedOK bool
++}
++
++// codedSeg is one literal or one http.request placeholder.
++// op 0 is a literal in lit. Otherwise key is the placeholder name
++// without braces and arg is the header, cookie, or query tail.
++type codedSeg struct {
++	lit string
++	key string
++	arg string
++	op  byte
++}
++
++type phSeg struct {
++	lit string
++	key string
++}
++
++func parsePhTpl(s string) phTpl {
++	t := phTpl{raw: s}
++	if strings.IndexByte(s, '{') < 0 {
++		t.plain = true
++		return t
+ 	}
++	var segs []phSeg
++	i := 0
++	for i < len(s) {
++		rel := strings.IndexByte(s[i:], '{')
++		if rel < 0 {
++			segs = append(segs, phSeg{lit: s[i:]})
++			break
++		}
++		open := i + rel
++		if open+1 >= len(s) {
++			t.ambiguous = true
++			return t
++		}
++		relC := strings.IndexByte(s[open+1:], '}')
++		if relC < 0 {
++			t.ambiguous = true
++			return t
++		}
++		key := s[open+1 : open+1+relC]
++		if strings.IndexByte(key, '{') >= 0 {
++			t.ambiguous = true
++			return t
++		}
++		if open > i {
++			segs = append(segs, phSeg{lit: s[i:open]})
++		}
++		segs = append(segs, phSeg{key: key})
++		i = open + 1 + relC + 1
++	}
++	t.segs = segs
++	return t
++}
++
++type varGetter interface {
++	Get(string) (string, bool)
++}
+ 
++// headerValBuf is the value slice for one dynamic response header.
++// The fast server hands back a slice from a per-request arena so the
++// steady state does not allocate. Other writers still get a fresh slice.
++func headerValBuf(w http.ResponseWriter, n int) []string {
++	if n == 0 {
++		return zeroHeaderVals
++	}
++	if a, ok := w.(interface{ HeaderVals(int) []string }); ok {
++		return a.HeaderVals(n)
++	}
++	return make([]string, n)
++}
++
++func renderBody(dst []byte, t *phTpl, raw string, get varGetter, repl caddy.Replacer, hv *httpVars) []byte {
++	if t.plain {
++		return append(dst, raw...)
++	}
++	if t.codedOK && hv != nil {
++		return appendCoded(dst, t.coded, hv)
++	}
++	if ar, ok := repl.(interface {
++		AppendReplace([]byte, string, string) []byte
++	}); ok {
++		return ar.AppendReplace(dst, raw, "")
++	}
++	return appendTpl(dst, t, get, repl)
++}
++
++func getterOf(repl caddy.Replacer) varGetter {
++	if g, ok := repl.(varGetter); ok {
++		return g
++	}
+ 	return nil
+ }
+ 
+-// Interface guard
+-var _ MiddlewareHandler = (*StaticResponse)(nil)
++func renderTpl(t *phTpl, get varGetter, repl caddy.Replacer, hv *httpVars, scratch []byte) (string, []byte) {
++	if t.plain {
++		return t.raw, scratch
++	}
++	// One coded placeholder is the original string, so the header map does
++	// not copy it. A miss keeps the placeholder text.
++	if t.codedOK && hv != nil && len(t.coded) == 1 && t.coded[0].op != 0 {
++		if s, ok := hv.codedString(&t.coded[0]); ok {
++			return s, scratch
++		}
++		return t.raw, scratch
++	}
++	if t.codedOK && hv != nil {
++		scratch = appendCoded(scratch[:0], t.coded, hv)
++		return string(scratch), scratch
++	}
++	// A single placeholder is returned as the original string so the header
++	// map does not copy it.
++	if get != nil && !t.ambiguous && len(t.segs) == 1 && t.segs[0].key != "" {
++		if val, ok := get.Get(t.segs[0].key); ok {
++			return val, scratch
++		}
++		return t.raw, scratch
++	}
++	if ar, ok := repl.(interface {
++		AppendReplace([]byte, string, string) []byte
++	}); ok {
++		scratch = ar.AppendReplace(scratch[:0], t.raw, "")
++		return string(scratch), scratch
++	}
++	if t.ambiguous || get == nil {
++		return repl.ReplaceAll(t.raw, ""), scratch
++	}
++	scratch = appendTpl(scratch[:0], t, get, repl)
++	return string(scratch), scratch
++}
++
++func appendTpl(dst []byte, t *phTpl, get varGetter, repl caddy.Replacer) []byte {
++	if t.plain {
++		return append(dst, t.raw...)
++	}
++	if t.ambiguous || get == nil {
++		return append(dst, repl.ReplaceAll(t.raw, "")...)
++	}
++	for i := range t.segs {
++		s := &t.segs[i]
++		if s.key == "" {
++			dst = append(dst, s.lit...)
++			continue
++		}
++		if v, ok := get.Get(s.key); ok {
++			dst = append(dst, v...)
++			continue
++		}
++		dst = append(dst, '{')
++		dst = append(dst, s.key...)
++		dst = append(dst, '}')
++	}
++	return dst
++}
++
++func ioWriteString(w http.ResponseWriter, s string) (int, error) {
++	return w.Write([]byte(s))
++}
++
++var bodyBufPool = sync.Pool{New: func() interface{} {
++	b := make([]byte, 0, 1024)
++	return &b
++}}
++
++const (
++	opURI byte = 1 + iota
++	opMethod
++	opPath
++	opHost
++	opHeader
++	opQuery
++	opCookie
++)
++
++const (
++	ckOp = iota
++	ckResume
++	ckNo
++)
++
++// compileCoded splits s the way AppendReplace does when a key is not a
++// placeholder, but only for the http.request keys codedString understands.
++// ok is false when s contains some other real placeholder; the caller
++// must keep using AppendReplace.
++func compileCoded(s string) ([]codedSeg, bool) {
++	if strings.IndexByte(s, '{') < 0 {
++		return nil, false
++	}
++	var segs []codedSeg
++	addLit := func(lit string) {
++		if lit == "" {
++			return
++		}
++		if n := len(segs); n > 0 && segs[n-1].op == 0 {
++			segs[n-1].lit += lit
++			return
++		}
++		segs = append(segs, codedSeg{lit: lit})
++	}
++	i := 0
++	for i < len(s) {
++		rel := strings.IndexByte(s[i:], '{')
++		if rel < 0 {
++			addLit(s[i:])
++			break
++		}
++		open := i + rel
++		if open > i {
++			addLit(s[i:open])
++		}
++		if open+1 >= len(s) {
++			addLit(s[open:])
++			break
++		}
++		relC := strings.IndexByte(s[open+1:], '}')
++		if relC < 0 {
++			addLit(s[open:])
++			break
++		}
++		key := s[open+1 : open+1+relC]
++		op, arg, how := classifyCoded(key)
++		if how == ckNo {
++			return nil, false
++		}
++		if how == ckResume {
++			addLit("{")
++			i = open + 1
++			continue
++		}
++		segs = append(segs, codedSeg{key: key, arg: arg, op: op})
++		i = open + 1 + relC + 1
++	}
++	return segs, true
++}
++
++func classifyCoded(key string) (op byte, arg string, how int) {
++	const pfx = "http.request."
++	if strings.HasPrefix(key, pfx) {
++		rest := key[len(pfx):]
++		switch rest {
++		case "method":
++			return opMethod, "", ckOp
++		case "uri":
++			return opURI, "", ckOp
++		case "uri.path":
++			return opPath, "", ckOp
++		case "host":
++			return opHost, "", ckOp
++		}
++		if strings.HasPrefix(rest, "header.") {
++			return opHeader, rest[len("header."):], ckOp
++		}
++		if strings.HasPrefix(rest, "cookie.") {
++			return opCookie, rest[len("cookie."):], ckOp
++		}
++		if strings.HasPrefix(rest, "uri.query.") {
++			return opQuery, rest[len("uri.query."):], ckOp
++		}
++		return 0, "", ckNo
++	}
++	if strings.HasPrefix(key, "http.") || strings.HasPrefix(key, "system.") || strings.HasPrefix(key, "env.") {
++		return 0, "", ckNo
++	}
++	return 0, "", ckResume
++}
++
++// httpVarsOf returns the request variables when they are the replacer's
++// only lookup and no static Set values can shadow them. Otherwise the
++// coded plan would disagree with AppendReplace.
++func httpVarsOf(repl caddy.Replacer) *httpVars {
++	type only interface {
++		OnlyLookup() caddy.ReplacementLookup
++	}
++	o, ok := repl.(only)
++	if !ok || o == nil {
++		return nil
++	}
++	l := o.OnlyLookup()
++	if l == nil {
++		return nil
++	}
++	v, _ := l.(*httpVars)
++	return v
++}
++
++func appendCoded(dst []byte, segs []codedSeg, v *httpVars) []byte {
++	for i := range segs {
++		c := &segs[i]
++		if c.op == 0 {
++			dst = append(dst, c.lit...)
++			continue
++		}
++		if c.op == opURI {
++			if v.req == nil || v.req.URL == nil {
++				dst = appendPlaceholder(dst, c.key)
++				continue
++			}
++			dst = v.appendRequestURI(dst)
++			continue
++		}
++		s, ok := v.codedString(c)
++		if !ok {
++			dst = appendPlaceholder(dst, c.key)
++			continue
++		}
++		if s != "" {
++			dst = append(dst, s...)
++		}
++	}
++	return dst
++}
++
++func appendPlaceholder(dst []byte, key string) []byte {
++	dst = append(dst, '{')
++	dst = append(dst, key...)
++	dst = append(dst, '}')
++	return dst
++}
++
++//go:noinline
++func (v *httpVars) codedString(c *codedSeg) (string, bool) {
++	req := v.req
++	if req == nil {
++		return "", false
++	}
++	switch c.op {
++	case opMethod:
++		return req.Method, true
++	case opPath:
++		if req.URL == nil {
++			return "", false
++		}
++		return req.URL.Path, true
++	case opHost:
++		v.ensureHost()
++		return v.host, true
++	case opHeader:
++		return headerJoined(req.Header, c.arg)
++	case opQuery:
++		return v.queryParam(c.arg)
++	case opCookie:
++		return v.cookie(c.arg)
++	case opURI:
++		if req.URL == nil {
++			return "", false
++		}
++		return v.requestURI(), true
++	default:
++		return "", false
++	}
++}
++
++// Interface guards
++var (
++	_ MiddlewareHandler = (*StaticResponse)(nil)
++	_ caddy.Provisioner = (*StaticResponse)(nil)
++)
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..4960900 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -19,6 +19,7 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"sync"
+ )
+ 
+ // Replacer can replace values in strings.
+@@ -29,57 +30,344 @@ type Replacer interface {
+ 	ReplaceAll(input, empty string) string
+ }
+ 
++// ReplacementLookup resolves one placeholder key at a time.
++// ok is false when the key is not recognized. An empty value
++// with ok true is a known-but-empty value.
++type ReplacementLookup interface {
++	Lookup(key string) (val string, ok bool)
++}
++
+ // NewReplacer returns a new Replacer.
+ func NewReplacer() Replacer {
+-	rep := &replacer{
+-		static: make(map[string]string),
++	r := replacerPool.Get().(*replacer)
++	return r
++}
++
++// ReleaseReplacer returns a replacer created by NewReplacer to an
++// internal pool. The replacer and any lookups it owns must not be
++// used after ReleaseReplacer returns.
++func ReleaseReplacer(r Replacer) {
++	rep, ok := r.(*replacer)
++	if !ok || rep == nil {
++		return
++	}
++	for i := range rep.providers {
++		if rel := rep.providers[i].rel; rel != nil {
++			rel.Release()
++		}
++		rep.providers[i] = provider{}
+ 	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
+-		func() map[string]string { return rep.static },
++	rep.providers = rep.providers[:0]
++	if rep.static != nil {
++		for k := range rep.static {
++			delete(rep.static, k)
++		}
++	}
++	replacerPool.Put(rep)
++}
++
++// AddReplacementLookup registers a per-key lookup provider.
++// It is consulted after built-in defaults and static Set values,
++// and after any providers registered earlier.
++func AddReplacementLookup(r Replacer, l ReplacementLookup) {
++	var a ReplacementAppender
++	var rel LookupReleaser
++	if l != nil {
++		a, _ = l.(ReplacementAppender)
++		rel, _ = l.(LookupReleaser)
+ 	}
+-	return rep
++	addLookup(r, l, a, rel)
++}
++
++// LookupReleaser is an optional Release hook for a lookup provider.
++// ReleaseReplacer calls it when the replacer returns to the pool.
++type LookupReleaser interface {
++	Release()
++}
++
++// AddReplacementLookupFull registers a lookup whose optional append and
++// release hooks are already known. The concrete-to-interface conversions
++// happen at the call site, so the request path does not search the itab table.
++func AddReplacementLookupFull(r Replacer, l ReplacementLookup, a ReplacementAppender, rel LookupReleaser) {
++	addLookup(r, l, a, rel)
++}
++
++func addLookup(r Replacer, l ReplacementLookup, a ReplacementAppender, rel LookupReleaser) {
++	rep := r.(*replacer)
++	rep.providers = append(rep.providers, provider{lookup: l, append: a, rel: rel})
++}
++
++type provider struct {
++	lookup ReplacementLookup
++	mapper func() map[string]string
++	append ReplacementAppender
++	rel    LookupReleaser
+ }
+ 
+ type replacer struct {
+-	providers []ReplacementsFunc
++	providers []provider
+ 	static    map[string]string
+ }
+ 
++var replacerPool = sync.Pool{New: func() interface{} { return new(replacer) }}
++
+ // Map augments the map of replacements with those returned
+ // by the given replacements function. The function is only
+ // executed at replace-time.
+ func (r *replacer) Map(replacements func() map[string]string) {
+-	r.providers = append(r.providers, replacements)
++	r.providers = append(r.providers, provider{mapper: replacements})
+ }
+ 
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
++	if r.static == nil {
++		r.static = make(map[string]string)
++	}
+ 	r.static[variable] = value
+ }
+ 
+ // Delete removes a variable with a static value
+ // that was created using Set.
+ func (r *replacer) Delete(variable string) {
++	if r.static == nil {
++		return
++	}
+ 	delete(r.static, variable)
+ }
+ 
++// Get returns the value of key. ok is false if the key is not
++// recognized. A known empty value returns "", true.
++func (r *replacer) Get(key string) (string, bool) {
++	return r.lookup(key, nil)
++}
++
+ // ReplaceAll replaces placeholders in input with their values.
+ // Values that are empty string will be substituted with the
+-// empty parameter.
++// empty parameter. Unrecognized placeholders are left unchanged.
++// Replacement values are not scanned for further placeholders.
+ func (r *replacer) ReplaceAll(input, empty string) string {
+-	if !strings.Contains(input, phOpen) {
++	if strings.IndexByte(input, '{') < 0 {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
++
++	nMap := 0
++	for i := range r.providers {
++		if r.providers[i].mapper != nil {
++			nMap++
++		}
++	}
++	var cache lookupCache
++	cache.nMap = nMap
++
++	// Size for the common case where values are a bit longer than
++	// the placeholders they replace. Builder.String aliases its
++	// buffer, so this is the only allocation on the fast path.
++	var sb strings.Builder
++	sb.Grow(len(input) + 64)
++
++	i := 0
++	for i < len(input) {
++		rel := strings.IndexByte(input[i:], '{')
++		if rel < 0 {
++			sb.WriteString(input[i:])
++			break
++		}
++		open := i + rel
++		if open > i {
++			sb.WriteString(input[i:open])
++		}
++		rest := input[open+1:]
++		relC := strings.IndexByte(rest, '}')
++		if relC < 0 {
++			sb.WriteString(input[open:])
++			break
++		}
++		key := rest[:relC]
++		if val, ok := r.lookup(key, &cache); ok {
+ 			if val == "" {
+ 				val = empty
+ 			}
+-			input = strings.ReplaceAll(input, phOpen+key+phClose, val)
++			if val != "" {
++				sb.WriteString(val)
++			}
++			i = open + 1 + relC + 1
++			continue
++		}
++		// Not a known placeholder. Keep the '{' and resume just
++		// after it so an inner placeholder can still match.
++		sb.WriteByte('{')
++		i = open + 1
++	}
++	return sb.String()
++}
++
++// ReplacementAppender is an optional extension of ReplacementLookup.
++// AppendLookup appends the value of key to dst and reports whether the
++// key was recognized. A recognized empty value appends nothing.
++type ReplacementAppender interface {
++	AppendLookup(dst []byte, key string) ([]byte, bool)
++}
++
++// AppendReplace appends input to dst using the same placeholder rules as
++// ReplaceAll, without allocating the replaced string.
++func (r *replacer) AppendReplace(dst []byte, input, empty string) []byte {
++	if strings.IndexByte(input, '{') < 0 {
++		return append(dst, input...)
++	}
++	// Map providers want to be built once per input. That path is rare
++	// on the request hot path; keep it correct by reusing ReplaceAll.
++	for i := range r.providers {
++		if r.providers[i].mapper != nil {
++			return append(dst, r.ReplaceAll(input, empty)...)
++		}
++	}
++	i := 0
++	for i < len(input) {
++		rel := strings.IndexByte(input[i:], '{')
++		if rel < 0 {
++			return append(dst, input[i:]...)
++		}
++		open := i + rel
++		if open > i {
++			dst = append(dst, input[i:open]...)
++		}
++		if open+1 >= len(input) {
++			return append(dst, input[open:]...)
++		}
++		rest := input[open+1:]
++		relC := strings.IndexByte(rest, '}')
++		if relC < 0 {
++			return append(dst, input[open:]...)
++		}
++		key := rest[:relC]
++		n := len(dst)
++		var ok bool
++		dst, ok = r.appendKey(dst, key)
++		if ok {
++			// Known-but-empty values are substituted with empty.
++			if len(dst) == n && empty != "" {
++				dst = append(dst, empty...)
++			}
++			i = open + 1 + relC + 1
++			continue
++		}
++		// Not a known placeholder. Keep '{' and resume just after it
++		// so an inner placeholder can still match.
++		dst = append(dst, '{')
++		i = open + 1
++	}
++	return dst
++}
++
++func (r *replacer) appendKey(dst []byte, key string) ([]byte, bool) {
++	if len(key) > 0 && (key[0] == 's' || key[0] == 'e') {
++		if val, ok := globalDefault(key); ok {
++			if val != "" {
++				dst = append(dst, val...)
++			}
++			return dst, true
++		}
++	}
++	if r.static != nil {
++		if val, ok := r.static[key]; ok {
++			if val != "" {
++				dst = append(dst, val...)
++			}
++			return dst, true
++		}
++	} else if len(key) > 0 && (key[0] == '"' || key[0] == '{' || key[0] == ' ') {
++		// Built-in names never start with these. Skipping the provider
++		// walk matters for text like JSON, whose first '{' spans a
++		// candidate key that is not a placeholder.
++		return dst, false
++	}
++	for i := range r.providers {
++		p := &r.providers[i]
++		if p.append != nil {
++			if out, ok2 := p.append.AppendLookup(dst, key); ok2 {
++				return out, true
++			}
++			continue
++		}
++		if p.lookup == nil {
++			continue
+ 		}
++		if val, ok := p.lookup.Lookup(key); ok {
++			if val != "" {
++				dst = append(dst, val...)
++			}
++			return dst, true
++		}
++	}
++	return dst, false
++}
++
++// OnlyLookup returns the sole lookup provider when no static variables
++// and no map providers can change the result. A nil result means the
++// caller must not use a compiled placeholder plan.
++func (r *replacer) OnlyLookup() ReplacementLookup {
++	if len(r.static) != 0 || len(r.providers) != 1 {
++		return nil
++	}
++	p := &r.providers[0]
++	if p.mapper != nil || p.lookup == nil {
++		return nil
+ 	}
+-	return input
++	return p.lookup
++}
++
++type lookupCache struct {
++	maps []map[string]string
++	nMap int
++}
++
++func (r *replacer) lookup(key string, cache *lookupCache) (string, bool) {
++	// Built-in defaults are only system.* and env.*.
++	if len(key) > 0 && (key[0] == 's' || key[0] == 'e') {
++		if val, ok := globalDefault(key); ok {
++			return val, true
++		}
++	}
++	if r.static != nil {
++		if val, ok := r.static[key]; ok {
++			return val, true
++		}
++	}
++	mi := 0
++	for i := range r.providers {
++		p := &r.providers[i]
++		if p.lookup != nil {
++			if val, ok := p.lookup.Lookup(key); ok {
++				return val, true
++			}
++			continue
++		}
++		if p.mapper == nil {
++			continue
++		}
++		var m map[string]string
++		if cache != nil && cache.maps != nil {
++			m = cache.maps[mi]
++		}
++		if m == nil {
++			m = p.mapper()
++			if cache != nil {
++				if cache.maps == nil {
++					cache.maps = make([]map[string]string, cache.nMap)
++				}
++				if mi < len(cache.maps) {
++					cache.maps[mi] = m
++				}
++			}
++		}
++		mi++
++		if m != nil {
++			if val, ok := m[key]; ok {
++				return val, true
++			}
++		}
++	}
++	return "", false
+ }
+ 
+ // ReplacementsFunc is a function that returns replacements,
+@@ -88,28 +376,47 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ // the most current values are mapped.
+ type ReplacementsFunc func() map[string]string
+ 
+-var defaultReplacements = func() map[string]string {
+-	m := map[string]string{
+-		"system.hostname": func() string {
++var (
++	sysSlash    = string(filepath.Separator)
++	sysHostname string
++	hostOnce    sync.Once
++	envMap      map[string]string
++	envOnce     sync.Once
++)
++
++func globalDefault(key string) (string, bool) {
++	switch key {
++	case "system.hostname":
++		hostOnce.Do(func() {
+ 			// OK if there is an error; just return empty string
+-			name, _ := os.Hostname()
+-			return name
+-		}(),
+-		"system.slash": string(filepath.Separator),
+-		"system.os":    runtime.GOOS,
+-		"system.arch":  runtime.GOARCH,
+-	}
+-
+-	// add environment variables
+-	for _, keyval := range os.Environ() {
+-		parts := strings.SplitN(keyval, "=", 2)
+-		if len(parts) != 2 {
++			sysHostname, _ = os.Hostname()
++		})
++		return sysHostname, true
++	case "system.slash":
++		return sysSlash, true
++	case "system.os":
++		return runtime.GOOS, true
++	case "system.arch":
++		return runtime.GOARCH, true
++	}
++	if len(key) > 4 && key[0] == 'e' && key[1] == 'n' && key[2] == 'v' && key[3] == '.' {
++		envOnce.Do(loadEnv)
++		val, ok := envMap[key]
++		return val, ok
++	}
++	return "", false
++}
++
++func loadEnv() {
++	env := os.Environ()
++	envMap = make(map[string]string, len(env))
++	for _, keyval := range env {
++		eq := strings.IndexByte(keyval, '=')
++		if eq < 0 {
+ 			continue
+ 		}
+-		m["env."+strings.ToLower(parts[0])] = parts[1]
++		envMap["env."+strings.ToLower(keyval[:eq])] = keyval[eq+1:]
+ 	}
+-
+-	return m
+ }
+ 
+ // ReplacerCtxKey is the context key for a replacer.

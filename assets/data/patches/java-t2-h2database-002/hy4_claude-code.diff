@@ -1,0 +1,225 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..916be42 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -14,6 +14,7 @@
+ import java.util.HashSet;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
++import java.util.Map;
+ 
+ import org.h2.api.ErrorCode;
+ import org.h2.command.CommandInterface;
+@@ -53,6 +54,13 @@
+  */
+ public abstract class Query extends Prepared {
+ 
++    public static final java.util.concurrent.atomic.AtomicLong QC_HITS = new java.util.concurrent.atomic.AtomicLong();
++    public static final java.util.concurrent.atomic.AtomicLong QC_MISS = new java.util.concurrent.atomic.AtomicLong();
++    static {
++        Runtime.getRuntime().addShutdownHook(new Thread(() ->
++            System.err.println("QCACHE hits=" + QC_HITS.get() + " miss=" + QC_MISS.get())));
++    }
++
+     /**
+      * Evaluated values of OFFSET and FETCH clauses.
+      */
+@@ -155,6 +163,87 @@ static final class OffsetFetch {
+     private boolean cacheableChecked;
+     private boolean neverLazy;
+ 
++    /**
++     * Maximum number of distinct parameter sets kept in {@link #resultCache}.
++     */
++    private static final int RESULT_CACHE_MAX_ENTRIES = 1024;
++
++    /**
++     * Results of previous executions keyed by the parameter values they were
++     * evaluated with. A derived table joined with a driving table is executed
++     * once per driving row, with the equality-join value supplied as a
++     * parameter. Without this cache {@link #query(long, ResultTarget)} would
++     * re-evaluate the (unchanged) subquery for every distinct key, even though
++     * its result is fully determined by the parameter values. Keeping several
++     * recent results (instead of only the last one) lets all those repeated
++     * executions reuse a materialized result. Access-order iteration gives a
++     * simple bounded LRU.
++     */
++    private LinkedHashMap<ResultCacheKey, ResultCacheEntry> resultCache;
++
++    /**
++     * Key of {@link #resultCache}: the parameter values plus the limit and the
++     * in-predicate sort types that also influence the produced result.
++     */
++    private static final class ResultCacheKey {
++
++        private final Value[] params;
++        private final long limit;
++        private final int[] sortTypes;
++        private final int hash;
++
++        ResultCacheKey(Value[] params, long limit, int[] sortTypes) {
++            this.params = params.clone();
++            this.limit = limit;
++            this.sortTypes = sortTypes != null ? sortTypes.clone() : null;
++            int h = (int) (limit ^ (limit >>> 32));
++            h = 31 * h + Arrays.hashCode(this.sortTypes);
++            for (Value v : this.params) {
++                h = 31 * h + (v != null ? v.hashCode() : 0);
++            }
++            this.hash = h;
++        }
++
++        @Override
++        public int hashCode() {
++            return hash;
++        }
++
++        @Override
++        public boolean equals(Object obj) {
++            if (this == obj) {
++                return true;
++            }
++            if (!(obj instanceof ResultCacheKey)) {
++                return false;
++            }
++            ResultCacheKey other = (ResultCacheKey) obj;
++            if (limit != other.limit || !Arrays.equals(sortTypes, other.sortTypes)
++                    || params.length != other.params.length) {
++                return false;
++            }
++            for (int i = 0; i < params.length; i++) {
++                Value a = params[i], b = other.params[i];
++                if (a == null ? b != null : !a.equals(b)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++
++    /** A cached result and the statement modification id it was computed at. */
++    private static final class ResultCacheEntry {
++
++        final ResultInterface result;
++        final long evaluated;
++
++        ResultCacheEntry(ResultInterface result, long evaluated) {
++            this.result = result;
++            this.evaluated = evaluated;
++        }
++    }
++
+     boolean checkInit;
+ 
+     boolean isPrepared;
+@@ -534,26 +623,41 @@ public final ResultInterface query(long limit, ResultTarget target) {
+         Value[] params = getParameterValues();
+         long now = session.getStatementModificationDataId();
+         long maxDataModificationId = getMaxDataModificationId();
+-        if (lastResult != null && !lastResult.isClosed()
+-                && isStable && maxDataModificationId <= lastEvaluated
+-                && limit == lastLimit && sameParameters(params, lastParameters)
+-                && Arrays.equals(inPredicateSortTypes, lastInPredicateSortTypes)) {
+-            lastResult = lastResult.createShallowCopy(session);
+-            if (lastResult != null) {
+-                lastResult.reset();
+-                return lastResult;
++        ResultCacheKey key = isStable ? new ResultCacheKey(params, limit, inPredicateSortTypes) : null;
++        if (key != null && resultCache != null) {
++            ResultCacheEntry entry = resultCache.get(key);
++            if (entry != null && maxDataModificationId <= entry.evaluated
++                    && !entry.result.isClosed()) {
++                ResultInterface copy = entry.result.createShallowCopy(session);
++                if (copy != null) {
++                    copy.reset();
++                    lastExists = null;
++                    QC_HITS.incrementAndGet();
++                    return copy;
++                }
++                // This result cannot be replayed, drop it and recompute.
++                resultCache.remove(key);
++                entry.result.close();
+             }
+         }
+-        closeLastResult();
+ 
+         ResultInterface r = queryWithoutCacheLazyCheck(limit, target);
++        QC_MISS.incrementAndGet();
+ 
+         if (isStable && maxDataModificationId <= now) {
+-            lastParameters = params;
+-            lastResult = r;
+-            lastInPredicateSortTypes = inPredicateSortTypes;
+-            lastEvaluated = now;
+-            lastLimit = limit;
++            if (resultCache == null) {
++                resultCache = new LinkedHashMap<>(16, 0.75f, true) {
++                    @Override
++                    protected boolean removeEldestEntry(Map.Entry<ResultCacheKey, ResultCacheEntry> eldest) {
++                        if (size() > RESULT_CACHE_MAX_ENTRIES) {
++                            eldest.getValue().result.close();
++                            return true;
++                        }
++                        return false;
++                    }
++                };
++            }
++            resultCache.put(key, new ResultCacheEntry(r, now));
+         } else {
+             resetLastResult();
+         }
+@@ -561,12 +665,6 @@ public final ResultInterface query(long limit, ResultTarget target) {
+         return r;
+     }
+ 
+-    private void closeLastResult() {
+-        if (lastResult != null) {
+-            lastResult.close();
+-        }
+-    }
+-
+     /**
+      * Execute the EXISTS predicate over the query.
+      *
+@@ -1198,5 +1296,11 @@ private void resetLastResult() {
+         lastLimit = 0L;
+         lastEvaluated = 0L;
+         lastExists = null;
++        if (resultCache != null) {
++            for (ResultCacheEntry entry : resultCache.values()) {
++                entry.result.close();
++            }
++            resultCache.clear();
++        }
+     }
+ }
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..06d61a3 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,9 +897,15 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                // Inline derived tables (and views / CTEs used as join operands) are
++                // executed as correlated subqueries: their query is re-run once per
++                // row of the driving table. Materializing such a subquery (instead of
++                // streaming it lazily) allows Query.query() to reuse its result across
++                // those repeated executions. A DerivedTable has no TableType.VIEW, so
++                // detect them through their index instead of the table type.
++                if (f != top && f.getIndex() instanceof QueryExpressionIndex) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+-                    if (idx != null && idx.getQuery() != null) {
++                    if (idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+                     }
+                 }

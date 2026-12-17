@@ -1,0 +1,612 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..7a0561f 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -52,6 +52,7 @@ var castagnoliTable8 *slicing8Table
+ var castagnoliOnce sync.Once
+ 
+ func castagnoliInit() {
++	castagnoliArchInit()
+ 	castagnoliTable = makeTable(Castagnoli)
+ 	castagnoliTable8 = makeTable8(Castagnoli)
+ }
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..d22f140 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -13,6 +13,10 @@ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
++// haveVPCLMULQDQ is defined in crc_amd64.s and uses CPUID and XGETBV to test
++// for AVX2 and the 256-bit PCLMULQDQ (CPU and operating system support).
++func haveVPCLMULQDQ() bool
++
+ // castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+ // instruction.
+ //go:noescape
+@@ -23,11 +27,82 @@ func castagnoliSSE42(crc uint32, p []byte) uint32
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
++// castagnoliFused is defined in crc_amd64.s and uses the SSE4.2 CRC32
++// instruction and PCLMULQDQ side by side. It needs SSE 4.1 as well, an
++// initialized castagnoliShift, and len(p) >= castagnoliFusedMin. If
++// useCastagnoliVPCLMUL is set it uses the 256-bit PCLMULQDQ on inputs of
++// at least castagnoliFusedYMin bytes.
++//go:noescape
++func castagnoliFused(crc uint32, p []byte) uint32
++
++// castagnoliShiftInit is defined in crc_amd64.s and fills castagnoliShift.
++//go:noescape
++func castagnoliShiftInit(t *[castagnoliShiftSize]uint64)
++
++const (
++	// castagnoliFused works in chunks of at most 256*castagnoliFusedMaxA
++	// bytes (plus the remainder of the input if that is less than 256 bytes).
++	castagnoliFusedMaxA = 256
++
++	// With the 256-bit PCLMULQDQ the chunks are at least castagnoliFusedYMin
++	// and at most 192*castagnoliFusedYMaxA bytes (plus the remainder of the
++	// input if that is less than 192 bytes).
++	castagnoliFusedYMin  = 1024
++	castagnoliFusedYMaxA = 512
++
++	// castagnoliFused needs at least 32 bytes, and it takes about this many
++	// for it to beat castagnoliSSE42.
++	castagnoliFusedMin = 96
++
++	// castagnoliFused 8-byte aligns inputs of at least this many bytes; on
++	// shorter ones that costs more than the unaligned loads it avoids.
++	castagnoliFusedAlignMin = 64 << 10
++
++	// A chunk of castagnoliFused has four CRC32 streams of L quadwords each,
++	// L <= 4*castagnoliFusedMaxA+7 (2*castagnoliFusedYMaxA+5 with the 256-bit
++	// PCLMULQDQ), followed by q <= 3 quadwords, and uses castagnoliShift up
++	// to index 4*L+q+16.
++	castagnoliShiftSize = 4*(4*castagnoliFusedMaxA+7) + 3 + 16 + 1
++)
++
++// castagnoliShift[m] is x^(64*m-97) mod the Castagnoli polynomial for m >= 2,
++// bit-reflected like the CRC. The carry-less product of a 32-bit CRC and
++// castagnoliShift[m] is the CRC advanced over m quadwords of zeros, as an
++// unreduced 64-bit value in the first half of a 128-bit block; the pair
++// castagnoliShift[m+1], castagnoliShift[m+2] likewise advances the two halves
++// of a 128-bit block by m quadwords.
++var castagnoliShift [castagnoliShiftSize]uint64
++
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
++var useFusedCastagnoli = sse42 && haveCLMUL() && haveSSE41()
++var useCastagnoliVPCLMUL = useFusedCastagnoli && haveVPCLMULQDQ()
++
++// castagnoliArchInit is called once, before updateCastagnoli is first used.
++func castagnoliArchInit() {
++	if !useFusedCastagnoli {
++		return
++	}
++	castagnoliShiftInit(&castagnoliShift)
++	if useCastagnoliVPCLMUL {
++		// The assembler does not know the 256-bit PCLMULQDQ, so
++		// castagnoliFused spells it out in bytes. Do not rely on that
++		// without having seen it work on this machine.
++		var buf [2*castagnoliFusedYMin + 5]byte
++		for i := range buf {
++			buf[i] = byte(castagnoliShift[2+i] >> 7)
++		}
++		if castagnoliFused(1, buf[:]) != castagnoliSSE42(1, buf[:]) {
++			useCastagnoliVPCLMUL = false
++		}
++	}
++}
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
++		if len(p) >= castagnoliFusedMin && useFusedCastagnoli {
++			return castagnoliFused(crc, p)
++		}
+ 		return castagnoliSSE42(crc, p)
+ 	}
+ 	// Use slicing-by-8 on larger inputs.
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..cff7a3d 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
++#include "go_asm.h"
+ #include "textflag.h"
+ 
+ // func castagnoliSSE42(crc uint32, p []byte) uint32
+@@ -121,6 +122,35 @@ TEXT ·haveSSE41(SB),NOSPLIT,$0
+ 	MOVB CX, ret+0(FP)
+ 	RET
+ 
++// func haveVPCLMULQDQ() bool
++TEXT ·haveVPCLMULQDQ(SB),NOSPLIT,$0
++	MOVB $0, ret+0(FP)
++	XORQ AX, AX
++	CPUID
++	CMPL AX, $7
++	JB   no_vpclmulqdq
++	XORQ AX, AX
++	INCL AX
++	CPUID
++	ANDL $0x18000000, CX          // OSXSAVE and AVX
++	CMPL CX, $0x18000000
++	JNE  no_vpclmulqdq
++	XORL CX, CX
++	XGETBV
++	ANDL $6, AX                   // XMM and YMM state enabled by the OS
++	CMPL AX, $6
++	JNE  no_vpclmulqdq
++	MOVL $7, AX
++	XORL CX, CX
++	CPUID
++	ANDL $0x20, BX                // AVX2
++	JZ   no_vpclmulqdq
++	ANDL $0x400, CX               // VPCLMULQDQ
++	JZ   no_vpclmulqdq
++	MOVB $1, ret+0(FP)
++no_vpclmulqdq:
++	RET
++
+ // CRC32 polynomial data
+ //
+ // These constants are lifted from the
+@@ -268,3 +298,411 @@ finish:
+ 	MOVL        AX, ret+32(FP)
+ 
+ 	RET
++
++// func castagnoliShiftInit(t *[castagnoliShiftSize]uint64)
++//
++// Fills t[m] = x^(64*m-97) mod P for m >= 2 (bit-reflected, like the CRC
++// itself). Multiplying by x^64 is one CRC32Q step over a zero quadword.
++TEXT ·castagnoliShiftInit(SB),NOSPLIT,$0-8
++	MOVQ t+0(FP), DI
++	MOVL $1, AX                   // x^31
++	XORQ DX, DX
++	MOVQ $2, CX
++shift_init_loop:
++	MOVQ AX, (DI)(CX*8)
++	CRC32Q DX, AX
++	INCQ CX
++	CMPQ CX, $const_castagnoliShiftSize
++	JNE  shift_init_loop
++	RET
++
++// FOLD multiplies the 128-bit value in x by a power of x: with the pair of
++// constants k = t[d+1], t[d+2] it moves x forward by d quadwords. The
++// (unreduced) 128-bit product is left in x; tmp is clobbered.
++#define FOLD(k, x, tmp) \
++	MOVO x, tmp \
++	PCLMULQDQ $0x10, k, x \
++	PCLMULQDQ $0x01, k, tmp \
++	PXOR tmp, x
++
++// FOLDLOAD moves x forward by 128 bytes (constants in X8) and adds the 16
++// bytes at mem to it.
++#define FOLDLOAD(mem, x) \
++	MOVOU mem, X10 \
++	MOVO x, X9 \
++	PCLMULQDQ $0x10, X8, x \
++	PCLMULQDQ $0x01, X8, X9 \
++	PXOR X10, x \
++	PXOR X9, x
++
++// VPCLMULQDQ_Y assembles VPCLMULQDQ $imm, Y<rm>, Y<v>, Y<reg>, the 256-bit
++// form of PCLMULQDQ (which the assembler does not know): in each 128-bit
++// lane, reg = quadword imm&1 of v times quadword imm>>4 of rm.
++#define VPCLMULQDQ_Y(imm, rm, v, reg) \
++	BYTE $0xC4 \
++	BYTE $(0xE3 ^ (((reg)>>3)<<7) ^ (((rm)>>3)<<5)) \
++	BYTE $((((v)^15)<<3) | 5) \
++	BYTE $0x44 \
++	BYTE $(0xC0 | (((reg)&7)<<3) | ((rm)&7)) \
++	BYTE $imm
++
++// YFOLDLOAD is FOLDLOAD for two accumulators at once: the 256-bit register
++// y = Y<n> is moved forward by 128 bytes (constants in both halves of Y8)
++// and the 32 bytes at mem are added to it.
++#define YFOLDLOAD(mem, n, y) \
++	VPCLMULQDQ_Y(0x10, 8, n, 9) \
++	VPCLMULQDQ_Y(0x01, 8, n, n) \
++	VPXOR mem, Y9, Y9 \
++	VPXOR Y9, y, y
++
++// ROUND adds the quadwords at offset off of the four streams to their CRCs.
++#define ROUND(off) \
++	CRC32Q off(DI)(BX*1), R8 \
++	CRC32Q off(R12)(BX*1), R9 \
++	CRC32Q off(R13)(BX*1), R10 \
++	CRC32Q off(DX)(BX*1), R11
++
++// PREFETCH fetches V and the four streams ahead of use (v bytes ahead for V
++// at mem), which pays off when the input is not in the L1 or L2 cache.
++#define PREFETCH(v, mem) \
++	PREFETCHT0 v+mem \
++	PREFETCHT0 v+64+mem \
++	PREFETCHT0 256(DI)(BX*1) \
++	PREFETCHT0 256(R12)(BX*1) \
++	PREFETCHT0 256(R13)(BX*1) \
++	PREFETCHT0 256(DX)(BX*1)
++
++// func castagnoliFused(crc uint32, p []byte) uint32
++//
++// Requires len(p) >= castagnoliFusedMin.
++//
++// The CRC32 instruction and PCLMULQDQ execute on different ports, so the
++// input is checksummed by both at the same time. Each chunk is laid out as
++//
++//	[ V: 128*a bytes ][ S0 ][ S1 ][ S2 ][ S3 ][ q quadwords ]
++//
++// V is folded 128 bytes at a time with PCLMULQDQ into eight 128-bit
++// accumulators while S0..S3 (L quadwords each) are four independent CRC32Q
++// streams; the trailing q < 4 quadwords extend S3. At the end of the chunk
++// the accumulators and the stream CRCs are multiplied by the powers of x
++// matching their distance from the end of the chunk (taken from
++// castagnoliShift), added up, and reduced to 32 bits with two CRC32Q.
++//
++// Normally L = 4*a+e with e < 8, for 32 bytes of each stream per 128 bytes
++// of V. If the 256-bit PCLMULQDQ is available, chunks of at least
++// castagnoliFusedYMin bytes keep the accumulators in pairs in four 256-bit
++// registers and use L = 2*a+e with e < 6, for 16 bytes of each stream per
++// 128 bytes of V. Chunks of less than 256 bytes have no V.
++TEXT ·castagnoliFused(SB),NOSPLIT,$0-36
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), R14
++	NOTL AX
++	CMPQ R14, $256
++	JAE  fused_long
++
++	// A single chunk without V.
++	MOVQ R14, CX
++	SHRQ $5, CX                   // CX = e
++	MOVQ R14, R15
++	SHRQ $3, R15
++	ANDQ $3, R15                  // R15 = q
++	ANDQ $7, R14                  // R14 = bytes left after this chunk
++
++fused_novec:
++	// a = 0, L = e: S0 starts the chunk and continues from the CRC so far.
++	MOVL AX, R8
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	LEAQ (CX*8), AX               // AX = 8*L
++	LEAQ (SI)(AX*1), DI           // DI, R12, R13, DX = ends of S0..S3
++	LEAQ (SI)(AX*2), R12
++	LEAQ (R12)(AX*1), R13
++	LEAQ (R12)(AX*2), DX
++	MOVQ AX, CX
++	NEGQ CX
++	XORL SI, SI                   // SI = 0: no accumulators to merge
++
++fused_post:
++	// The last -CX/8 quadwords of S0..S3.
++	CRC32Q (DI)(CX*1), R8
++	CRC32Q (R12)(CX*1), R9
++	CRC32Q (R13)(CX*1), R10
++	CRC32Q (DX)(CX*1), R11
++	ADDQ $8, CX
++	JNZ  fused_post
++
++	// The q quadwords after S3.
++	TESTQ R15, R15
++	JZ   fused_merge
++	MOVQ R15, CX
++fused_q_loop:
++	CRC32Q (DX), R11
++	ADDQ $8, DX
++	DECQ CX
++	JNZ  fused_q_loop
++
++fused_merge:
++	// Move everything to the end of the chunk (DX): the CRCs of S0, S1, S2
++	// by 3*L+q, 2*L+q, L+q quadwords and the accumulators X0..X7 by
++	// 4*L+q+14, +12, ..., +0 quadwords.
++	LEAQ ·castagnoliShift(SB), DI
++	LEAQ (DI)(R15*8), DI          // DI = &t[q]
++	LEAQ (DI)(AX*1), R12          // R12 = &t[L+q]
++	MOVQ R8, X9
++	MOVQ (R12)(AX*2), X10
++	PCLMULQDQ $0x00, X10, X9
++	MOVQ R9, X10
++	MOVQ (DI)(AX*2), X11
++	PCLMULQDQ $0x00, X11, X10
++	MOVQ R10, X11
++	MOVQ (R12), X12
++	PCLMULQDQ $0x00, X12, X11
++	PXOR X10, X9
++	PXOR X11, X9
++	TESTQ SI, SI
++	JZ   fused_reduce
++	LEAQ (DI)(AX*4), DI           // DI = &t[4*L+q]
++	MOVOU 120(DI), X10
++	FOLD(X10, X0, X11)
++	MOVOU 104(DI), X10
++	FOLD(X10, X1, X11)
++	MOVOU 88(DI), X10
++	FOLD(X10, X2, X11)
++	MOVOU 72(DI), X10
++	FOLD(X10, X3, X11)
++	MOVOU 56(DI), X10
++	FOLD(X10, X4, X11)
++	MOVOU 40(DI), X10
++	FOLD(X10, X5, X11)
++	MOVOU 24(DI), X10
++	FOLD(X10, X6, X11)
++	MOVOU 8(DI), X10
++	FOLD(X10, X7, X11)
++	PXOR X1, X0
++	PXOR X3, X2
++	PXOR X5, X4
++	PXOR X7, X6
++	PXOR X2, X0
++	PXOR X6, X4
++	PXOR X0, X9
++	PXOR X4, X9
++
++fused_reduce:
++	// Reduce the 128-bit sum to 32 bits; the CRC of S3 is already in place.
++	MOVQ X9, R8
++	PEXTRQ $1, X9, R9
++	XORL AX, AX
++	CRC32Q R8, AX
++	CRC32Q R9, AX
++	XORL R11, AX
++
++	MOVQ DX, SI
++	CMPQ R14, $8
++	JAE  fused_chunk
++
++	// The last r = R14 < 8 bytes, with a single CRC32Q over the quadword
++	// that has those bytes as its high bytes (zero bytes in front do not
++	// change a zero CRC).
++	TESTQ R14, R14
++	JZ   fused_done
++	MOVQ -8(SI)(R14*1), DX
++	MOVQ R14, CX
++	SHLQ $3, CX
++	MOVQ AX, BX
++	SHRQ CX, BX
++	NEGQ CX
++	SHRQ CX, DX
++	XORQ AX, DX
++	SHLQ CX, DX
++	XORL AX, AX
++	CRC32Q DX, AX
++	XORL BX, AX
++
++fused_done:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
++
++fused_long:
++	// Process the first h = -SI & 7 bytes to 8-byte align a long input,
++	// like the last bytes. Short inputs are faster without: unaligned loads
++	// cost less than this and the less regular chunk it tends to leave.
++	CMPQ R14, $const_castagnoliFusedAlignMin
++	JB   fused_chunk
++	MOVQ SI, CX
++	NEGQ CX
++	ANDQ $7, CX
++	JZ   fused_chunk
++	MOVQ (SI), DX
++	ADDQ CX, SI
++	SUBQ CX, R14
++	SHLQ $3, CX
++	XORQ AX, DX
++	SHRQ CX, AX
++	NEGQ CX
++	SHLQ CX, DX
++	XORL BX, BX
++	CRC32Q DX, BX
++	XORL BX, AX
++
++fused_chunk:
++	CMPQ R14, $const_castagnoliFusedYMin
++	JAE  fused_ychunk
++
++fused_xchunk:
++	// DX = bytes in this chunk: 256*castagnoliFusedMaxA, or for the last
++	// chunk everything but the final 0..7 bytes.
++	MOVQ R14, DX
++	CMPQ R14, $(const_castagnoliFusedMaxA*256+256)
++	JB   fused_xlast
++	MOVQ $(const_castagnoliFusedMaxA*256), DX
++fused_xlast:
++	ANDQ $~7, DX
++	SUBQ DX, R14                  // R14 = bytes left after this chunk
++	MOVQ DX, R15
++	SHRQ $3, R15
++	ANDQ $3, R15                  // R15 = q
++	MOVQ DX, CX
++	SHRQ $5, CX
++	ANDQ $7, CX                   // CX = e
++	SHRQ $8, DX                   // DX = a
++	JZ   fused_novec
++
++	MOVOU ·castagnoliShift+136(SB), X8  // t[17], t[18]: fold by 128 bytes
++	MOVOU (SI), X0
++	MOVOU 16(SI), X1
++	MOVOU 32(SI), X2
++	MOVOU 48(SI), X3
++	MOVOU 64(SI), X4
++	MOVOU 80(SI), X5
++	MOVOU 96(SI), X6
++	MOVOU 112(SI), X7
++	MOVQ AX, X9
++	PXOR X9, X0
++
++	LEAQ (CX)(DX*4), AX
++	SHLQ $3, AX                   // AX = 8*L
++	ADDQ $4, CX                   // CX = quadwords of S0..S3 left after the loop
++	MOVQ DX, BX
++	DECQ BX
++	SHLQ $5, BX                   // BX = 32*(a-1)
++	SHLQ $7, DX
++	ADDQ DX, SI                   // SI = end of V = start of S0
++	LEAQ (SI)(BX*1), DI           // DI, R12, R13, DX = S0..S3 + 32*(a-1)
++	LEAQ (DI)(AX*1), R12
++	LEAQ (DI)(AX*2), R13
++	LEAQ (R12)(AX*2), DX
++	XORL R8, R8                   // R8..R11 = CRCs of S0..S3
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	NEGQ BX
++	JZ   fused_ends
++
++fused_xloop:
++	// 128 bytes of V and four quadwords of each of S0..S3 per iteration.
++	FOLDLOAD(0(SI)(BX*4), X0)
++	FOLDLOAD(16(SI)(BX*4), X1)
++	ROUND(0)
++	FOLDLOAD(32(SI)(BX*4), X2)
++	FOLDLOAD(48(SI)(BX*4), X3)
++	ROUND(8)
++	FOLDLOAD(64(SI)(BX*4), X4)
++	FOLDLOAD(80(SI)(BX*4), X5)
++	ROUND(16)
++	FOLDLOAD(96(SI)(BX*4), X6)
++	FOLDLOAD(112(SI)(BX*4), X7)
++	ROUND(24)
++	PREFETCH(1024, 0(SI)(BX*4))
++	ADDQ $32, BX
++	JNZ  fused_xloop
++
++fused_ends:
++	// Point DI, R12, R13, DX at the ends of S0..S3, CX quadwords ahead.
++	LEAQ (DI)(CX*8), DI
++	LEAQ (R12)(CX*8), R12
++	LEAQ (R13)(CX*8), R13
++	LEAQ (DX)(CX*8), DX
++	SHLQ $3, CX
++	NEGQ CX
++	JMP  fused_post
++
++fused_ychunk:
++	CMPB ·useCastagnoliVPCLMUL(SB), $0
++	JE   fused_xchunk
++
++	// DX = bytes in this chunk: 192*castagnoliFusedYMaxA, or for the last
++	// chunk everything but the final 0..7 bytes.
++	MOVQ R14, DX
++	CMPQ R14, $(const_castagnoliFusedYMaxA*192+192)
++	JB   fused_ylast
++	MOVQ $(const_castagnoliFusedYMaxA*192), DX
++fused_ylast:
++	ANDQ $~7, DX
++	SUBQ DX, R14                  // R14 = bytes left after this chunk
++	MOVQ DX, BX
++	SHRQ $6, BX
++	MOVL $43691, CX
++	IMULQ CX, BX
++	SHRQ $17, BX                  // BX = a = DX/192
++	LEAQ (BX)(BX*2), CX
++	SHLQ $6, CX
++	SUBQ CX, DX                   // DX = bytes left for 8*(4*e+q)
++	MOVQ DX, R15
++	SHRQ $3, R15
++	ANDQ $3, R15                  // R15 = q
++	SHRQ $5, DX                   // DX = e
++
++	// Nothing but VEX-encoded vector instructions from here to VZEROUPPER.
++	MOVOU ·castagnoliShift+136(SB), X8  // t[17], t[18]: fold by 128 bytes
++	MOVQ AX, X9
++	VINSERTI128 $1, X8, Y8, Y8
++	VPXOR (SI), X9, X9
++	VINSERTI128 $1, 16(SI), Y9, Y0
++	VMOVDQU 32(SI), Y2
++	VMOVDQU 64(SI), Y4
++	VMOVDQU 96(SI), Y6
++
++	LEAQ (DX)(BX*2), AX
++	SHLQ $3, AX                   // AX = 8*L
++	LEAQ 2(DX), CX                // CX = quadwords of S0..S3 left after the loop
++	MOVQ BX, DI
++	SHLQ $7, DI
++	ADDQ SI, DI                   // DI = end of V = start of S0
++	ADDQ $128, SI
++	DECQ BX
++	SHLQ $4, BX                   // BX = 16*(a-1)
++	ADDQ BX, DI                   // DI, R12, R13, DX = S0..S3 + 16*(a-1)
++	LEAQ (DI)(AX*1), R12
++	LEAQ (DI)(AX*2), R13
++	LEAQ (R12)(AX*2), DX
++	XORL R8, R8                   // R8..R11 = CRCs of S0..S3
++	XORL R9, R9
++	XORL R10, R10
++	XORL R11, R11
++	NEGQ BX
++	JZ   fused_yend
++
++fused_yloop:
++	// 128 bytes of V and two quadwords of each of S0..S3 per iteration.
++	YFOLDLOAD(0(SI), 0, Y0)
++	YFOLDLOAD(32(SI), 2, Y2)
++	ROUND(0)
++	YFOLDLOAD(64(SI), 4, Y4)
++	YFOLDLOAD(96(SI), 6, Y6)
++	ROUND(8)
++	PREFETCH(2048, 0(SI))
++	ADDQ $128, SI
++	ADDQ $16, BX
++	JNZ  fused_yloop
++
++fused_yend:
++	// Split the accumulators into X0..X7 for the merge.
++	VPERM2I128 $0x81, Y0, Y0, Y1
++	VPERM2I128 $0x81, Y2, Y2, Y3
++	VPERM2I128 $0x81, Y4, Y4, Y5
++	VPERM2I128 $0x81, Y6, Y6, Y7
++	VZEROUPPER
++	JMP  fused_ends
+diff --git a/crc32_amd64p32.go b/crc32_amd64p32.go
+index 1f6cd34..638219a 100644
+--- a/crc32_amd64p32.go
++++ b/crc32_amd64p32.go
+@@ -18,6 +18,9 @@ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
+ 
++// castagnoliArchInit is called once, before updateCastagnoli is first used.
++func castagnoliArchInit() {}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+ 		return castagnoliSSE42(crc, p)
+diff --git a/crc32_generic.go b/crc32_generic.go
+index 10a6367..af7de43 100644
+--- a/crc32_generic.go
++++ b/crc32_generic.go
+@@ -9,6 +9,9 @@ package crc32
+ // This file contains the generic version of updateCastagnoli which does
+ // slicing-by-8, or uses the fallback for very small sizes.
+ 
++// castagnoliArchInit is called once, before updateCastagnoli is first used.
++func castagnoliArchInit() {}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+diff --git a/crc32_s390x.go b/crc32_s390x.go
+index befb58f..bdcc1b9 100644
+--- a/crc32_s390x.go
++++ b/crc32_s390x.go
+@@ -44,6 +44,9 @@ func genericIEEE(crc uint32, p []byte) uint32 {
+ 	return update(crc, IEEETable, p)
+ }
+ 
++// castagnoliArchInit is called once, before updateCastagnoli is first used.
++func castagnoliArchInit() {}
++
+ // updateCastagnoli calculates the checksum of p using
+ // vectorizedCastagnoli if possible and falling back onto
+ // genericCastagnoli as needed.

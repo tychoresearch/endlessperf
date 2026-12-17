@@ -1,0 +1,1021 @@
+diff --git a/src/jv.c b/src/jv.c
+index 76d2bf8..bd4d223 100644
+--- a/src/jv.c
++++ b/src/jv.c
+@@ -876,6 +876,21 @@ static jv* jvp_array_write(jv* a, int i) {
+     array->length = imax(pos + 1, array->length);
+     a->size = imax(i + 1, a->size);
+     return &array->elements[pos];
++  } else if (jvp_array_offset(*a) == 0 && array->length == jvp_array_length(*a) &&
++             jvp_refcnt_unshared(a->u.ptr)) {
++    // grow the array in place: it has no other references, and this view
++    // covers all of its elements, so they can be moved instead of copied
++    int new_length = i + 1;
++    int alloc_length = ARRAY_SIZE_ROUND_UP(new_length);
++    array = jv_mem_realloc(array, sizeof(jvp_array) + sizeof(jv) * alloc_length);
++    array->alloc_length = alloc_length;
++    for (int j = array->length; j < new_length; j++) {
++      array->elements[j] = JV_NULL;
++    }
++    array->length = new_length;
++    jv new_jv = {JVP_FLAGS_ARRAY, 0, 0, new_length, {&array->refcnt}};
++    *a = new_jv;
++    return &array->elements[i];
+   } else {
+     // allocate a new array
+     int new_length = imax(i + 1, jvp_array_length(*a));
+@@ -1190,6 +1205,17 @@ static jv jvp_string_append(jv string, const char* data, uint32_t len) {
+     s->data[currlen + len] = 0;
+     s->length_hashed = (currlen + len) << 1;
+     return string;
++  } else if (jvp_refcnt_unshared(string.u.ptr)) {
++    // grow the buffer in place
++    uint32_t allocsz = (currlen + len) * 2;
++    if (allocsz < 32) allocsz = 32;
++    s = jv_mem_realloc(s, sizeof(jvp_string) + allocsz + 1);
++    s->alloc_length = allocsz;
++    s->length_hashed = (currlen + len) << 1;
++    memcpy(s->data + currlen, data, len);
++    s->data[currlen + len] = 0;
++    jv r = {JVP_FLAGS_STRING, 0, 0, 0, {&s->refcnt}};
++    return r;
+   } else {
+     // allocate a bigger buffer and copy
+     uint32_t allocsz = (currlen + len) * 2;
+@@ -1321,6 +1347,11 @@ jv jv_string_sized(const char* str, int len) {
+     jvp_string_copy_replace_bad(str, len);
+ }
+ 
++/* Like jv_string_sized(), for data already known to be valid UTF-8 */
++jv jvp_string_sized_valid(const char* str, int len) {
++  return jvp_string_new(str, len);
++}
++
+ jv jv_string_empty(int len) {
+   return jvp_string_empty_new(len);
+ }
+@@ -1554,6 +1585,11 @@ jv jv_string_append_buf(jv a, const char* buf, int len) {
+   return a;
+ }
+ 
++/* Like jv_string_append_buf(), for data already known to be valid UTF-8 */
++jv jvp_string_append_valid(jv a, const char* buf, int len) {
++  return jvp_string_append(a, buf, len);
++}
++
+ jv jv_string_append_codepoint(jv a, uint32_t c) {
+   char buf[5];
+   int len = jvp_utf8_encode(c, buf);
+@@ -2070,7 +2106,8 @@ void jv_free(jv j) {
+     if (len == 0) break;
+     j = pending[--len];
+   }
+-  jv_mem_free(pending);
++  if (pending)
++    jv_mem_free(pending);
+ }
+ 
+ int jv_get_refcnt(jv j) {
+diff --git a/src/jv_parse.c b/src/jv_parse.c
+index fe78054..2ec24ff 100644
+--- a/src/jv_parse.c
++++ b/src/jv_parse.c
+@@ -3,10 +3,15 @@
+ #include <string.h>
+ #include <limits.h>
+ #include <assert.h>
++#include <stdint.h>
++#ifdef __SSE2__
++#include <emmintrin.h>
++#endif
+ #include "jv.h"
+ #include "jv_dtoa.h"
+ #include "jv_unicode.h"
+ #include "jv_alloc.h"
++#include "jv_private.h"
+ #include "jv_dtoa.h"
+ 
+ typedef const char* presult;
+@@ -63,6 +68,10 @@ struct jv_parser {
+     JV_PARSER_WAITING_FOR_RS // parse error, waiting for RS
+   } st;
+   unsigned int last_ch_was_ws:1;
++  // About the string being scanned: whether it may need unescaping (or be
++  // invalid), and whether it may contain non-ASCII bytes
++  unsigned int string_special:1;
++  unsigned int string_nonascii:1;
+ };
+ 
+ 
+@@ -431,6 +440,141 @@ static pfunc tokenadd(struct jv_parser* p, char c) {
+   return 0;
+ }
+ 
++/*
++ * Make room for appending n bytes to the token buffer, growing it exactly as
++ * n calls to tokenadd() would.  Returns 0 (leaving the buffer untouched) if
++ * that would fail, so the caller can fall back to tokenadd().
++ */
++static int tokenreserve(struct jv_parser* p, int n) {
++  int len = p->tokenlen;
++  while ((long long)p->tokenpos + n >= len) {
++    if (len > INT_MAX / 2)
++      return 0;
++    len *= 2;
++  }
++  if (len != p->tokenlen) {
++    p->tokenlen = len;
++    p->tokenbuf = jv_mem_realloc(p->tokenbuf, p->tokenlen);
++  }
++  return 1;
++}
++
++/* Bytes that scan() treats as part of a literal (see classify()), except RS */
++static const unsigned char literal_char[256] = {
++#define R16(v) v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v
++  /* 0x00 - 0x1f: all but NUL, '\t', '\n', '\r' and RS */
++  0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1,
++  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1,
++  /* 0x20 - 0x2f: all but ' ', '"' and ',' */
++  0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1,
++  /* 0x30 - 0x3f: all but ':' */
++  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1,
++  /* 0x40 - 0x5f: all but '[' and ']' */
++  R16(1),
++  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1,
++  /* 0x60 - 0x7f: all but '{' and '}' */
++  R16(1),
++  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1,
++  /* 0x80 - 0xff */
++  R16(1), R16(1), R16(1), R16(1), R16(1), R16(1), R16(1), R16(1),
++#undef R16
++};
++
++/*
++ * Word-at-a-time byte tests: ANY_BYTE_EQ(w, c) is nonzero iff some byte of
++ * w equals c, ANY_BYTE_LT(w, n) iff some byte of w is less than n (n <= 128).
++ */
++#define BYTES_REP(c) ((uint64_t)(unsigned char)(c) * UINT64_C(0x0101010101010101))
++#define ANY_BYTE_ZERO(w) (((w) - BYTES_REP(1)) & ~(w) & BYTES_REP(0x80))
++#define ANY_BYTE_EQ(w, c) ANY_BYTE_ZERO((w) ^ BYTES_REP(c))
++#define ANY_BYTE_LT(w, n) (((w) - BYTES_REP(n)) & ~(w) & BYTES_REP(0x80))
++
++/* Bytes that end a run of plain string content: see scan() */
++static const unsigned char string_stop[256] = {
++  ['"'] = 1, ['\\'] = 1, ['\n'] = 1, ['\036'] = 1,
++};
++
++/*
++ * Find the end of the run of string content starting at q that contains no
++ * byte from string_stop[].  Reports whether the run contains control
++ * characters or non-ASCII bytes.
++ */
++static const char* scan_string_run(const char* q, const char* end,
++                                   int* ctrl_ret, int* nonascii_ret) {
++#ifdef __SSE2__
++  const __m128i quote = _mm_set1_epi8('"');
++  const __m128i backslash = _mm_set1_epi8('\\');
++  const __m128i newline = _mm_set1_epi8('\n');
++  const __m128i rs = _mm_set1_epi8('\036');
++  const __m128i maxctrl = _mm_set1_epi8(0x1F);
++  __m128i bits = _mm_setzero_si128(), ctrl = _mm_setzero_si128();
++  while (end - q >= 16) {
++    __m128i w = _mm_loadu_si128((const __m128i*)q);
++    __m128i stop = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(w, quote),
++                                             _mm_cmpeq_epi8(w, backslash)),
++                                _mm_or_si128(_mm_cmpeq_epi8(w, newline),
++                                             _mm_cmpeq_epi8(w, rs)));
++    if (_mm_movemask_epi8(stop))
++      break;
++    bits = _mm_or_si128(bits, w);
++    ctrl = _mm_or_si128(ctrl, _mm_cmpeq_epi8(_mm_min_epu8(w, maxctrl), w));
++    q += 16;
++  }
++  int has_ctrl = _mm_movemask_epi8(ctrl) != 0;
++  int has_nonascii = _mm_movemask_epi8(bits) != 0;
++#else
++  uint64_t bits = 0, ctrl = 0;
++  while (end - q >= 8) {
++    uint64_t w;
++    memcpy(&w, q, sizeof(w));
++    if (ANY_BYTE_EQ(w, '"') | ANY_BYTE_EQ(w, '\\') |
++        ANY_BYTE_EQ(w, '\n') | ANY_BYTE_EQ(w, '\036'))
++      break;
++    bits |= w;
++    ctrl |= ANY_BYTE_LT(w, 0x20);
++    q += 8;
++  }
++  int has_ctrl = ctrl != 0;
++  int has_nonascii = (bits & BYTES_REP(0x80)) != 0;
++#endif
++  while (q < end && !string_stop[(unsigned char)*q]) {
++    unsigned char c = *q++;
++    has_ctrl |= c < 0x20;
++    has_nonascii |= c >= 0x80;
++  }
++  *ctrl_ret = has_ctrl;
++  *nonascii_ret = has_nonascii;
++  return q;
++}
++
++/* Find the first backslash or control character in [in, end) */
++static char* skip_unescaped(char* in, char* end) {
++#ifdef __SSE2__
++  const __m128i backslash = _mm_set1_epi8('\\');
++  const __m128i maxctrl = _mm_set1_epi8(0x1F);
++  while (end - in >= 16) {
++    __m128i w = _mm_loadu_si128((const __m128i*)in);
++    __m128i stop = _mm_or_si128(_mm_cmpeq_epi8(w, backslash),
++                                _mm_cmpeq_epi8(_mm_min_epu8(w, maxctrl), w));
++    int mask = _mm_movemask_epi8(stop);
++    if (mask)
++      return in + __builtin_ctz(mask);
++    in += 16;
++  }
++#else
++  while (end - in >= 8) {
++    uint64_t w;
++    memcpy(&w, in, sizeof(w));
++    if (ANY_BYTE_LT(w, 0x20) | ANY_BYTE_EQ(w, '\\'))
++      break;
++    in += 8;
++  }
++#endif
++  while (in < end && (unsigned char)*in >= 0x20 && *in != '\\')
++    in++;
++  return in;
++}
++
+ static int unhex4(char* hex) {
+   int r = 0;
+   for (int i=0; i<4; i++) {
+@@ -448,10 +592,28 @@ static int unhex4(char* hex) {
+ 
+ static pfunc found_string(struct jv_parser* p) {
+   char* in = p->tokenbuf;
+-  char* out = p->tokenbuf;
+   char* end = p->tokenbuf + p->tokenpos;
+ 
++  if (!p->string_special) {
++    /* No escapes or control characters: the token is the string */
++    TRY(value(p, p->string_nonascii ?
++                 jv_string_sized(p->tokenbuf, p->tokenpos) :
++                 jvp_string_sized_valid(p->tokenbuf, p->tokenpos)));
++    p->tokenpos = 0;
++    return 0;
++  }
++
++  char* out = in;
++
+   while (in < end) {
++    /* Move the next run that needs no unescaping (the first stays in place) */
++    char* run = in;
++    in = skip_unescaped(in, end);
++    if (out != run)
++      memmove(out, run, in - run);
++    out += in - run;
++    if (in == end)
++      break;
+     char c = *in++;
+     if (c == '\\') {
+       if (in >= end)
+@@ -690,6 +852,8 @@ static pfunc scan(struct jv_parser* p, char ch, jv* out) {
+       break;
+     case QUOTE:
+       p->st = JV_PARSER_STRING;
++      p->string_special = 0;
++      p->string_nonascii = 0;
+       break;
+     case STRUCTURE:
+       TRY(token(p, ch));
+@@ -705,6 +869,7 @@ static pfunc scan(struct jv_parser* p, char ch, jv* out) {
+       if (check_done(p, out)) answer = OK;
+     } else {
+       TRY(tokenadd(p, ch));
++      p->string_special = 1;
+       if (ch == '\\' && p->st == JV_PARSER_STRING) {
+         p->st = JV_PARSER_STRING_ESCAPE;
+       } else {
+@@ -765,6 +930,64 @@ jv jv_parser_next(struct jv_parser* p) {
+   char ch;
+   presult msg = 0;
+   while (!msg && p->curr_buf_pos < p->curr_buf_length) {
++    if (p->st == JV_PARSER_STRING) {
++      /*
++       * Inside a string, append every byte up to the next one that scan()
++       * treats specially in a single step.  This has the same effect as
++       * feeding the bytes to scan() one at a time.
++       */
++      const char* start = p->curr_buf + p->curr_buf_pos;
++      const char* end = p->curr_buf + p->curr_buf_length;
++      const char* q = start;
++      int ctrl = 0, nonascii = 0, escaped = 0;
++      while (1) {
++        int run_ctrl, run_nonascii;
++        q = scan_string_run(q, end, &run_ctrl, &run_nonascii);
++        ctrl |= run_ctrl;
++        nonascii |= run_nonascii;
++        // An escape sequence: the backslash and the next byte (unless that
++        // is a newline or RS, which scan() has to see)
++        if (end - q >= 2 && q[0] == '\\' && q[1] != '\n' && q[1] != '\036') {
++          escaped = 1;
++          q += 2;
++          continue;
++        }
++        break;
++      }
++      int n = q - start;
++      if (n > 0 && tokenreserve(p, n)) {
++        if (ctrl || escaped)
++          p->string_special = 1;
++        if (nonascii)
++          p->string_nonascii = 1;
++        memcpy(p->tokenbuf + p->tokenpos, start, n);
++        p->tokenpos += n;
++        p->column += n;
++        p->last_ch_was_ws = 0;
++        p->curr_buf_pos += n;
++        continue;
++      }
++    } else if (p->st == JV_PARSER_NORMAL && !(p->flags & JV_PARSE_STREAMING) &&
++               !(p->stackpos == 0 && jv_is_valid(p->next))) {
++      /*
++       * Likewise for the characters of a literal (number, true, ...): scan()
++       * would only append them to the token.
++       */
++      const char* start = p->curr_buf + p->curr_buf_pos;
++      const char* end = p->curr_buf + p->curr_buf_length;
++      const char* q = start;
++      while (q < end && literal_char[(unsigned char)*q])
++        q++;
++      int n = q - start;
++      if (n > 0 && tokenreserve(p, n)) {
++        memcpy(p->tokenbuf + p->tokenpos, start, n);
++        p->tokenpos += n;
++        p->column += n;
++        p->last_ch_was_ws = 0;
++        p->curr_buf_pos += n;
++        continue;
++      }
++    }
+     ch = p->curr_buf[p->curr_buf_pos++];
+     if (p->st == JV_PARSER_WAITING_FOR_RS) {
+       if (ch == '\n') {
+diff --git a/src/jv_print.c b/src/jv_print.c
+index 9492420..66af17d 100644
+--- a/src/jv_print.c
++++ b/src/jv_print.c
+@@ -1,6 +1,10 @@
+ #include <assert.h>
+ #include <stdio.h>
+ #include <float.h>
++#include <stdint.h>
++#ifdef __SSE2__
++#include <emmintrin.h>
++#endif
+ #include <string.h>
+ 
+ #include "jv.h"
+@@ -89,74 +93,240 @@ int jq_set_colors(const char *code_str) {
+   return 1;
+ }
+ 
+-static void put_buf(const char *s, int len, FILE *fout, jv *strout, int is_tty) {
+-  if (strout) {
+-    *strout = jv_string_append_buf(*strout, s, len);
++/*
++ * Output is accumulated in a buffer and handed to stdio (or appended to the
++ * result string) in large chunks.  A chunk passed to put_buf() is never
++ * split across two flushes, so multi-byte characters stay intact.  Small
++ * outputs use a buffer on the stack; once it fills up a larger one is
++ * allocated.
++ */
++#define DUMP_SMALL_BUF_SIZE 4096
++#define DUMP_LARGE_BUF_SIZE 65536
++
++struct dump_out {
++  FILE *F;
++  jv *S;
++  int T;
++  char *buf;
++  size_t n;
++  size_t cap;
++  char small_buf[DUMP_SMALL_BUF_SIZE];
++};
++
++static void dump_init(struct dump_out *O, FILE *F, jv *S, int T) {
++  O->F = F;
++  O->S = S;
++  O->T = T;
++  O->buf = O->small_buf;
++  O->n = 0;
++  O->cap = sizeof(O->small_buf);
++}
++
++static void dump_write(struct dump_out *O, const char *s, size_t len) {
++  if (O->S) {
++    /* Everything printed is valid UTF-8 */
++    *O->S = jvp_string_append_valid(*O->S, s, len);
+   } else {
+-    if (len == -1)
+-      len = strlen(s);
+-    priv_fwrite(s, len, fout, is_tty); /* see util.h */
++    priv_fwrite(s, len, O->F, O->T); /* see util.h */
+   }
+ }
+ 
+-static void put_char(char c, FILE* fout, jv* strout, int T) {
+-  put_buf(&c, 1, fout, strout, T);
++static void dump_flush(struct dump_out *O) {
++  if (O->n == 0)
++    return;
++  dump_write(O, O->buf, O->n);
++  O->n = 0;
+ }
+ 
+-static void put_str(const char* s, FILE* fout, jv* strout, int T) {
+-  put_buf(s, strlen(s), fout, strout, T);
++static void dump_finish(struct dump_out *O) {
++  dump_flush(O);
++  if (O->buf != O->small_buf)
++    jv_mem_free(O->buf);
+ }
+ 
+-static void put_indent(int n, int flags, FILE* fout, jv* strout, int T) {
++/* Make room in a full buffer */
++static void dump_make_room(struct dump_out *O) {
++  if (O->buf == O->small_buf) {
++    O->buf = jv_mem_alloc(DUMP_LARGE_BUF_SIZE);
++    O->cap = DUMP_LARGE_BUF_SIZE;
++    memcpy(O->buf, O->small_buf, O->n);
++  } else {
++    dump_flush(O);
++  }
++}
++
++static void put_buf(const char *s, size_t len, struct dump_out *O) {
++  if (len > O->cap - O->n) {
++    dump_make_room(O);
++    if (len > O->cap - O->n) {
++      dump_flush(O);
++      if (len >= O->cap) {
++        dump_write(O, s, len);
++        return;
++      }
++    }
++  }
++  memcpy(O->buf + O->n, s, len);
++  O->n += len;
++}
++
++static inline void put_char(char c, struct dump_out *O) {
++  if (O->n == O->cap)
++    dump_make_room(O);
++  O->buf[O->n++] = c;
++}
++
++static void put_str(const char* s, struct dump_out *O) {
++  put_buf(s, strlen(s), O);
++}
++
++static void put_indent(int n, int flags, struct dump_out *O) {
+   if (flags & JV_PRINT_TAB) {
+     while (n--)
+-      put_char('\t', fout, strout, T);
++      put_char('\t', O);
+   } else {
+     n *= ((flags & (JV_PRINT_SPACE0 | JV_PRINT_SPACE1 | JV_PRINT_SPACE2)) >> 8);
+     while (n--)
+-      put_char(' ', fout, strout, T);
++      put_char(' ', O);
++  }
++}
++
++/*
++ * Word-at-a-time byte tests: ANY_BYTE_EQ(w, c) is nonzero iff some byte of
++ * w equals c, ANY_BYTE_LT(w, n) iff some byte of w is less than n (n <= 128).
++ */
++#define BYTES_REP(c) ((uint64_t)(unsigned char)(c) * UINT64_C(0x0101010101010101))
++#define ANY_BYTE_ZERO(w) (((w) - BYTES_REP(1)) & ~(w) & BYTES_REP(0x80))
++#define ANY_BYTE_EQ(w, c) ANY_BYTE_ZERO((w) ^ BYTES_REP(c))
++#define ANY_BYTE_LT(w, n) (((w) - BYTES_REP(n)) & ~(w) & BYTES_REP(0x80))
++
++/* 1 for bytes that can be copied verbatim inside a JSON string */
++static const unsigned char plain_ascii[256] = {
++#define R8(v) v, v, v, v, v, v, v, v
++  /* 0x00 - 0x1f: control characters */
++  R8(0), R8(0), R8(0), R8(0),
++  /* 0x20 - 0x7f: printable, except '"', '\\' and DEL */
++  1, 1, 0, 1, 1, 1, 1, 1, R8(1), R8(1), R8(1),
++  R8(1), R8(1), R8(1), 1, 1, 1, 1, 0, 1, 1, 1,
++  R8(1), R8(1), R8(1), 1, 1, 1, 1, 1, 1, 1, 0,
++  /* 0x80 - 0xff: non-ASCII */
++  R8(0), R8(0), R8(0), R8(0), R8(0), R8(0), R8(0), R8(0),
++  R8(0), R8(0), R8(0), R8(0), R8(0), R8(0), R8(0), R8(0),
++#undef R8
++};
++
++/*
++ * Length of the well-formed UTF-8 sequence starting at p (whose first byte
++ * is >= 0x80), or 0 if it is not well-formed.
++ */
++static inline int utf8_valid_len(const unsigned char *p, const unsigned char *end) {
++  unsigned char c = p[0];
++  if (c >= 0xC2 && c <= 0xDF) {
++    if (end - p >= 2 && (p[1] & 0xC0) == 0x80)
++      return 2;
++  } else if (c >= 0xE0 && c <= 0xEF) {
++    if (end - p >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
++      if (c == 0xE0 && p[1] < 0xA0) return 0;  /* overlong */
++      if (c == 0xED && p[1] > 0x9F) return 0;  /* surrogate */
++      return 3;
++    }
++  } else if (c >= 0xF0 && c <= 0xF4) {
++    if (end - p >= 4 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
++        (p[3] & 0xC0) == 0x80) {
++      if (c == 0xF0 && p[1] < 0x90) return 0;  /* overlong */
++      if (c == 0xF4 && p[1] > 0x8F) return 0;  /* > U+10FFFF */
++      return 4;
++    }
+   }
++  return 0;
+ }
+ 
+-static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
++static void jvp_dump_string(jv str, int ascii_only, struct dump_out* O) {
+   assert(jv_get_kind(str) == JV_KIND_STRING);
+   const char* i = jv_string_value(str);
+   const char* end = i + jv_string_length_bytes(jv_copy(str));
+   const char* cstart;
+   int c = 0;
+   char buf[32];
+-  put_char('"', F, S, T);
+-  while ((i = jvp_utf8_next((cstart = i), end, &c))) {
++  put_char('"', O);
++  while (i < end) {
++    /* Copy the longest run of characters that need no escaping at once */
++    const char* run = i;
++#ifdef __SSE2__
++    while (end - i >= 16) {
++      __m128i w = _mm_loadu_si128((const __m128i*)i);
++      /* signed comparison: catches both controls and non-ASCII bytes */
++      __m128i stop = _mm_or_si128(
++          _mm_or_si128(_mm_cmplt_epi8(w, _mm_set1_epi8(0x20)),
++                       _mm_cmpeq_epi8(w, _mm_set1_epi8(0x7F))),
++          _mm_or_si128(_mm_cmpeq_epi8(w, _mm_set1_epi8('"')),
++                       _mm_cmpeq_epi8(w, _mm_set1_epi8('\\'))));
++      int mask = _mm_movemask_epi8(stop);
++      if (mask) {
++        i += __builtin_ctz(mask);
++        break;
++      }
++      i += 16;
++    }
++#else
++    while (end - i >= 8) {
++      uint64_t w;
++      memcpy(&w, i, sizeof(w));
++      if (ANY_BYTE_LT(w, 0x20) | ANY_BYTE_EQ(w, '"') | ANY_BYTE_EQ(w, '\\') |
++          ANY_BYTE_EQ(w, 0x7F) | (w & BYTES_REP(0x80)))
++        break;
++      i += 8;
++    }
++#endif
++    while (i < end) {
++      const unsigned char *u = (const unsigned char *)i;
++      if (plain_ascii[*u]) {
++        i++;
++      } else if (*u >= 0x80 && !ascii_only) {
++        int l = utf8_valid_len(u, (const unsigned char *)end);
++        if (l == 0)
++          break;
++        i += l;
++      } else {
++        break;
++      }
++    }
++    if (i != run)
++      put_buf(run, i - run, O);
++    if (i == end)
++      break;
++
++    i = jvp_utf8_next((cstart = i), end, &c);
+     assert(c != -1);
+     int unicode_escape = 0;
+     if (0x20 <= c && c <= 0x7E) {
+       // printable ASCII
+       if (c == '"' || c == '\\') {
+-        put_char('\\', F, S, T);
++        put_char('\\', O);
+       }
+-      put_char(c, F, S, T);
++      put_char(c, O);
+     } else if (c < 0x20 || c == 0x7F) {
+       // ASCII control character
+       switch (c) {
+       case '\b':
+-        put_char('\\', F, S, T);
+-        put_char('b', F, S, T);
++        put_char('\\', O);
++        put_char('b', O);
+         break;
+       case '\t':
+-        put_char('\\', F, S, T);
+-        put_char('t', F, S, T);
++        put_char('\\', O);
++        put_char('t', O);
+         break;
+       case '\r':
+-        put_char('\\', F, S, T);
+-        put_char('r', F, S, T);
++        put_char('\\', O);
++        put_char('r', O);
+         break;
+       case '\n':
+-        put_char('\\', F, S, T);
+-        put_char('n', F, S, T);
++        put_char('\\', O);
++        put_char('n', O);
+         break;
+       case '\f':
+-        put_char('\\', F, S, T);
+-        put_char('f', F, S, T);
++        put_char('\\', O);
++        put_char('f', O);
+         break;
+       default:
+         unicode_escape = 1;
+@@ -166,7 +336,7 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+       if (ascii_only) {
+         unicode_escape = 1;
+       } else {
+-        put_buf(cstart, i - cstart, F, S, T);
++        put_buf(cstart, i - cstart, O);
+       }
+     }
+     if (unicode_escape) {
+@@ -178,75 +348,75 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+                 0xD800 | ((c & 0xffc00) >> 10),
+                 0xDC00 | (c & 0x003ff));
+       }
+-      put_str(buf, F, S, T);
++      put_str(buf, O);
+     }
+   }
+   assert(c != -1);
+-  put_char('"', F, S, T);
++  put_char('"', O);
+ }
+ 
+-static void put_refcnt(struct dtoa_context* C, int refcnt, FILE *F, jv* S, int T){
++static void put_refcnt(struct dtoa_context* C, int refcnt, struct dump_out* O){
+   char buf[JVP_DTOA_FMT_MAX_LEN];
+-  put_char(' ', F, S, T);
+-  put_char('(', F, S, T);
+-  put_str(jvp_dtoa_fmt(C, buf, refcnt), F, S, T);
+-  put_char(')', F, S, T);
++  put_char(' ', O);
++  put_char('(', O);
++  put_str(jvp_dtoa_fmt(C, buf, refcnt), O);
++  put_char(')', O);
+ }
+ 
+-static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, FILE* F, jv* S) {
++static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, struct dump_out* O) {
+   char buf[JVP_DTOA_FMT_MAX_LEN];
+   const char* color = 0;
+   double refcnt = (flags & JV_PRINT_REFCOUNT) ? jv_get_refcnt(x) - 1 : -1;
+   if ((flags & JV_PRINT_COLOR) && jv_get_kind(x) != JV_KIND_INVALID) {
+     color = colors[(int)jv_get_kind(x) - 1];
+-    put_str(color, F, S, flags & JV_PRINT_ISATTY);
++    put_str(color, O);
+   }
+   if (indent > MAX_PRINT_DEPTH) {
+-    put_str("<skipped: too deep>", F, S, flags & JV_PRINT_ISATTY);
++    put_str("<skipped: too deep>", O);
+   } else switch (jv_get_kind(x)) {
+   default:
+   case JV_KIND_INVALID:
+     if (flags & JV_PRINT_INVALID) {
+       jv msg = jv_invalid_get_msg(jv_copy(x));
+       if (jv_get_kind(msg) == JV_KIND_STRING) {
+-        put_str("<invalid:", F, S, flags & JV_PRINT_ISATTY);
+-        jvp_dump_string(msg, flags | JV_PRINT_ASCII, F, S, flags & JV_PRINT_ISATTY);
+-        put_char('>', F, S, flags & JV_PRINT_ISATTY);
++        put_str("<invalid:", O);
++        jvp_dump_string(msg, flags | JV_PRINT_ASCII, O);
++        put_char('>', O);
+       } else {
+-        put_str("<invalid>", F, S, flags & JV_PRINT_ISATTY);
++        put_str("<invalid>", O);
+       }
+     } else {
+       assert(0 && "Invalid value");
+     }
+     break;
+   case JV_KIND_NULL:
+-    put_str("null", F, S, flags & JV_PRINT_ISATTY);
++    put_str("null", O);
+     break;
+   case JV_KIND_FALSE:
+-    put_str("false", F, S, flags & JV_PRINT_ISATTY);
++    put_str("false", O);
+     break;
+   case JV_KIND_TRUE:
+-    put_str("true", F, S, flags & JV_PRINT_ISATTY);
++    put_str("true", O);
+     break;
+   case JV_KIND_NUMBER: {
+     if (jvp_number_is_nan(x)) {
+-      jv_dump_term(C, jv_null(), flags, indent, F, S);
++      jv_dump_term(C, jv_null(), flags, indent, O);
+     } else {
+ #ifdef USE_DECNUM
+       const char * literal_data = jv_number_get_literal(x);
+       if (literal_data) {
+-        put_str(literal_data, F, S, flags & JV_PRINT_ISATTY);
++        put_str(literal_data, O);
+       } else {
+ #endif
+         double d = jv_number_value(x);
+         if (d != d) {
+           // JSON doesn't have NaN, so we'll render it as "null"
+-          put_str("null", F, S, flags & JV_PRINT_ISATTY);
++          put_str("null", O);
+         } else {
+           // Normalise infinities to something we can print in valid JSON
+           if (d > DBL_MAX) d = DBL_MAX;
+           if (d < -DBL_MAX) d = -DBL_MAX;
+-          put_str(jvp_dtoa_fmt(C, buf, d), F, S, flags & JV_PRINT_ISATTY);
++          put_str(jvp_dtoa_fmt(C, buf, d), O);
+         }
+       }
+ #ifdef USE_DECNUM
+@@ -255,44 +425,44 @@ static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, FI
+     break;
+   }
+   case JV_KIND_STRING:
+-    jvp_dump_string(x, flags & JV_PRINT_ASCII, F, S, flags & JV_PRINT_ISATTY);
++    jvp_dump_string(x, flags & JV_PRINT_ASCII, O);
+     if (flags & JV_PRINT_REFCOUNT)
+-      put_refcnt(C, refcnt, F, S, flags & JV_PRINT_ISATTY);
++      put_refcnt(C, refcnt, O);
+     break;
+   case JV_KIND_ARRAY: {
+     if (jv_array_length(jv_copy(x)) == 0) {
+-      put_str("[]", F, S, flags & JV_PRINT_ISATTY);
++      put_str("[]", O);
+       break;
+     }
+-    put_char('[', F, S, flags & JV_PRINT_ISATTY);
++    put_char('[', O);
+     jv_array_foreach(x, i, elem) {
+       if (i!=0) {
+-        if (color) put_str(color, F, S, flags & JV_PRINT_ISATTY);
+-        put_char(',', F, S, flags & JV_PRINT_ISATTY);
++        if (color) put_str(color, O);
++        put_char(',', O);
+       }
+-      if (color) put_str(COLRESET, F, S, flags & JV_PRINT_ISATTY);
++      if (color) put_str(COLRESET, O);
+       if (flags & JV_PRINT_PRETTY) {
+-        put_char('\n', F, S, flags & JV_PRINT_ISATTY);
+-        put_indent(indent + 1, flags, F, S, flags & JV_PRINT_ISATTY);
++        put_char('\n', O);
++        put_indent(indent + 1, flags, O);
+       }
+-      jv_dump_term(C, elem, flags, indent + 1, F, S);
++      jv_dump_term(C, elem, flags, indent + 1, O);
+     }
+     if (flags & JV_PRINT_PRETTY) {
+-      put_char('\n', F, S, flags & JV_PRINT_ISATTY);
+-      put_indent(indent, flags, F, S, flags & JV_PRINT_ISATTY);
++      put_char('\n', O);
++      put_indent(indent, flags, O);
+     }
+-    if (color) put_str(color, F, S, flags & JV_PRINT_ISATTY);
+-    put_char(']', F, S, flags & JV_PRINT_ISATTY);
++    if (color) put_str(color, O);
++    put_char(']', O);
+     if (flags & JV_PRINT_REFCOUNT)
+-      put_refcnt(C, refcnt, F, S, flags & JV_PRINT_ISATTY);
++      put_refcnt(C, refcnt, O);
+     break;
+   }
+   case JV_KIND_OBJECT: {
+     if (jv_object_length(jv_copy(x)) == 0) {
+-      put_str("{}", F, S, flags & JV_PRINT_ISATTY);
++      put_str("{}", O);
+       break;
+     }
+-    put_char('{', F, S, flags & JV_PRINT_ISATTY);
++    put_char('{', O);
+     int first = 1;
+     int i = 0;
+     jv keyset = jv_null();
+@@ -323,48 +493,51 @@ static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, FI
+       }
+ 
+       if (!first) {
+-        if (color) put_str(color, F, S, flags & JV_PRINT_ISATTY);
+-        put_char(',', F, S, flags & JV_PRINT_ISATTY);
++        if (color) put_str(color, O);
++        put_char(',', O);
+       }
+-      if (color) put_str(COLRESET, F, S, flags & JV_PRINT_ISATTY);
++      if (color) put_str(COLRESET, O);
+       if (flags & JV_PRINT_PRETTY) {
+-        put_char('\n', F, S, flags & JV_PRINT_ISATTY);
+-        put_indent(indent + 1, flags, F, S, flags & JV_PRINT_ISATTY);
++        put_char('\n', O);
++        put_indent(indent + 1, flags, O);
+       }
+ 
+       first = 0;
+-      if (color) put_str(FIELD_COLOR, F, S, flags & JV_PRINT_ISATTY);
+-      jvp_dump_string(key, flags & JV_PRINT_ASCII, F, S, flags & JV_PRINT_ISATTY);
++      if (color) put_str(FIELD_COLOR, O);
++      jvp_dump_string(key, flags & JV_PRINT_ASCII, O);
+       jv_free(key);
+-      if (color) put_str(COLRESET, F, S, flags & JV_PRINT_ISATTY);
++      if (color) put_str(COLRESET, O);
+ 
+-      if (color) put_str(color, F, S, flags & JV_PRINT_ISATTY);
+-      put_char(':', F, S, flags & JV_PRINT_ISATTY);
+-      if (color) put_str(COLRESET, F, S, flags & JV_PRINT_ISATTY);
++      if (color) put_str(color, O);
++      put_char(':', O);
++      if (color) put_str(COLRESET, O);
+       if (flags & JV_PRINT_PRETTY) {
+-        put_char(' ', F, S, flags & JV_PRINT_ISATTY);
++        put_char(' ', O);
+       }
+ 
+-      jv_dump_term(C, value, flags, indent + 1, F, S);
++      jv_dump_term(C, value, flags, indent + 1, O);
+     }
+     if (flags & JV_PRINT_PRETTY) {
+-      put_char('\n', F, S, flags & JV_PRINT_ISATTY);
+-      put_indent(indent, flags, F, S, flags & JV_PRINT_ISATTY);
++      put_char('\n', O);
++      put_indent(indent, flags, O);
+     }
+-    if (color) put_str(color, F, S, flags & JV_PRINT_ISATTY);
+-    put_char('}', F, S, flags & JV_PRINT_ISATTY);
++    if (color) put_str(color, O);
++    put_char('}', O);
+     if (flags & JV_PRINT_REFCOUNT)
+-      put_refcnt(C, refcnt, F, S, flags & JV_PRINT_ISATTY);
++      put_refcnt(C, refcnt, O);
+   }
+   }
+   jv_free(x);
+   if (color) {
+-    put_str(COLRESET, F, S, flags & JV_PRINT_ISATTY);
++    put_str(COLRESET, O);
+   }
+ }
+ 
+ void jv_dumpf(jv x, FILE *f, int flags) {
+-  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, f, 0);
++  struct dump_out O;
++  dump_init(&O, f, 0, flags & JV_PRINT_ISATTY);
++  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, &O);
++  dump_finish(&O);
+ }
+ 
+ void jv_dump(jv x, int flags) {
+@@ -381,7 +554,10 @@ void jv_show(jv x, int flags) {
+ 
+ jv jv_dump_string(jv x, int flags) {
+   jv s = jv_string("");
+-  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, 0, &s);
++  struct dump_out O;
++  dump_init(&O, 0, &s, flags & JV_PRINT_ISATTY);
++  jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, &O);
++  dump_finish(&O);
+   return s;
+ }
+ 
+diff --git a/src/jv_private.h b/src/jv_private.h
+index 066520f..ee5e975 100644
+--- a/src/jv_private.h
++++ b/src/jv_private.h
+@@ -3,5 +3,7 @@
+ 
+ int jvp_number_cmp(jv, jv);
+ int jvp_number_is_nan(jv);
++jv jvp_string_sized_valid(const char*, int);
++jv jvp_string_append_valid(jv, const char*, int);
+ 
+ #endif //JV_PRIVATE
+diff --git a/src/jv_unicode.c b/src/jv_unicode.c
+index 89d90ea..6ad30fd 100644
+--- a/src/jv_unicode.c
++++ b/src/jv_unicode.c
+@@ -1,5 +1,7 @@
+ #include <stdio.h>
+ #include <assert.h>
++#include <stdint.h>
++#include <string.h>
+ #include "jv_unicode.h"
+ #include "jv_utf8_tables.h"
+ 
+@@ -77,7 +79,45 @@ const char* jvp_utf8_next(const char* in, const char* end, int* codepoint_ret) {
+ 
+ int jvp_utf8_is_valid(const char* in, const char* end) {
+   int codepoint;
+-  while ((in = jvp_utf8_next(in, end, &codepoint))) {
++  while (in < end) {
++    /* Skip ASCII, eight bytes at a time */
++    while (end - in >= 8) {
++      uint64_t w;
++      memcpy(&w, in, sizeof(w));
++      if (w & UINT64_C(0x8080808080808080))
++        break;
++      in += 8;
++    }
++    if (in == end)
++      break;
++    const unsigned char* u = (const unsigned char*)in;
++    if (!(u[0] & 0x80)) {
++      in++;
++      continue;
++    }
++    /* Fast path for well-formed multi-byte sequences */
++    if (u[0] >= 0xC2 && u[0] <= 0xDF) {
++      if (end - in >= 2 && (u[1] & 0xC0) == 0x80) {
++        in += 2;
++        continue;
++      }
++    } else if (u[0] >= 0xE0 && u[0] <= 0xEF) {
++      if (end - in >= 3 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80 &&
++          !(u[0] == 0xE0 && u[1] < 0xA0) &&   /* overlong */
++          !(u[0] == 0xED && u[1] > 0x9F)) {   /* surrogate */
++        in += 3;
++        continue;
++      }
++    } else if (u[0] >= 0xF0 && u[0] <= 0xF4) {
++      if (end - in >= 4 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80 &&
++          (u[3] & 0xC0) == 0x80 &&
++          !(u[0] == 0xF0 && u[1] < 0x90) &&   /* overlong */
++          !(u[0] == 0xF4 && u[1] > 0x8F)) {   /* > U+10FFFF */
++        in += 4;
++        continue;
++      }
++    }
++    in = jvp_utf8_next(in, end, &codepoint);
+     if (codepoint == -1) return 0;
+   }
+   return 1;
+diff --git a/src/util.c b/src/util.c
+index 25046c3..033aaba 100644
+--- a/src/util.c
++++ b/src/util.c
+@@ -191,6 +191,7 @@ struct jq_util_input_state {
+   jv slurped;
+   char buf[4096];
+   size_t buf_valid_len;
++  size_t buf_dirty_len; // buf[buf_dirty_len..] is known to be all 0xff
+   jv current_filename;
+   size_t current_line;
+   int at_file_start;
+@@ -211,6 +212,7 @@ jq_util_input_state *jq_util_input_init(jq_util_msg_cb err_cb, void *err_cb_data
+   new_state->err_cb_data = err_cb_data;
+   new_state->slurped = jv_invalid();
+   new_state->current_filename = jv_invalid();
++  new_state->buf_dirty_len = sizeof(new_state->buf);
+ 
+   return new_state;
+ }
+@@ -297,7 +299,9 @@ static int jq_util_input_read_more(jq_util_input_state *state) {
+   state->buf_valid_len = 0;
+   if (state->current_input) {
+     char *res;
+-    memset(state->buf, 0xff, sizeof(state->buf));
++    // Only the part written by the previous read needs to be reset
++    memset(state->buf, 0xff, state->buf_dirty_len);
++    state->buf_dirty_len = sizeof(state->buf);
+ 
+     const int max_utf8_len = 4;
+     const int max_gets_len = sizeof(state->buf) - max_utf8_len;
+@@ -308,6 +312,8 @@ static int jq_util_input_read_more(jq_util_input_state *state) {
+       state->buf[0] = 0;
+       if (ferror(state->current_input))
+         state->failures++;
++      else
++        state->buf_dirty_len = 1;
+     } else {
+       const char *p = memchr(state->buf, '\n', max_gets_len);
+ 
+@@ -341,8 +347,10 @@ static int jq_util_input_read_more(jq_util_input_state *state) {
+         if (jvp_utf8_backtrack(end - 1, state->buf, &len) && len > 0) {
+           state->buf_valid_len += fread(end, 1, len, state->current_input);
+         }
++        state->buf_dirty_len = MAX(state->buf_valid_len, (size_t)max_gets_len);
+       } else {
+         state->buf_valid_len = (p - state->buf) + 1;
++        state->buf_dirty_len = state->buf_valid_len + 1;
+       }
+     }
+     if (state->at_file_start) {

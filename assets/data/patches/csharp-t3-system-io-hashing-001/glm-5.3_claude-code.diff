@@ -1,0 +1,444 @@
+diff --git a/src/System/IO/Hashing/XxHash3.cs b/src/System/IO/Hashing/XxHash3.cs
+index f156950..5a53ca6 100644
+--- a/src/System/IO/Hashing/XxHash3.cs
++++ b/src/System/IO/Hashing/XxHash3.cs
+@@ -264,12 +264,11 @@ namespace System.IO.Hashing
+                         stripes -= stripesToEnd;
+ 
+                         // Consume entire blocks.
+-                        while (stripes >= NumStripesPerBlock)
++                        if (stripes >= NumStripesPerBlock)
+                         {
+-                            Accumulate(accumulators, sourcePtr + sourceIndex, secret, NumStripesPerBlock);
+-                            ScrambleAccumulators(accumulators, secret + (SecretLengthBytes - StripeLengthBytes));
+-                            sourceIndex += NumStripesPerBlock * StripeLengthBytes;
+-                            stripes -= NumStripesPerBlock;
++                            int wholeBlocks = (int)(stripes / NumStripesPerBlock);
++                            sourceIndex += (int)ProcessBlocks(accumulators, sourcePtr + sourceIndex, secret, wholeBlocks);
++                            stripes -= (ulong)wholeBlocks * NumStripesPerBlock;
+                         }
+ 
+                         // Consume complete stripes in the last partial block.
+@@ -283,11 +282,19 @@ namespace System.IO.Hashing
+                     }
+                     else if (source.Length - sourceIndex > InternalBufferLengthBytes)
+                     {
+-                        // Content to consume <= block size. Consume source by a multiple of internal buffer size.
++                        // Content to consume <= block size. Consume as many stripes as fit into the current block,
++                        // up to what the source provides, in as few ConsumeStripes calls as possible.
+                         do
+                         {
+-                            ConsumeStripes(accumulators, ref _state.StripesProcessedInCurrentBlock, NumStripesPerBlock, sourcePtr + sourceIndex, InternalBufferStripes, secret);
+-                            sourceIndex += InternalBufferLengthBytes;
++                            ulong stripesToBlockEnd = NumStripesPerBlock - _state.StripesProcessedInCurrentBlock;
++                            // Never consume the stripe containing the final byte: it is reprocessed from the
++                            // buffer tail when the hash is finalized, so it must remain in the unconsumed tail.
++                            ulong stripesAvailable = (ulong)(source.Length - sourceIndex - 1) / StripeLengthBytes;
++                            ulong stripes = Math.Min(stripesToBlockEnd, stripesAvailable);
++                            Debug.Assert(stripes > 0);
++
++                            ConsumeStripes(accumulators, ref _state.StripesProcessedInCurrentBlock, NumStripesPerBlock, sourcePtr + sourceIndex, stripes, secret);
++                            sourceIndex += (int)stripes * StripeLengthBytes;
+                         }
+                         while (source.Length - sourceIndex > InternalBufferLengthBytes);
+ 
+@@ -573,11 +580,9 @@ namespace System.IO.Hashing
+                 int blocksNum = (int)((length - 1) / BlockLen);
+ 
+                 uint offset = 0;
+-                for (int i = 0; i < blocksNum; i++)
++                if (blocksNum != 0)
+                 {
+-                    Accumulate(accumulators, source + offset, secret, StripesPerBlock);
+-                    ScrambleAccumulators(accumulators, secret + (SecretLengthBytes - StripeLengthBytes));
+-                    offset += BlockLen;
++                    offset = ProcessBlocks(accumulators, source, secret, blocksNum);
+                 }
+ 
+                 int stripesNumber = (int)((length - 1 - offset) / StripeLengthBytes);
+@@ -588,6 +593,132 @@ namespace System.IO.Hashing
+             }
+         }
+ 
++        /// <summary>
++        /// Processes <paramref name="blocks"/> whole blocks (a block is <see cref="StripeLengthBytes"/> * <see cref="NumStripesPerBlock"/> bytes),
++        /// scrambling the accumulators after each, and returns the number of bytes consumed.
++        /// </summary>
++        /// <remarks>
++        /// When the vector paths are available the accumulators live in registers for the entire run of blocks,
++        /// avoiding a store/load turnaround at every block boundary.
++        /// </remarks>
++        private static uint ProcessBlocks(ulong* accumulators, byte* source, byte* secret, int blocks)
++        {
++            Debug.Assert(blocks > 0);
++
++            const int BlockLen = StripeLengthBytes * NumStripesPerBlock;
++            const int ScrambleSecretOffset = SecretLengthBytes - StripeLengthBytes;
++
++#if NET7_0_OR_GREATER
++            if (Vector256.IsHardwareAccelerated && BitConverter.IsLittleEndian)
++            {
++                ProcessBlocksVector256(accumulators, source, secret, blocks);
++                return (uint)(blocks * BlockLen);
++            }
++
++            if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
++            {
++                ProcessBlocksVector128(accumulators, source, secret, blocks);
++                return (uint)(blocks * BlockLen);
++            }
++#endif
++            for (int i = 0; i < blocks; i++)
++            {
++                Accumulate(accumulators, source, secret, NumStripesPerBlock);
++                ScrambleAccumulators(accumulators, secret + ScrambleSecretOffset);
++                source += BlockLen;
++            }
++            return (uint)(blocks * BlockLen);
++        }
++
++#if NET7_0_OR_GREATER
++        /// <summary>See <see cref="ProcessBlocks"/>.</summary>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void ProcessBlocksVector256(ulong* accumulators, byte* source, byte* secret, int blocks)
++        {
++            Vector256<ulong> acc0 = Vector256.Load(accumulators);
++            Vector256<ulong> acc1 = Vector256.Load(accumulators + 4);
++
++            byte* scrambleSecret = secret + (SecretLengthBytes - StripeLengthBytes);
++
++            for (int i = 0; i < blocks; i++)
++            {
++                // The 16 stripes of a block, unrolled by 4 to amortize the loop control;
++                // the constant offsets fold into the loads' addressing modes.
++                for (int s = 0; s < NumStripesPerBlock; s += 4)
++                {
++                    AccumulateStripeVector256(ref acc0, ref acc1, source, secret);
++                    AccumulateStripeVector256(ref acc0, ref acc1, source + StripeLengthBytes, secret + SecretConsumeRateBytes);
++                    AccumulateStripeVector256(ref acc0, ref acc1, source + (2 * StripeLengthBytes), secret + (2 * SecretConsumeRateBytes));
++                    AccumulateStripeVector256(ref acc0, ref acc1, source + (3 * StripeLengthBytes), secret + (3 * SecretConsumeRateBytes));
++                    source += 4 * StripeLengthBytes;
++                    secret += 4 * SecretConsumeRateBytes;
++                }
++
++                // Scramble: acc = (acc ^ (acc >> 47) ^ key) * P32_1
++                acc0 = MultiplyBySmallConstantVector256(
++                    (acc0 ^ Vector256.ShiftRightLogical(acc0, 47)) ^ Vector256.Load((ulong*)scrambleSecret),
++                    XxHash32.Prime32_1);
++                acc1 = MultiplyBySmallConstantVector256(
++                    (acc1 ^ Vector256.ShiftRightLogical(acc1, 47)) ^ Vector256.Load((ulong*)(scrambleSecret + Vector256<byte>.Count)),
++                    XxHash32.Prime32_1);
++
++                secret -= BlockSecretAdvance; // restart at the block's secret
++            }
++
++            Vector256.Store(acc0, accumulators);
++            Vector256.Store(acc1, accumulators + 4);
++        }
++
++        /// <summary>See <see cref="ProcessBlocks"/>.</summary>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void ProcessBlocksVector128(ulong* accumulators, byte* source, byte* secret, int blocks)
++        {
++            Vector128<ulong> acc0 = Vector128.Load(accumulators);
++            Vector128<ulong> acc1 = Vector128.Load(accumulators + 2);
++            Vector128<ulong> acc2 = Vector128.Load(accumulators + 4);
++            Vector128<ulong> acc3 = Vector128.Load(accumulators + 6);
++
++            byte* scrambleSecret = secret + (SecretLengthBytes - StripeLengthBytes);
++
++            for (int i = 0; i < blocks; i++)
++            {
++                // The 16 stripes of a block, unrolled by 4 to amortize the loop control.
++                for (int s = 0; s < NumStripesPerBlock; s += 4)
++                {
++                    AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source, secret);
++                    AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source + StripeLengthBytes, secret + SecretConsumeRateBytes);
++                    AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source + (2 * StripeLengthBytes), secret + (2 * SecretConsumeRateBytes));
++                    AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source + (3 * StripeLengthBytes), secret + (3 * SecretConsumeRateBytes));
++                    source += 4 * StripeLengthBytes;
++                    secret += 4 * SecretConsumeRateBytes;
++                }
++
++                acc0 = MultiplyBySmallConstantVector128(
++                    (acc0 ^ Vector128.ShiftRightLogical(acc0, 47)) ^ Vector128.Load((ulong*)scrambleSecret),
++                    XxHash32.Prime32_1);
++                acc1 = MultiplyBySmallConstantVector128(
++                    (acc1 ^ Vector128.ShiftRightLogical(acc1, 47)) ^ Vector128.Load((ulong*)(scrambleSecret + Vector128<byte>.Count)),
++                    XxHash32.Prime32_1);
++                acc2 = MultiplyBySmallConstantVector128(
++                    (acc2 ^ Vector128.ShiftRightLogical(acc2, 47)) ^ Vector128.Load((ulong*)(scrambleSecret + (2 * Vector128<byte>.Count))),
++                    XxHash32.Prime32_1);
++                acc3 = MultiplyBySmallConstantVector128(
++                    (acc3 ^ Vector128.ShiftRightLogical(acc3, 47)) ^ Vector128.Load((ulong*)(scrambleSecret + (3 * Vector128<byte>.Count))),
++                    XxHash32.Prime32_1);
++
++                secret -= BlockSecretAdvance;
++            }
++
++            Vector128.Store(acc0, accumulators);
++            Vector128.Store(acc1, accumulators + 2);
++            Vector128.Store(acc2, accumulators + 4);
++            Vector128.Store(acc3, accumulators + 6);
++        }
++
++        /// <summary>The number of secret bytes consumed by one block's worth of stripes.</summary>
++        private const int BlockSecretAdvance = NumStripesPerBlock * SecretConsumeRateBytes;
++#endif
++
+         private static void ConsumeStripes(ulong* accumulators, ref ulong stripesSoFar, ulong stripesPerBlock, byte* source, ulong stripes, byte* secret)
+         {
+             Debug.Assert(stripes <= stripesPerBlock); // can handle max 1 scramble per invocation
+@@ -728,12 +859,174 @@ namespace System.IO.Hashing
+         [MethodImpl(MethodImplOptions.NoInlining)]
+         private static void Accumulate(ulong* accumulators, byte* source, byte* secret, int stripesToProcess)
+         {
++            Debug.Assert(stripesToProcess >= 0);
++#if NET7_0_OR_GREATER
++            if (Vector256.IsHardwareAccelerated && BitConverter.IsLittleEndian)
++            {
++                AccumulateStripesVector256(accumulators, source, secret, stripesToProcess);
++                return;
++            }
++
++            if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
++            {
++                AccumulateStripesVector128(accumulators, source, secret, stripesToProcess);
++                return;
++            }
++#endif
+             for (int i = 0; i < stripesToProcess; i++)
+             {
+-                Accumulate512Inlined(accumulators, source + (i * StripeLengthBytes), secret + (i * SecretConsumeRateBytes));
++                Accumulate512(accumulators, source + (i * StripeLengthBytes), secret + (i * SecretConsumeRateBytes));
++            }
++        }
++
++#if NET7_0_OR_GREATER
++        /// <summary>
++        /// Consumes <paramref name="stripesToProcess"/> stripes, keeping the accumulators in vector registers
++        /// for the whole duration instead of loading/storing them once per stripe.
++        /// </summary>
++        /// <remarks>The secret is consumed at a rate of 8 bytes per stripe and never wraps within a single call.</remarks>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void AccumulateStripesVector256(ulong* accumulators, byte* source, byte* secret, int stripesToProcess)
++        {
++            Vector256<ulong> acc0 = Vector256.Load(accumulators);
++            Vector256<ulong> acc1 = Vector256.Load(accumulators + 4);
++
++            // Unrolled by 4 stripes to amortize the loop control; constant offsets fold into the loads' addressing modes.
++            for (int i = stripesToProcess / 4; i != 0; i--)
++            {
++                AccumulateStripeVector256(ref acc0, ref acc1, source, secret);
++                AccumulateStripeVector256(ref acc0, ref acc1, source + StripeLengthBytes, secret + SecretConsumeRateBytes);
++                AccumulateStripeVector256(ref acc0, ref acc1, source + (2 * StripeLengthBytes), secret + (2 * SecretConsumeRateBytes));
++                AccumulateStripeVector256(ref acc0, ref acc1, source + (3 * StripeLengthBytes), secret + (3 * SecretConsumeRateBytes));
++                source += 4 * StripeLengthBytes;
++                secret += 4 * SecretConsumeRateBytes;
++            }
++
++            for (int i = stripesToProcess & 3; i != 0; i--)
++            {
++                AccumulateStripeVector256(ref acc0, ref acc1, source, secret);
++                source += StripeLengthBytes;
++                secret += SecretConsumeRateBytes;
++            }
++
++            Vector256.Store(acc0, accumulators);
++            Vector256.Store(acc1, accumulators + 4);
++        }
++
++        /// <summary>Accumulates a single 64-byte stripe into the two halves of the accumulator vector.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void AccumulateStripeVector256(ref Vector256<ulong> acc0, ref Vector256<ulong> acc1, byte* source, byte* secret)
++        {
++            Vector256<uint> source0 = Vector256.Load((uint*)source);
++            Vector256<uint> source1 = Vector256.Load((uint*)(source + Vector256<byte>.Count));
++            Vector256<uint> sourceKey0 = source0 ^ Vector256.Load((uint*)secret);
++            Vector256<uint> sourceKey1 = source1 ^ Vector256.Load((uint*)(secret + Vector256<byte>.Count));
++
++            acc0 = AccumulateHalfVector256(acc0, source0, sourceKey0);
++            acc1 = AccumulateHalfVector256(acc1, source1, sourceKey1);
++        }
++
++        /// <summary>Computes <c>acc + sum + product</c> for one half of a stripe, using only in-lane shuffles.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector256<ulong> AccumulateHalfVector256(Vector256<ulong> acc, Vector256<uint> source, Vector256<uint> sourceKey)
++        {
++            // The high 32 bits of each 64-bit lane, as the low 32 bits (vpmuludq reads those).
++            Vector256<uint> sourceKeyHigh = Vector256.ShiftRightLogical(sourceKey.AsUInt64(), 32).AsUInt32();
++
++            Vector256<ulong> product = Avx2.IsSupported ?
++                Avx2.Multiply(sourceKey, sourceKeyHigh).AsUInt64() :
++                (sourceKey & Vector256.Create(~0u, 0u, ~0u, 0u, ~0u, 0u, ~0u, 0u)).AsUInt64() * (sourceKeyHigh & Vector256.Create(~0u, 0u, ~0u, 0u, ~0u, 0u, ~0u, 0u)).AsUInt64();
++
++            // Adding the two contributions to each other first keeps only a single add per stripe
++            // on the loop-carried accumulator chain.
++            Vector256<ulong> contribution = SwapAdjacentUInt32Vector256(source).AsUInt64() + product;
++            return acc + contribution;
++        }
++
++        /// <summary>Swaps the two 32-bit halves of every 64-bit lane.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector256<uint> SwapAdjacentUInt32Vector256(Vector256<uint> value)
++        {
++            // vpermilps with an immediate is a single in-lane uop; the general Shuffle requires a cross-lane vpermd.
++            // Control 0x4E selects (2,3,0,1) within each 128-bit half.
++            return Avx.IsSupported ?
++                Avx.Permute(value.AsSingle(), 0b01_00_11_10).AsUInt32() :
++                Vector256.Shuffle(value, Vector256.Create(2u, 3u, 0u, 1u, 6u, 7u, 4u, 5u));
++        }
++
++        /// <summary>See <see cref="AccumulateStripesVector256"/>.</summary>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void AccumulateStripesVector128(ulong* accumulators, byte* source, byte* secret, int stripesToProcess)
++        {
++            Vector128<ulong> acc0 = Vector128.Load(accumulators);
++            Vector128<ulong> acc1 = Vector128.Load(accumulators + 2);
++            Vector128<ulong> acc2 = Vector128.Load(accumulators + 4);
++            Vector128<ulong> acc3 = Vector128.Load(accumulators + 6);
++
++            for (int i = stripesToProcess / 2; i != 0; i--)
++            {
++                AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source, secret);
++                AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source + StripeLengthBytes, secret + SecretConsumeRateBytes);
++                source += 2 * StripeLengthBytes;
++                secret += 2 * SecretConsumeRateBytes;
+             }
++
++            if ((stripesToProcess & 1) != 0)
++            {
++                AccumulateStripeVector128(ref acc0, ref acc1, ref acc2, ref acc3, source, secret);
++            }
++
++            Vector128.Store(acc0, accumulators);
++            Vector128.Store(acc1, accumulators + 2);
++            Vector128.Store(acc2, accumulators + 4);
++            Vector128.Store(acc3, accumulators + 6);
++        }
++
++        /// <summary>Accumulates a single 64-byte stripe into the four quarters of the accumulator vector.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void AccumulateStripeVector128(ref Vector128<ulong> acc0, ref Vector128<ulong> acc1, ref Vector128<ulong> acc2, ref Vector128<ulong> acc3, byte* source, byte* secret)
++        {
++            Vector128<uint> source0 = Vector128.Load((uint*)source);
++            Vector128<uint> source1 = Vector128.Load((uint*)(source + Vector128<byte>.Count));
++            Vector128<uint> source2 = Vector128.Load((uint*)(source + (2 * Vector128<byte>.Count)));
++            Vector128<uint> source3 = Vector128.Load((uint*)(source + (3 * Vector128<byte>.Count)));
++            Vector128<uint> sourceKey0 = source0 ^ Vector128.Load((uint*)secret);
++            Vector128<uint> sourceKey1 = source1 ^ Vector128.Load((uint*)(secret + Vector128<byte>.Count));
++            Vector128<uint> sourceKey2 = source2 ^ Vector128.Load((uint*)(secret + (2 * Vector128<byte>.Count)));
++            Vector128<uint> sourceKey3 = source3 ^ Vector128.Load((uint*)(secret + (3 * Vector128<byte>.Count)));
++
++            acc0 = AccumulateHalfVector128(acc0, source0, sourceKey0);
++            acc1 = AccumulateHalfVector128(acc1, source1, sourceKey1);
++            acc2 = AccumulateHalfVector128(acc2, source2, sourceKey2);
++            acc3 = AccumulateHalfVector128(acc3, source3, sourceKey3);
+         }
+ 
++        /// <summary>Computes <c>acc + sum + product</c> for one quarter of a stripe.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector128<ulong> AccumulateHalfVector128(Vector128<ulong> acc, Vector128<uint> source, Vector128<uint> sourceKey)
++        {
++            Vector128<uint> sourceKeyHigh = Vector128.ShiftRightLogical(sourceKey.AsUInt64(), 32).AsUInt32();
++
++            Vector128<ulong> product = Sse2.IsSupported ?
++                Sse2.Multiply(sourceKey, sourceKeyHigh).AsUInt64() :
++                (sourceKey & Vector128.Create(~0u, 0u, ~0u, 0u)).AsUInt64() * (sourceKeyHigh & Vector128.Create(~0u, 0u, ~0u, 0u)).AsUInt64();
++
++            Vector128<ulong> contribution = SwapAdjacentUInt32Vector128(source).AsUInt64() + product;
++            return acc + contribution;
++        }
++
++        /// <summary>Swaps the two 32-bit halves of every 64-bit lane.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector128<uint> SwapAdjacentUInt32Vector128(Vector128<uint> value)
++        {
++            // pshufd with an immediate is a single uop; the general Shuffle requires a control vector operand.
++            // Control 0x4E selects (2,3,0,1).
++            return Sse2.IsSupported ?
++                Sse2.Shuffle(value, 0b01_00_11_10) :
++                Vector128.Shuffle(value, Vector128.Create(2u, 3u, 0u, 1u));
++        }
++#endif
++
+         [MethodImpl(MethodImplOptions.NoInlining)]
+         private static void Accumulate512(ulong* accumulators, byte* source, byte* secret)
+         {
+@@ -814,7 +1107,7 @@ namespace System.IO.Hashing
+                     Vector256<ulong> accVec = Vector256.Load(accumulators);
+                     Vector256<ulong> xorShift = accVec ^ Vector256.ShiftRightLogical(accVec, 47);
+                     Vector256<ulong> xorWithKey = xorShift ^ Vector256.Load((ulong*)secret);
+-                    Vector256.Store(xorWithKey * Vector256.Create((ulong)XxHash32.Prime32_1), accumulators);
++                    Vector256.Store(MultiplyBySmallConstantVector256(xorWithKey, XxHash32.Prime32_1), accumulators);
+ 
+                     accumulators += Vector256<ulong>.Count;
+                     secret += Vector256<byte>.Count;
+@@ -827,7 +1120,7 @@ namespace System.IO.Hashing
+                     Vector128<ulong> accVec = Vector128.Load(accumulators);
+                     Vector128<ulong> xorShift = accVec ^ Vector128.ShiftRightLogical(accVec, 47);
+                     Vector128<ulong> xorWithKey = xorShift ^ Vector128.Load((ulong*)secret);
+-                    Vector128.Store(xorWithKey * Vector128.Create((ulong)XxHash32.Prime32_1), accumulators);
++                    Vector128.Store(MultiplyBySmallConstantVector128(xorWithKey, XxHash32.Prime32_1), accumulators);
+ 
+                     accumulators += Vector128<ulong>.Count;
+                     secret += Vector128<byte>.Count;
+@@ -848,6 +1141,58 @@ namespace System.IO.Hashing
+             }
+         }
+ 
++#if NET7_0_OR_GREATER
++        /// <summary>
++        /// Multiplies each 64-bit lane by a constant that fits in 32 bits, without a 64-bit lane multiply
++        /// (which has no AVX2/NEON instruction and lowers to slow scalar code).
++        /// </summary>
++        /// <remarks>
++        /// For <c>a = ahi:alo</c> and <c>c &lt; 2^32</c>: <c>a * c = alo*c + (ahi*c &lt;&lt; 32)</c> (mod 2^64),
++        /// and both partial products are computable with the 32x32-&gt;64 lane multiply <c>vpmuludq</c> /
++        /// <c>vmull</c>, which only reads the even 32-bit lanes of its operands.
++        /// </remarks>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector256<ulong> MultiplyBySmallConstantVector256(Vector256<ulong> value, uint constant)
++        {
++            if (Avx2.IsSupported)
++            {
++                // vpmuludq reads the even 32-bit lanes: those are the low halves of each 64-bit lane for the
++                // value, and the high halves for the logically-shifted value.
++                Vector256<uint> c = Vector256.Create(constant);
++                Vector256<ulong> low = Avx2.Multiply(value.AsUInt32(), c).AsUInt64();
++                Vector256<ulong> high = Avx2.Multiply(Vector256.ShiftRightLogical(value, 32).AsUInt32(), c).AsUInt64();
++                return low + (high << 32);
++            }
++
++            // Generic fallback: extract each half with the odd 32-bit lanes masked off, and let the elementwise
++            // 64-bit multiply (which every accelerated Vector256 target lowers to correct code) do the rest.
++            Vector256<ulong> c64 = Vector256.Create((ulong)constant);
++            Vector256<uint> evenMask = Vector256.Create(~0u, 0u, ~0u, 0u, ~0u, 0u, ~0u, 0u);
++            Vector256<ulong> lowPart = (value.AsUInt32() & evenMask).AsUInt64() * c64;
++            Vector256<ulong> highPart = (Vector256.ShiftRightLogical(value, 32).AsUInt32() & evenMask).AsUInt64() * c64;
++            return lowPart + (highPart << 32);
++        }
++
++        /// <summary>See <see cref="MultiplyBySmallConstantVector256"/>.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector128<ulong> MultiplyBySmallConstantVector128(Vector128<ulong> value, uint constant)
++        {
++            if (Sse2.IsSupported)
++            {
++                Vector128<uint> c = Vector128.Create(constant);
++                Vector128<ulong> low = Sse2.Multiply(value.AsUInt32(), c).AsUInt64();
++                Vector128<ulong> high = Sse2.Multiply(Vector128.ShiftRightLogical(value, 32).AsUInt32(), c).AsUInt64();
++                return low + (high << 32);
++            }
++
++            Vector128<ulong> c64 = Vector128.Create((ulong)constant);
++            Vector128<uint> evenMask = Vector128.Create(~0u, 0u, ~0u, 0u);
++            Vector128<ulong> lowPart = (value.AsUInt32() & evenMask).AsUInt64() * c64;
++            Vector128<ulong> highPart = (Vector128.ShiftRightLogical(value, 32).AsUInt32() & evenMask).AsUInt64() * c64;
++            return lowPart + (highPart << 32);
++        }
++#endif
++
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private static ulong XorShift(ulong value, int shift)
+         {

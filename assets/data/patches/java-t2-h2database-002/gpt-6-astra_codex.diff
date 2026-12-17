@@ -1,0 +1,412 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..75c8616 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -155,6 +155,54 @@ static final class OffsetFetch {
+     private boolean cacheableChecked;
+     private boolean neverLazy;
+ 
++    /**
++     * Materialized subqueries can be probed repeatedly with different join
++     * keys. Keep a bounded set of these results in addition to the last result.
++     */
++    private LinkedHashMap<ResultCacheKey, CachedResult> resultCache;
++    private long resultCacheRows;
++    private long resultCacheModificationId;
++
++    private static final class ResultCacheKey {
++        final Value[] parameters;
++        final long limit;
++        final int[] sortTypes;
++
++        ResultCacheKey(Value[] parameters, long limit, int[] sortTypes) {
++            this.parameters = parameters;
++            this.limit = limit;
++            this.sortTypes = sortTypes;
++        }
++
++        @Override
++        public int hashCode() {
++            return (Arrays.hashCode(parameters) * 31 + Long.hashCode(limit)) * 31 + Arrays.hashCode(sortTypes);
++        }
++
++        @Override
++        public boolean equals(Object obj) {
++            if (!(obj instanceof ResultCacheKey)) {
++                return false;
++            }
++            ResultCacheKey other = (ResultCacheKey) obj;
++            return limit == other.limit && Arrays.equals(parameters, other.parameters)
++                    && Arrays.equals(sortTypes, other.sortTypes);
++        }
++    }
++
++    private static final class CachedResult {
++        final ResultInterface result;
++        final long evaluatedAt;
++        final long rows;
++
++        CachedResult(ResultInterface result, long evaluatedAt) {
++            this.result = result;
++            this.evaluatedAt = evaluatedAt;
++            // Also charge for the key and for empty results.
++            rows = result.getRowCount() + 1;
++        }
++    }
++
+     boolean checkInit;
+ 
+     boolean isPrepared;
+@@ -534,6 +582,12 @@ public final ResultInterface query(long limit, ResultTarget target) {
+         Value[] params = getParameterValues();
+         long now = session.getStatementModificationDataId();
+         long maxDataModificationId = getMaxDataModificationId();
++        if (!isStable || resultCacheModificationId != maxDataModificationId) {
++            clearResultCache();
++            resultCacheModificationId = maxDataModificationId;
++        } else {
++            trimResultCache(getDatabase().getMaxMemoryRows());
++        }
+         if (lastResult != null && !lastResult.isClosed()
+                 && isStable && maxDataModificationId <= lastEvaluated
+                 && limit == lastLimit && sameParameters(params, lastParameters)
+@@ -544,6 +598,24 @@ public final ResultInterface query(long limit, ResultTarget target) {
+                 return lastResult;
+             }
+         }
++        if (neverLazy && isStable && target == null) {
++            cacheLastResult(maxDataModificationId);
++            if (resultCache != null) {
++                CachedResult cached = resultCache.remove(new ResultCacheKey(params, limit, inPredicateSortTypes));
++                if (cached != null) {
++                    resultCacheRows -= cached.rows;
++                    closeLastResult();
++                    lastResult = cached.result;
++                    lastResult.reset();
++                    lastParameters = params;
++                    lastLimit = limit;
++                    lastInPredicateSortTypes = inPredicateSortTypes;
++                    lastEvaluated = cached.evaluatedAt;
++                    lastExists = null;
++                    return lastResult;
++                }
++            }
++        }
+         closeLastResult();
+ 
+         ResultInterface r = queryWithoutCacheLazyCheck(limit, target);
+@@ -567,6 +639,57 @@ private void closeLastResult() {
+         }
+     }
+ 
++    private void cacheLastResult(long maxDataModificationId) {
++        if (lastResult == null || lastResult.isClosed() || lastResult.isLazy() || lastResult.needToClose()
++                || maxDataModificationId > lastEvaluated) {
++            return;
++        }
++        long budget = getDatabase().getMaxMemoryRows();
++        long rows = lastResult.getRowCount() + 1;
++        if (rows > budget) {
++            return;
++        }
++        ResultInterface copy = lastResult.createShallowCopy(session);
++        if (copy == null) {
++            return;
++        }
++        if (resultCache == null) {
++            resultCache = new LinkedHashMap<>();
++        }
++        ResultCacheKey key = new ResultCacheKey(lastParameters, lastLimit, lastInPredicateSortTypes);
++        CachedResult previous = resultCache.remove(key);
++        if (previous != null) {
++            resultCacheRows -= previous.rows;
++            previous.result.close();
++        }
++        trimResultCache(budget - rows);
++        resultCache.put(key, new CachedResult(copy, lastEvaluated));
++        resultCacheRows += rows;
++    }
++
++    private void trimResultCache(long budget) {
++        if (resultCache == null || resultCacheRows <= budget) {
++            return;
++        }
++        Iterator<CachedResult> iterator = resultCache.values().iterator();
++        while (resultCacheRows > budget && iterator.hasNext()) {
++            CachedResult old = iterator.next();
++            resultCacheRows -= old.rows;
++            old.result.close();
++            iterator.remove();
++        }
++    }
++
++    private void clearResultCache() {
++        if (resultCache != null) {
++            for (CachedResult cached : resultCache.values()) {
++                cached.result.close();
++            }
++            resultCache = null;
++            resultCacheRows = 0;
++        }
++    }
++
+     /**
+      * Execute the EXISTS predicate over the query.
+      *
+@@ -1192,6 +1315,7 @@ public void invalidateCachedResult(Table reason) {
+     }
+ 
+     private void resetLastResult() {
++        clearResultCache();
+         lastParameters = null;
+         lastResult = null;
+         lastInPredicateSortTypes = null;
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..3159100 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,9 +897,11 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                if (f != top && f.getIndex() instanceof QueryExpressionIndex) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+-                    if (idx != null && idx.getQuery() != null) {
++                    // Both named views and derived tables can be rescanned for
++                    // each outer row. Materialize these inner results for reuse.
++                    if (idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+                     }
+                 }
+diff --git a/h2/src/main/org/h2/expression/ExpressionColumn.java b/h2/src/main/org/h2/expression/ExpressionColumn.java
+index efecaef..d027f4e 100644
+--- a/h2/src/main/org/h2/expression/ExpressionColumn.java
++++ b/h2/src/main/org/h2/expression/ExpressionColumn.java
+@@ -51,6 +51,12 @@ public final class ExpressionColumn extends Expression {
+     private int queryLevel;
+     private Column column;
+ 
++    /**
++     * Whether this expression has stored a value during aggregate evaluation.
++     * Column references used only in filters never have a grouped value.
++     */
++    private boolean hasGroupData;
++
+     /**
+      * Creates a new column reference for metadata of queries; should not be
+      * used as normal expression.
+@@ -260,6 +266,7 @@ public void updateAggregate(SessionLocal session, int stage) {
+         }
+         Value v = (Value) groupData.getCurrentGroupExprData(this);
+         if (v == null) {
++            hasGroupData = true;
+             groupData.setCurrentGroupExprData(this, columnResolver.getValue(column));
+         } else if (!select.isGroupWindowStage2()) {
+             if (!session.areEqual(columnResolver.getValue(column), v)) {
+@@ -274,7 +281,7 @@ public Value getValue(SessionLocal session) {
+         if (select != null) {
+             SelectGroups groupData = select.getGroupDataIfCurrent(false);
+             if (groupData != null) {
+-                Value v = (Value) groupData.getCurrentGroupExprData(this);
++                Value v = hasGroupData ? (Value) groupData.getCurrentGroupExprData(this) : null;
+                 if (v != null) {
+                     return v;
+                 }
+diff --git a/h2/src/main/org/h2/mvstore/Cursor.java b/h2/src/main/org/h2/mvstore/Cursor.java
+index c2d1e8f..a479f66 100644
+--- a/h2/src/main/org/h2/mvstore/Cursor.java
++++ b/h2/src/main/org/h2/mvstore/Cursor.java
+@@ -44,50 +44,68 @@ public Cursor(RootReference<K,V> rootReference, K from, K to, boolean reverse) {
+ 
+     @Override
+     public boolean hasNext() {
+-        if (cursorPos != null) {
+-            int increment = reverse ? -1 : 1;
+-            while (current == null) {
+-                Page<K,V> page = cursorPos.page;
+-                int index = cursorPos.index;
+-                if (reverse ? index < 0 : index >= upperBound(page)) {
+-                    // traversal of this page is over, going up a level or stop if at the root already
+-                    CursorPos<K,V> tmp = cursorPos;
+-                    cursorPos = cursorPos.parent;
+-                    if (cursorPos == null) {
+-                        return false;
+-                    }
+-                    tmp.parent = keeper;
+-                    keeper = tmp;
++        if (current != null) {
++            return true;
++        }
++        if (cursorPos == null) {
++            return false;
++        }
++        // Between calls the cursor is always positioned on a leaf. Only walk
++        // the parent chain when that leaf has been exhausted.
++        Page<K,V> page = cursorPos.page;
++        int index = cursorPos.index;
++        if (reverse ? index < 0 : index >= page.getKeyCount()) {
++            if (!nextLeaf()) {
++                return false;
++            }
++            page = cursorPos.page;
++            index = cursorPos.index;
++        }
++        K key = page.getKey(index);
++        int increment = reverse ? -1 : 1;
++        if (to != null && Integer.signum(page.map.getKeyType().compare(key, to)) == increment) {
++            return false;
++        }
++        current = last = key;
++        lastValue = page.getValue(index);
++        lastPage = page;
++        cursorPos.index += increment;
++        return true;
++    }
++
++    private boolean nextLeaf() {
++        int increment = reverse ? -1 : 1;
++        while (true) {
++            CursorPos<K,V> tmp = cursorPos;
++            cursorPos = tmp.parent;
++            if (cursorPos == null) {
++                return false;
++            }
++            tmp.parent = keeper;
++            keeper = tmp;
++            Page<K,V> page = cursorPos.page;
++            int index = cursorPos.index += increment;
++            if (reverse ? index < 0 : index >= page.map.getChildPageCount(page)) {
++                continue;
++            }
++            do {
++                page = page.getChildPage(index);
++                index = reverse ? upperBound(page) - 1 : 0;
++                if (keeper == null) {
++                    cursorPos = new CursorPos<>(page, index, cursorPos);
+                 } else {
+-                    // traverse down to the leaf taking the leftmost path
+-                    while (!page.isLeaf()) {
+-                        page = page.getChildPage(index);
+-                        index = reverse ? upperBound(page) - 1 : 0;
+-                        if (keeper == null) {
+-                            cursorPos = new CursorPos<>(page, index, cursorPos);
+-                        } else {
+-                            CursorPos<K,V> tmp = keeper;
+-                            keeper = keeper.parent;
+-                            tmp.parent = cursorPos;
+-                            tmp.page = page;
+-                            tmp.index = index;
+-                            cursorPos = tmp;
+-                        }
+-                    }
+-                    if (reverse ? index >= 0 : index < page.getKeyCount()) {
+-                        K key = page.getKey(index);
+-                        if (to != null && Integer.signum(page.map.getKeyType().compare(key, to)) == increment) {
+-                            return false;
+-                        }
+-                        current = last = key;
+-                        lastValue = page.getValue(index);
+-                        lastPage = page;
+-                    }
++                    tmp = keeper;
++                    keeper = keeper.parent;
++                    tmp.parent = cursorPos;
++                    tmp.page = page;
++                    tmp.index = index;
++                    cursorPos = tmp;
+                 }
+-                cursorPos.index += increment;
++            } while (!page.isLeaf());
++            if (reverse ? index >= 0 : index < page.getKeyCount()) {
++                return true;
+             }
+         }
+-        return current != null;
+     }
+ 
+     @Override
+diff --git a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+index 0b97298..bfd6c76 100644
+--- a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
++++ b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+@@ -319,7 +319,7 @@ public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolea
+         if (min != null && max != null && min.longValue() == max.longValue()) {
+             return new SingleRowCursor(setRowKey((Row) map.getFromSnapshot(min), min));
+         }
+-        return new MVStoreCursor(map.entryIterator(min, max, reverse));
++        return new MVStoreCursor(map.keyIterator(min, max, reverse));
+     }
+ 
+     @Override
+@@ -469,11 +469,11 @@ private static Row setRowKey(Row row, long key) {
+      */
+     static final class MVStoreCursor implements Cursor {
+ 
+-        private final TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it;
+-        private Entry<Long, SearchRow> current;
++        private final TMIterator<Long, SearchRow, Long> it;
++        private Long current;
+         private Row row;
+ 
+-        public MVStoreCursor(TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it) {
++        public MVStoreCursor(TMIterator<Long, SearchRow, Long> it) {
+             this.it = it;
+         }
+ 
+@@ -481,9 +481,9 @@ public MVStoreCursor(TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it) {
+         public Row get() {
+             if (row == null) {
+                 if (current != null) {
+-                    row = (Row)current.getValue();
++                    row = (Row) it.getFetchedValue();
+                     if (row.getKey() == 0) {
+-                        row.setKey(current.getKey());
++                        row.setKey(current);
+                     }
+                 }
+             }
+diff --git a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+index 47d105b..eb079f0 100644
+--- a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
++++ b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+@@ -1124,6 +1124,8 @@ public abstract static class TMIterator<K,V,X> implements Iterator<X> {
+ 
+         private final boolean forEntries;
+ 
++        private V fetchedValue;
++
+         X current;
+ 
+         TMIterator(TransactionMap<K, V> transactionMap, K from, K to, Snapshot<K, VersionedValue<V>> snapshot,
+@@ -1137,9 +1139,22 @@ public abstract static class TMIterator<K,V,X> implements Iterator<X> {
+ 
+         @SuppressWarnings("unchecked")
+         final X toElement(K key, Object value) {
++            fetchedValue = (V) value;
+             return (X) (forEntries ? new AbstractMap.SimpleImmutableEntry<>(key, value) : key);
+         }
+ 
++        /**
++         * Returns the value associated with the most recently fetched element.
++         * In particular, a key iterator can expose both key and value without
++         * allocating a map entry. This value is advanced by {@link #fetchNext()}
++         * (including a prefetch by {@link #hasNext()}).
++         *
++         * @return the value of the most recently fetched element
++         */
++        public final V getFetchedValue() {
++            return fetchedValue;
++        }
++
+         /**
+          * Fetches a next entry.
+          * This method cannot be used together with {@link #hasNext()} and

@@ -1,0 +1,960 @@
+diff --git a/src/common.cpp b/src/common.cpp
+index 465f5a8..3d32ee9 100644
+--- a/src/common.cpp
++++ b/src/common.cpp
+@@ -386,6 +386,20 @@ static wcstring str2wcs_internal(const char *in, const size_t in_len) {
+ 
+ wcstring str2wcstring(const char *in, size_t len) { return str2wcs_internal(in, len); }
+ 
++bool str2wcs_ascii_into(const char *in, size_t in_len, wcstring &out) {
++    // Fast path for the (very common) all-ASCII case: fill \p out in place, reusing its
++    // capacity. The mapping is the same as str2wcs_internal's, which treats an all-ASCII
++    // string as a sequence of single-byte characters. Returns false (leaving \p out
++    // untouched) if \p in contains any non-ASCII byte, in which case the caller should fall
++    // back to str2wcstring().
++    if (count_ascii_prefix(in, in_len) != in_len) return false;
++    out.resize(in_len);
++    for (size_t i = 0; i < in_len; i++) {
++        out[i] = static_cast<unsigned char>(in[i]);
++    }
++    return true;
++}
++
+ wcstring str2wcstring(const char *in) { return str2wcs_internal(in, std::strlen(in)); }
+ 
+ wcstring str2wcstring(const std::string &in) {
+@@ -885,6 +899,60 @@ static void escape_string_script(const wchar_t *orig_in, size_t in_len, wcstring
+         return;
+     }
+ 
++    // Fast path: if the string consists solely of characters which never need escaping (and this
++    // is not a symbolic escape, which may rewrite characters), copy it verbatim. This is the
++    // overwhelmingly common case for e.g. file names.
++    // Characters which may require escaping:
++    //  - anything below 0x20 (control chars), DEL, ENCODE_DIRECT_BASE range
++    //  - the special characters handled in the switch below
++    //  - with qmark_noglob unset, '?' and '*'; with it set they are normal
++    if (!symbolic) {
++        bool all_normal = true;
++        for (size_t i = 0; i < in_len; i++) {
++            wchar_t c = in[i];
++            if (c < L' ' || c == 0x7F || c >= ENCODE_DIRECT_BASE) {
++                // Control characters, the ENCODE_DIRECT range, and the reserved wildcard/
++                // expansion characters (ANY_CHAR etc.) all need the full escaping logic.
++                all_normal = false;
++                break;
++            }
++            switch (c) {
++                case L'\\':
++                case L'\'':
++                case L'&':
++                case L'$':
++                case L' ':
++                case L'#':
++                case L'<':
++                case L'>':
++                case L'(':
++                case L')':
++                case L'[':
++                case L']':
++                case L'{':
++                case L'}':
++                case L'?':
++                case L'*':
++                case L'|':
++                case L';':
++                case L'"':
++                case L'%':
++                    all_normal = false;
++                    break;
++                case L'~':
++                    if (!no_tilde) all_normal = false;
++                    break;
++                default:
++                    break;
++            }
++            if (!all_normal) break;
++        }
++        if (all_normal) {
++            out.append(in, in_len);
++            return;
++        }
++    }
++
+     for (size_t i = 0; i < in_len; i++) {
+         if ((*in >= ENCODE_DIRECT_BASE) && (*in < ENCODE_DIRECT_BASE + 256)) {
+             int val = *in - ENCODE_DIRECT_BASE;
+@@ -1312,6 +1380,24 @@ maybe_t<size_t> read_unquoted_escape(const wchar_t *input, wcstring *result, boo
+ /// successful. If false, the contents of output_str are unchanged.
+ static bool unescape_string_internal(const wchar_t *const input, const size_t input_len,
+                                      wcstring *output_str, unescape_flags_t flags) {
++    // Fast path: without UNESCAPE_SPECIAL, only backslashes, single quotes and double quotes can
++    // cause the output to differ from the input (all other special handling is gated on
++    // unescape_special). If none of those appear, unescaping is the identity.
++    if (!(flags & UNESCAPE_SPECIAL)) {
++        bool has_special = false;
++        for (size_t i = 0; i < input_len; i++) {
++            wchar_t c = input[i];
++            if (c == L'\\' || c == L'\'' || c == L'"') {
++                has_special = true;
++                break;
++            }
++        }
++        if (!has_special) {
++            *output_str = wcstring(input, input_len);
++            return true;
++        }
++    }
++
+     // Set up result string, which we'll swap with the output on success.
+     wcstring result;
+     result.reserve(input_len);
+diff --git a/src/common.h b/src/common.h
+index d6e0e43..2a7755c 100644
+--- a/src/common.h
++++ b/src/common.h
+@@ -285,6 +285,12 @@ void show_stackframe(int frame_count = 100, int skip_levels = 0);
+ /// area.
+ wcstring str2wcstring(const char *in);
+ wcstring str2wcstring(const char *in, size_t len);
++
++/// Like str2wcstring(), but fills the caller-provided string \p out in place (reusing its
++/// capacity) when \p in is all-ASCII, which it verifies; returns false (and leaves \p out
++/// untouched) if \p in contains any non-ASCII byte, in which case the caller should fall back
++/// to str2wcstring(). Note \p in need not be null-terminated if \p in_len covers it.
++bool str2wcs_ascii_into(const char *in, size_t in_len, wcstring &out);
+ wcstring str2wcstring(const std::string &in);
+ wcstring str2wcstring(const std::string &in, size_t len);
+ 
+diff --git a/src/complete.cpp b/src/complete.cpp
+index b5b8975..0361a84 100644
+--- a/src/complete.cpp
++++ b/src/complete.cpp
+@@ -303,7 +303,19 @@ void completions_sort_and_prioritize(completion_list_t *comps, completion_reques
+ 
+     // Sort, provided COMPLETE_DONT_SORT isn't set.
+     // Here we do not pass suppress_exact, so that exact matches appear first.
+-    stable_sort(comps->begin(), comps->end(), natural_compare_completions);
++    // As in expand.cpp's wildcard stage: if the list is already strictly increasing under the
++    // comparator, its sorted arrangement is unique and the sort is a no-op, so skip it. (This is
++    // a stable sort, but with no equal elements stability has no observable effect.)
++    bool already_sorted = true;
++    for (size_t i = 1; i < comps->size(); i++) {
++        if (!natural_compare_completions((*comps)[i - 1], (*comps)[i])) {
++            already_sorted = false;
++            break;
++        }
++    }
++    if (!already_sorted) {
++        stable_sort(comps->begin(), comps->end(), natural_compare_completions);
++    }
+ 
+     // Lastly, if this is for an autosuggestion, prefer to avoid completions that duplicate
+     // arguments, and penalize files that end in tilde - they're frequently autosave files from e.g.
+diff --git a/src/expand.cpp b/src/expand.cpp
+index 17af380..8bef319 100644
+--- a/src/expand.cpp
++++ b/src/expand.cpp
+@@ -1070,10 +1070,25 @@ expand_result_t expander_t::stage_wildcards(wcstring path_to_expand, completion_
+         }
+ 
+         completion_list_t expanded = expanded_recv.take();
+-        std::sort(expanded.begin(), expanded.end(),
+-                  [&](const completion_t &a, const completion_t &b) {
+-                      return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
+-                  });
++        // readdir() returns entries in directory order which (on many filesystems) is already
++        // sorted. Check for that before doing the (expensive, comparator-heavy) full sort: if the
++        // list is already strictly increasing under the comparator, its sorted arrangement is
++        // unique, so std::sort would be a no-op and we can skip it entirely. Any inversion or
++        // tie falls back to the sort, preserving the exact ordering semantics.
++        bool already_sorted = true;
++        for (size_t i = 1; i < expanded.size(); i++) {
++            if (!(wcsfilecmp_glob(expanded[i - 1].completion.c_str(),
++                                  expanded[i].completion.c_str()) < 0)) {
++                already_sorted = false;
++                break;
++            }
++        }
++        if (!already_sorted) {
++            std::sort(expanded.begin(), expanded.end(),
++                      [&](const completion_t &a, const completion_t &b) {
++                          return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
++                      });
++        }
+         if (!out->add_list(std::move(expanded))) {
+             result = expand_result_t::error;
+         }
+diff --git a/src/io.cpp b/src/io.cpp
+index 463311c..c468377 100644
+--- a/src/io.cpp
++++ b/src/io.cpp
+@@ -17,6 +17,7 @@
+ #include "fd_monitor.h"
+ #include "flog.h"
+ #include "maybe.h"
++#include "wcstringutil.h"
+ #include "path.h"
+ #include "redirection.h"
+ #include "wutil.h"  // IWYU pragma: keep
+@@ -28,6 +29,10 @@
+ /// Base open mode to pass to calls to open.
+ #define OPEN_MASK 0666
+ 
++/// How much narrow output to accumulate in an fd_output_stream_t before writing it to the fd.
++/// This batches the many small appends builtins make into fewer (large) write() syscalls.
++static constexpr size_t kOutputStreamFlushThreshold = 8192;
++
+ /// Provide the fd monitor used for background fillthread operations.
+ static fd_monitor_t &fd_monitor() {
+     // Deliberately leaked to avoid shutdown dtors.
+@@ -326,19 +331,36 @@ const wcstring &output_stream_t::contents() const { return g_empty_string; }
+ 
+ int output_stream_t::flush_and_check_error() { return STATUS_CMD_OK; }
+ 
+-void fd_output_stream_t::append(const wchar_t *s, size_t amt) {
+-    if (errored_) return;
+-    int res = wwrite_to_fd(s, amt, this->fd_);
+-    if (res < 0) {
++bool fd_output_stream_t::flush_buffer() {
++    if (buffer_.empty()) return true;
++    bool ok = write_narrow_to_fd(fd_, buffer_.data(), buffer_.size());
++    buffer_.clear();
++    if (!ok) {
+         // TODO: this error is too aggressive, e.g. if we got SIGINT we should not complain.
+         if (errno != EPIPE) {
+             wperror(L"write");
+         }
+         errored_ = true;
+     }
++    return ok;
++}
++
++fd_output_stream_t::~fd_output_stream_t() { flush_buffer(); }
++
++void fd_output_stream_t::append(const wchar_t *s, size_t amt) {
++    if (errored_) return;
++    // Convert into our buffer, flushing it when it grows beyond the chunk size.
++    wcs2string_callback(s, amt, [this](const char *buff, size_t len) {
++        buffer_.append(buff, len);
++        if (buffer_.size() >= kOutputStreamFlushThreshold) {
++            if (!flush_buffer()) return false;
++        }
++        return true;
++    });
+ }
+ 
+ int fd_output_stream_t::flush_and_check_error() {
++    flush_buffer();
+     // Return a generic 1 on any write failure.
+     return errored_ ? STATUS_CMD_ERROR : STATUS_CMD_OK;
+ }
+diff --git a/src/io.h b/src/io.h
+index 436eab9..92b183e 100644
+--- a/src/io.h
++++ b/src/io.h
+@@ -402,11 +402,15 @@ class null_output_stream_t final : public output_stream_t {
+ 
+ /// An output stream for builtins which outputs to an fd.
+ /// Note the fd may be something like stdout; there is no ownership implied here.
++/// Data is buffered and written in large chunks to avoid one syscall per append; the buffer is
++/// flushed when it exceeds a threshold, when the stream is flushed, or when it is destroyed.
+ class fd_output_stream_t final : public output_stream_t {
+    public:
+     /// Construct from a file descriptor, which must be nonegative.
+     explicit fd_output_stream_t(int fd) : fd_(fd) { assert(fd_ >= 0 && "Invalid fd"); }
+ 
++    ~fd_output_stream_t() override;
++
+     int flush_and_check_error() override;
+ 
+     void append(const wchar_t *s, size_t amt) override;
+@@ -417,6 +421,12 @@ class fd_output_stream_t final : public output_stream_t {
+ 
+     /// Whether we have received an error.
+     bool errored_{false};
++
++    /// Pending narrow (converted) output not yet written to the fd.
++    std::string buffer_;
++
++    /// Flush \p buffer_ to the fd; \return false on error.
++    bool flush_buffer();
+ };
+ 
+ /// A simple output stream which buffers into a wcstring.
+diff --git a/src/reader.cpp b/src/reader.cpp
+index 7c1f1d8..fecba61 100644
+--- a/src/reader.cpp
++++ b/src/reader.cpp
+@@ -1790,29 +1790,42 @@ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t
+     wchar_t quote = L'\0';
+     wcstring replaced;
+     if (do_escape) {
+-        // We need to figure out whether the token we complete has unclosed quotes. Since the token
+-        // may be inside a command substitutions we must first determine the extents of the
+-        // innermost command substitution.
+-        const wchar_t *cmdsub_begin, *cmdsub_end;
+-        parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin, &cmdsub_end);
+-        size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
+-        // Find the last quote in the token to complete. By parsing only the string inside any
+-        // command substitution, we prevent the tokenizer from treating the entire command
+-        // substitution as one token.
+-        quote = parse_util_get_quote_type(
+-            command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
+-            cursor_pos - cmdsub_offset);
+-
+-        // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
+-        // modify the command line, then delete the trailing quote so that we can insert within
+-        // the quotes instead of after them. See issue #552.
+-        if (quote == L'\0' && !append_only && cursor_pos > 0) {
+-            // The entire token is reported as unquoted...see if the last character is an
+-            // unescaped quote.
+-            wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
+-            if (trailing_quote != L'\0') {
+-                quote = trailing_quote;
+-                back_into_trailing_quote = true;
++        // Fast path: if the command line contains no quote characters at all, the token being
++        // completed cannot be quoted and there is no trailing quote to backtrack into; skip the
++        // (comparatively expensive) command substitution extent computation and re-tokenization.
++        bool has_quote = false;
++        for (wchar_t c : command_line) {
++            if (c == L'\'' || c == L'"') {
++                has_quote = true;
++                break;
++            }
++        }
++        if (has_quote) {
++            // We need to figure out whether the token we complete has unclosed quotes. Since the
++            // token may be inside a command substitutions we must first determine the extents of
++            // the innermost command substitution.
++            const wchar_t *cmdsub_begin, *cmdsub_end;
++            parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin,
++                                       &cmdsub_end);
++            size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
++            // Find the last quote in the token to complete. By parsing only the string inside any
++            // command substitution, we prevent the tokenizer from treating the entire command
++            // substitution as one token.
++            quote = parse_util_get_quote_type(
++                command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
++                cursor_pos - cmdsub_offset);
++
++            // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
++            // modify the command line, then delete the trailing quote so that we can insert within
++            // the quotes instead of after them. See issue #552.
++            if (quote == L'\0' && !append_only && cursor_pos > 0) {
++                // The entire token is reported as unquoted...see if the last character is an
++                // unescaped quote.
++                wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
++                if (trailing_quote != L'\0') {
++                    quote = trailing_quote;
++                    back_into_trailing_quote = true;
++                }
+             }
+         }
+ 
+diff --git a/src/tokenizer.cpp b/src/tokenizer.cpp
+index b2ceb28..342087c 100644
+--- a/src/tokenizer.cpp
++++ b/src/tokenizer.cpp
+@@ -95,6 +95,13 @@ tok_t::tok_t(token_type_t type) : type(type) {}
+ /// Tests if this character can be a part of a string. Hash (#) starts a comment if it's the first
+ /// character in a token; otherwise it is considered a string character. See issue #953.
+ static bool tok_is_string_character(wchar_t c, maybe_t<wchar_t> next) {
++    // Fast path: the overwhelming majority of characters (letters, digits, ...) are plain string
++    // characters; only the small set below can act as a separator. Note '&' must always take the
++    // slow path, as (with ampersand_nobg_in_token unset... or set) its result depends on the
++    // following character.
++    if (c > L' ' && c != L'|' && c != L';' && c != L'<' && c != L'>' && c != L'&') {
++        return true;
++    }
+     switch (c) {
+         case L'\0':
+         case L' ':
+diff --git a/src/util.cpp b/src/util.cpp
+index fae9d9e..4faad04 100644
+--- a/src/util.cpp
++++ b/src/util.cpp
+@@ -13,6 +13,56 @@
+ #include "fallback.h"  // IWYU pragma: keep
+ #include "wutil.h"     // IWYU pragma: keep
+ 
++namespace {
++// The file-name comparators below call the locale-aware iswdigit/towupper/towlower/iswspace for
++// every character of every comparison. In the common (ASCII) case these classifications are fixed,
++// so consult a lazily-initialized table for ASCII characters and fall back to the real functions
++// otherwise. The tables are built from the very same locale functions, so the behavior (including
++// non-C locales) is identical.
++struct wcsfilecmp_char_class_t {
++    bool digit[128];
++    wint_t upper[128];
++    wint_t lower[128];
++    bool space[128];
++
++    wcsfilecmp_char_class_t() {
++        for (int i = 0; i < 128; i++) {
++            wchar_t c = static_cast<wchar_t>(i);
++            digit[i] = iswdigit(c) != 0;
++            upper[i] = towupper(c);
++            lower[i] = towlower(c);
++            space[i] = iswspace(c) != 0;
++        }
++    }
++};
++
++const wcsfilecmp_char_class_t &wcsfilecmp_char_class() {
++    // Deliberately leaked to avoid shutdown dtors.
++    static const auto *cls = new wcsfilecmp_char_class_t();
++    return *cls;
++}
++
++inline bool fc_iswdigit(wchar_t c) {
++    static const wcsfilecmp_char_class_t &cls = wcsfilecmp_char_class();
++    return c < 128 ? cls.digit[c] : iswdigit(c) != 0;
++}
++
++inline wint_t fc_towupper(wchar_t c) {
++    static const wcsfilecmp_char_class_t &cls = wcsfilecmp_char_class();
++    return c < 128 ? cls.upper[c] : towupper(c);
++}
++
++inline wint_t fc_towlower(wchar_t c) {
++    static const wcsfilecmp_char_class_t &cls = wcsfilecmp_char_class();
++    return c < 128 ? cls.lower[c] : towlower(c);
++}
++
++inline bool fc_iswspace(wchar_t c) {
++    static const wcsfilecmp_char_class_t &cls = wcsfilecmp_char_class();
++    return c < 128 ? cls.space[c] : iswspace(c) != 0;
++}
++}  // namespace
++
+ // Compare the strings to see if they begin with an integer that can be compared and return the
+ // result of that comparison.
+ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+@@ -26,7 +76,7 @@ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+     int ret = 0;
+ 
+     while (true) {
+-        if (iswdigit(*a1) && iswdigit(*b1)) {
++        if (fc_iswdigit(*a1) && fc_iswdigit(*b1)) {
+             // We keep the cmp value for the
+             // first differing digit.
+             //
+@@ -41,8 +91,8 @@ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+             // We don't have negative numbers and we only allow ints,
+             // and we have already skipped leading zeroes,
+             // so the longer number is larger automatically.
+-            if (iswdigit(*a1)) ret = 1;
+-            if (iswdigit(*b1)) ret = -1;
++            if (fc_iswdigit(*a1)) ret = 1;
++            if (fc_iswdigit(*b1)) ret = -1;
+             break;
+         }
+         a1++;
+@@ -52,8 +102,8 @@ static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+     // For historical reasons, we skip trailing whitespace
+     // like fish_wcstol does!
+     // This is used in sorting globs, and that's supposed to be stable.
+-    while (iswspace(*a1)) a1++;
+-    while (iswspace(*b1)) b1++;
++    while (fc_iswspace(*a1)) a1++;
++    while (fc_iswspace(*b1)) b1++;
+     *a = a1;
+     *b = b1;
+     return ret;
+@@ -82,8 +132,18 @@ int wcsfilecmp(const wchar_t *a, const wchar_t *b) {
+     const wchar_t *orig_b = b;
+     int retval = 0;  // assume the strings will be equal
+ 
++    // The loop below, for characters which are equal and not digits, does nothing but advance
++    // both pointers. Skip such a common prefix up front; file paths being completed often share
++    // long prefixes (e.g. the containing directory). We must stop at the first digit: a digit run
++    // goes through wcsfilecmp_leading_digits, which (unlike a plain char-by-char advance) also
++    // skips trailing whitespace.
++    while (*a && *b && *a == *b && !fc_iswdigit(*a)) {
++        a++;
++        b++;
++    }
++
+     while (*a && *b) {
+-        if (iswdigit(*a) && iswdigit(*b)) {
++        if (fc_iswdigit(*a) && fc_iswdigit(*b)) {
+             retval = wcsfilecmp_leading_digits(&a, &b);
+             // If we know the strings aren't logically equal or we've reached the end of one or both
+             // strings we can stop iterating over the chars in each string.
+@@ -97,8 +157,8 @@ int wcsfilecmp(const wchar_t *a, const wchar_t *b) {
+             continue;
+         }
+ 
+-        wint_t al = towupper(*a);
+-        wint_t bl = towupper(*b);
++        wint_t al = fc_towupper(*a);
++        wint_t bl = fc_towupper(*b);
+         // Sort dashes after Z - see #5634
+         if (al == L'-') al = L'[';
+         if (bl == L'-') bl = L'[';
+@@ -142,8 +202,14 @@ int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b) {
+     const wchar_t *orig_b = b;
+     int retval = 0;  // assume the strings will be equal
+ 
++    // Common-prefix skip, same reasoning as in wcsfilecmp.
++    while (*a && *b && *a == *b && !fc_iswdigit(*a)) {
++        a++;
++        b++;
++    }
++
+     while (*a && *b) {
+-        if (iswdigit(*a) && iswdigit(*b)) {
++        if (fc_iswdigit(*a) && fc_iswdigit(*b)) {
+             retval = wcsfilecmp_leading_digits(&a, &b);
+             // If we know the strings aren't logically equal or we've reached the end of one or both
+             // strings we can stop iterating over the chars in each string.
+@@ -157,8 +223,8 @@ int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b) {
+             continue;
+         }
+ 
+-        wint_t al = towlower(*a);
+-        wint_t bl = towlower(*b);
++        wint_t al = fc_towlower(*a);
++        wint_t bl = fc_towlower(*b);
+         if (al < bl) {
+             retval = -1;
+             break;
+diff --git a/src/wcstringutil.h b/src/wcstringutil.h
+index 4a768c0..8a898f3 100644
+--- a/src/wcstringutil.h
++++ b/src/wcstringutil.h
+@@ -246,7 +246,26 @@ bool wcs2string_callback(const wchar_t *input, size_t len, const Func &func) {
+     mbstate_t state = {};
+     char converted[MB_LEN_MAX];
+ 
+-    for (size_t i = 0; i < len; i++) {
++    // Fast path for runs of ASCII characters. fish requires the locale encoding to be a
++    // superset of ASCII, so characters in [1, 127] convert to the identical single byte;
++    // skip the (comparatively expensive) wcrtomb calls for them. Anything else (including
++    // embedded nulls and INTERNAL_SEPARATOR) falls through to the general logic below.
++    constexpr size_t kAsciiChunk = 256;
++    char ascii_buf[kAsciiChunk];
++    size_t i = 0;
++    while (i < len) {
++        size_t run = 0;
++        while (run < kAsciiChunk && i + run < len) {
++            wchar_t wc = input[i + run];
++            if (wc < 1 || wc > 127) break;
++            ascii_buf[run] = static_cast<char>(wc);
++            run++;
++        }
++        if (run > 0) {
++            if (!func(ascii_buf, run)) return false;
++            i += run;
++            continue;
++        }
+         wchar_t wc = input[i];
+         // TODO: this doesn't seem sound.
+         if (wc == INTERNAL_SEPARATOR) {
+@@ -271,6 +290,7 @@ bool wcs2string_callback(const wchar_t *input, size_t len, const Func &func) {
+                 if (!func(converted, len)) return false;
+             }
+         }
++        i++;
+     }
+     return true;
+ }
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..690744f 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -430,24 +430,89 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+     return COMPLETE_FILE_DESC;
+ }
+ 
++/// Helper to append a wide string to a narrow (UTF-8-like) string, converting one character at a
++/// time via the locale. This avoids constructing an intermediate wcstring for each path component.
++static void append_wcs_to_string(const wchar_t *in, size_t len, std::string *receiver) {
++    receiver->reserve(receiver->size() + len);
++    // Fast path: pure-ASCII input converts byte by byte. This assumes the locale's encoding is a
++    // superset of ASCII, as str2wcs_internal does. Note that fish's reserved characters (e.g.
++    // INTERNAL_SEPARATOR) are all above the ASCII range and thus take the slow path, matching
++    // wcs2string_callback's handling of them.
++    const size_t size_before = receiver->size();
++    for (size_t i = 0; i < len; i++) {
++        wchar_t c = in[i];
++        if (c >= 128) {
++            // Slow path: undo our partial conversion and fall back to the locale-aware
++            // conversion for the whole string.
++            receiver->resize(size_before);
++            wcs2string_callback(in, len, [&](const char *buff, size_t bufflen) {
++                receiver->append(buff, bufflen);
++                return true;
++            });
++            return;
++        }
++        receiver->push_back(static_cast<char>(c));
++    }
++}
++
++/// \return whether the (relative) path contains any '.' or '..' components. Such paths may
++/// normalize to something different than their mere concatenation with a working directory.
++static bool path_has_dot_components(const wcstring &path) {
++    const size_t len = path.size();
++    size_t comp_start = 0;
++    for (size_t i = 0; i <= len; i++) {
++        if (i == len || path[i] == L'/') {
++            size_t comp_len = i - comp_start;
++            if (comp_len > 0 && comp_len <= 2 && path[comp_start] == L'.' &&
++                (comp_len == 1 || path[comp_start + 1] == L'.')) {
++                return true;
++            }
++            comp_start = i + 1;
++        }
++    }
++    return false;
++}
++
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+ /// up. Note that the filename came from a readdir() call, so we know it exists.
+-static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
+-                                              const wchar_t *wc, expand_flags_t expand_flags,
++static bool wildcard_test_flags_then_complete(const std::string &filepath, unsigned char d_type,
++                                              const wcstring &filename, const wchar_t *wc,
++                                              expand_flags_t expand_flags,
+                                               completion_receiver_t *out) {
++    const bool need_directory = expand_flags & expand_flag::directories_only;
++    const bool executables_only = expand_flags & expand_flag::executables_only;
++    const bool gen_descriptions = expand_flags & expand_flag::gen_descriptions;
++
++    // When we complete for cd we only care about directories and make no descriptions; in that
++    // case a readdir() dirent with a DT_DIR d_type tells us everything we need to know, and we
++    // can skip the stat() and the up-front wildcard match entirely (the wildcard_complete call
++    // below performs the match). Symlinks (and unknown d_types) still need to be resolved; other
++    // known non-directory types can be rejected without stat(). Note that \p filename was
++    // obtained via readdir, so the d_type applies to it.
++    if (need_directory && !executables_only && !gen_descriptions) {
++        if (d_type == DT_DIR) {
++            return wildcard_complete(filename + L'/', wc, {}, out, expand_flags,
++                                     COMPLETE_NO_SPACE) == wildcard_result_t::match;
++        }
++        if (d_type != DT_UNKNOWN && d_type != DT_LNK) {
++            return false;
++        }
++    }
++
+     // Check if it will match before stat().
+     if (wildcard_complete(filename, wc, {}, nullptr, expand_flags, 0) != wildcard_result_t::match) {
+         return false;
+     }
+ 
++    const char *narrow_filepath = filepath.c_str();
+     struct stat lstat_buf = {}, stat_buf = {};
+     int stat_res = -1;
+     int stat_errno = 0;
+-    int lstat_res = lwstat(filepath, &lstat_buf);
++    int lstat_res = lwstat(narrow_filepath, &lstat_buf);
+     if (lstat_res >= 0) {
+         if (S_ISLNK(lstat_buf.st_mode)) {
+-            stat_res = wstat(filepath, &stat_buf);
++            stat_res = wstat(narrow_filepath, &stat_buf);
+ 
+             if (stat_res < 0) {
+                 // In order to differentiate between e.g. broken symlinks and symlink loops, we also
+@@ -464,12 +529,10 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     const bool is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
+     const bool is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
+ 
+-    const bool need_directory = expand_flags & expand_flag::directories_only;
+     if (need_directory && !is_directory) {
+         return false;
+     }
+ 
+-    const bool executables_only = expand_flags & expand_flag::executables_only;
+     if (executables_only && (!is_executable || fast_waccess(stat_buf, X_OK) != 0)) {
+         return false;
+     }
+@@ -507,6 +570,12 @@ class wildcard_expander_t {
+     cancel_checker_t cancel_checker;
+     // The working directory to resolve paths against
+     const wcstring working_directory;
++    // The working directory in narrow form. Used to initialize the per-directory narrow base.
++    const std::string narrow_working_directory;
++    // The directory whose entries are being completed, in narrow form, plus a trailing-slash
++    // cache. Set via set_narrow_base_dir() before iterating a directory's entries; this avoids
++    // re-converting the (long) directory path for every single entry.
++    std::string narrow_base_dir;
+     // The set of items we have resolved, used to efficiently avoid duplication.
+     std::unordered_set<wcstring> completion_set;
+     // The set of file IDs we have visited, used to avoid symlink loops.
+@@ -529,6 +598,23 @@ class wildcard_expander_t {
+     /// We are a trailing slash - expand at the end.
+     void expand_trailing_slash(const wcstring &base_dir, const wcstring &prefix);
+ 
++    /// Convert \p base_dir to its absolute narrow form and remember it, so that the per-entry
++    /// work in try_add_completion_result only has to join the (narrow) entry name to it.
++    /// Note that \p base_dir is relative to the working directory (it is the part of the wildcard
++    /// consumed so far), so it must be resolved against it here; the resulting path is what the
++    /// stat calls in wildcard_test_flags_then_complete operate on, and must not depend on the
++    /// process' current directory.
++    void set_narrow_base_dir(const wcstring &base_dir) {
++        if (base_dir.empty()) {
++            // The working directory itself; it is already converted.
++            this->narrow_base_dir = this->narrow_working_directory;
++        } else {
++            wcstring abs_base_dir = this->working_directory;
++            append_path_component(abs_base_dir, base_dir);
++            this->narrow_base_dir = wcs2string(abs_base_dir);
++        }
++    }
++
+     /// Given a directory base_dir, which is opened as base_dir_fp, expand an intermediate segment
+     /// of the wildcard. Treat ANY_STRING_RECURSIVE as ANY_STRING. wc_segment is the wildcard
+     /// segment for this directory, wc_remainder is the wildcard for subdirectories,
+@@ -618,20 +704,64 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
+-    void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
++    bool try_add_completion_result(const wcstring &filepath, const std::string &narrow_name,
++                                   unsigned char d_type, const wcstring &filename,
+                                    const wcstring &wildcard, const wcstring &prefix) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
++        // Compute the path we will stat. When special_for_cd is set the path must be normalized
++        // (a logical path) so that 'cd ..' operates on logical paths. The working directory is
++        // already normalized, so the concatenation of it and a filepath without any '.' or '..'
++        // components is normalized as well; only in the latter case do we need to run the (more
++        // expensive) path normalization. The result is only used for stat-ing, the completion
++        // itself is built from \p filename, so this cannot change the produced completions.
++        bool needs_normalization = false;
++        if (flags & expand_flag::special_for_cd) {
++            needs_normalization = path_has_dot_components(filepath);
++        }
++        // The autosuggest descent needs the wide absolute path; take the general route then.
++        needs_normalization |= bool(flags & expand_flag::special_for_cd_autosuggestion);
++
++        if (needs_normalization) {
++            wcstring abs_path = this->working_directory;
++            append_path_component(abs_path, filepath);
++            abs_path = normalize_path(abs_path);
++            std::string narrow_path;
++            append_wcs_to_string(abs_path.data(), abs_path.size(), &narrow_path);
++            return try_add(narrow_path, d_type, filename, wildcard, prefix, &abs_path);
++        }
+ 
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        // Common case: join the pre-converted narrow base directory with the narrow name as it
++        // came from the dirent. Note the base directory here is \p base_dir (the part of the
++        // wildcard consumed so far), which the callers have already converted for us via
++        // set_narrow_base_dir().
++        std::string narrow_path = this->narrow_base_dir;
++        if (narrow_path.empty()) {
++            narrow_path = narrow_name;
++        } else {
++            bool path_slash = narrow_path.back() == '/';
++            bool comp_slash = !narrow_name.empty() && narrow_name.front() == '/';
++            if (!path_slash && !comp_slash) {
++                narrow_path.push_back('/');
++            } else if (path_slash && comp_slash) {
++                narrow_path.pop_back();
++            }
++            narrow_path.append(narrow_name);
++        }
++        return try_add(narrow_path, d_type, filename, wildcard, prefix, nullptr);
++    }
+ 
++    /// The tail of try_add_completion_result: perform the stat-based filtering, then (possibly)
++    /// record the completion. \p abs_path_for_as is the wide absolute path of the file, needed
++    /// only by special_for_cd_autosuggestion (descend_unique_hierarchy requires an absolute
++    /// path); it may be null when that flag is not in play.
++    bool try_add(const std::string &narrow_path, unsigned char d_type, const wcstring &filename,
++                 const wcstring &wildcard, const wcstring &prefix,
++                 const wcstring *abs_path_for_as) {
+         size_t before = this->resolved_completions->size();
+-        if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
+-                                              this->resolved_completions)) {
++        if (wildcard_test_flags_then_complete(narrow_path, d_type, filename, wildcard.c_str(),
++                                              this->flags, this->resolved_completions)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+             // Note that prepend_token_prefix is a no-op unless COMPLETE_REPLACES_TOKEN is set
+@@ -650,7 +780,8 @@ class wildcard_expander_t {
+             // Only descend deepest unique for cd autosuggest and not for cd tab completion
+             // (issue #4402).
+             if (flags & expand_flag::special_for_cd_autosuggestion) {
+-                wcstring unique_hierarchy = this->descend_unique_hierarchy(abs_path);
++                assert(abs_path_for_as != nullptr);
++                wcstring unique_hierarchy = this->descend_unique_hierarchy(*abs_path_for_as);
+                 if (!unique_hierarchy.empty()) {
+                     for (size_t i = before; i < after; i++) {
+                         completion_t &c = this->resolved_completions->at(i);
+@@ -660,7 +791,9 @@ class wildcard_expander_t {
+             }
+ 
+             this->did_add = true;
++            return true;
+         }
++        return false;
+     }
+ 
+     // Helper to resolve using our prefix.
+@@ -680,6 +813,7 @@ class wildcard_expander_t {
+                         completion_receiver_t *r)
+         : cancel_checker(std::move(cancel_checker)),
+           working_directory(std::move(wd)),
++          narrow_working_directory(wcs2string(working_directory)),
+           flags(f),
+           resolved_completions(r) {
+         assert(resolved_completions != nullptr);
+@@ -718,12 +852,18 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         // Trailing slashes and accepting incomplete, e.g. `echo /xyz/<tab>`. Everything is added.
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
++            this->set_narrow_base_dir(base_dir);
+             wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
++            std::string narrow_name;
++            unsigned char d_type;
++            while (wreaddir_dirent(dir, next, &narrow_name, &d_type) &&
++                   !interrupted_or_overflowed()) {
+                 if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
++                    this->try_add_completion_result(base_dir + next, narrow_name, d_type, next, L"",
++                                                    prefix);
+                 }
+             }
++            this->narrow_base_dir.clear();
+             closedir(dir);
+         }
+     }
+@@ -835,10 +975,15 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ 
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
++    this->set_narrow_base_dir(base_dir);
+     wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
++    std::string narrow_name;
++    unsigned char d_type;
++    while (!interrupted_or_overflowed() &&
++           wreaddir_dirent(base_dir_fp, name_str, &narrow_name, &d_type)) {
+         if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
++            this->try_add_completion_result(base_dir + name_str, narrow_name, d_type, name_str, wc,
++                                            prefix);
+         } else {
+             // Normal wildcard expansion, not for completions.
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+@@ -846,6 +991,7 @@ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *bas
+             }
+         }
+     }
++    this->narrow_base_dir.clear();
+ }
+ 
+ /// The real implementation of wildcard expansion is in this function. Other functions are just
+diff --git a/src/wutil.cpp b/src/wutil.cpp
+index 406dc00..58be0b3 100644
+--- a/src/wutil.cpp
++++ b/src/wutil.cpp
+@@ -104,6 +104,27 @@ bool wreaddir(DIR *dir, wcstring &out_name) {
+     return true;
+ }
+ 
++bool wreaddir_dirent(DIR *dir, wcstring &out_name, std::string *out_narrow_name,
++                     unsigned char *out_d_type) {
++    struct dirent *result = readdir(dir);
++    if (!result) {
++        out_name.clear();
++        out_narrow_name->clear();
++        return false;
++    }
++
++    if (!str2wcs_ascii_into(result->d_name, std::strlen(result->d_name), out_name)) {
++        out_name = str2wcstring(result->d_name);
++    }
++    *out_narrow_name = result->d_name;
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    *out_d_type = result->d_type;
++#else
++    *out_d_type = DT_UNKNOWN;
++#endif
++    return true;
++}
++
+ /// Wrapper for readdir that tries to only return directories.
+ /// This is only supported on some (file)systems,
+ /// and includes links,
+@@ -181,6 +202,10 @@ int lwstat(const wcstring &file_name, struct stat *buf) {
+     return lstat(tmp.c_str(), buf);
+ }
+ 
++int wstat(const char *file_name, struct stat *buf) { return stat(file_name, buf); }
++
++int lwstat(const char *file_name, struct stat *buf) { return lstat(file_name, buf); }
++
+ int waccess(const wcstring &file_name, int mode) {
+     const cstring tmp = wcs2string(file_name);
+     return access(tmp.c_str(), mode);
+@@ -466,6 +491,18 @@ int wrename(const wcstring &old, const wcstring &newv) {
+     return rename(old_narrow.c_str(), new_narrow.c_str());
+ }
+ 
++bool write_narrow_to_fd(int fd, const char *cursor, size_t remaining) {
++    while (remaining > 0) {
++        ssize_t samt = write(fd, cursor, remaining);
++        if (samt < 0) return false;
++        auto amt = static_cast<size_t>(samt);
++        assert(amt <= remaining && "Wrote more than requested");
++        remaining -= amt;
++        cursor += amt;
++    }
++    return true;
++}
++
+ ssize_t wwrite_to_fd(const wchar_t *input, size_t input_len, int fd) {
+     // Accumulate data in a local buffer.
+     char accum[512];
+diff --git a/src/wutil.h b/src/wutil.h
+index 84a77e6..eac3343 100644
+--- a/src/wutil.h
++++ b/src/wutil.h
+@@ -31,6 +31,11 @@ int wstat(const wcstring &file_name, struct stat *buf);
+ /// Wide character version of lstat().
+ int lwstat(const wcstring &file_name, struct stat *buf);
+ 
++/// Narrow (already converted) versions of stat() and lstat(), for callers which already have the
++/// path in a narrow string; these avoid a second wide->narrow conversion.
++int wstat(const char *file_name, struct stat *buf);
++int lwstat(const char *file_name, struct stat *buf);
++
+ /// Wide character version of access().
+ int waccess(const wcstring &file_name, int mode);
+ 
+@@ -64,6 +69,13 @@ wcstring path_normalize_for_cd(const wcstring &wd, const wcstring &path);
+ 
+ /// Wide character version of readdir().
+ bool wreaddir(DIR *dir, wcstring &out_name);
++
++/// Like wreaddir, but also outputs the dirent's d_type (or DT_UNKNOWN when not available),
++/// and the name in narrow (byte) form as it appears in the dirent. The narrow form is exactly
++/// what stat() and friends need; it lets callers avoid a wide->narrow conversion per entry.
++/// This lets callers avoid stat() calls when the file type is known from the directory entry.
++bool wreaddir_dirent(DIR *dir, wcstring &out_name, std::string *out_narrow_name,
++                     unsigned char *out_d_type);
+ bool wreaddir_resolving(DIR *dir, const std::wstring &dir_path, wcstring &out_name,
+                         bool *out_is_dir);
+ 
+@@ -97,6 +109,10 @@ int wrename(const wcstring &oldName, const wcstring &newv);
+ /// actually written cannot be obtained.
+ ssize_t wwrite_to_fd(const wchar_t *input, size_t len, int fd);
+ 
++/// Write narrow bytes to an fd, looping until everything is written.
++/// \return true on success, false on error (with errno set).
++bool write_narrow_to_fd(int fd, const char *data, size_t len);
++
+ /// Variant of above that accepts a wcstring.
+ inline ssize_t wwrite_to_fd(const wcstring &s, int fd) {
+     return wwrite_to_fd(s.c_str(), s.size(), fd);

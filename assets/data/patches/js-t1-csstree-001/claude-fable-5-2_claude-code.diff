@@ -1,0 +1,245 @@
+diff --git a/lib/generator/create.js b/lib/generator/create.js
+index 952428e..4bd7f82 100644
+--- a/lib/generator/create.js
++++ b/lib/generator/create.js
+@@ -4,6 +4,10 @@ var sourceMapGenerator = require('./sourceMap');
+ var hasOwnProperty = Object.prototype.hasOwnProperty;
+ var noop = function() {};
+ 
++// Max size of a segment of generated CSS in the tracking generator; a segment should
++// be small enough to be scanned for line breaks while its chunks are still "hot"
++var SEGMENT_SIZE = 4096;
++
+ function each(processChunk, node) {
+     var list = node.children;
+     var cursor = list.head;
+@@ -112,6 +116,129 @@ function createMarkupGenerator(types) {
+     };
+ }
+ 
++// Creates a generator that generates CSS in a single pass (i.e. with no intermediate
++// markup) and reports positions in the generated CSS for nodes of specified types:
++// - enter(node, line, column) – a position where a CSS for a node starts
++// - leave(line, column) – a position where a CSS for a node ends
++// Lines are 1-based, columns are 0-based. Handlers are invoked in the order nodes
++// are generated, but not immediately (see below).
++function createTrackingGenerator(types, trackTypes) {
++    // everything that's needed to generate a node is taken by a single lookup
++    var handlers = Object.create(null);
++
++    for (var type in types) {
++        if (hasOwnProperty.call(types, type)) {
++            handlers[type] = {
++                generate: types[type],
++                track: hasOwnProperty.call(trackTypes, type)
++            };
++        }
++    }
++
++    return function(node, enter, leave) {
++        // Generated CSS grows by segments: chunks are collected into a segment and
++        // once the segment is large enough it's scanned for line breaks at once,
++        // handlers are notified about nodes in the segment and the segment is appended
++        // to the result. Aside from the fast search for line breaks, that keeps the count
++        // of strings that are alive at the same time low (a string concatenation creates
++        // a tree of strings which becomes a solid string on a search in it).
++        var css = '';
++        var segment = '';
++        var line = 1;
++        var lineStart = 0; // offset of the current line start in generated CSS
++        // pairs "offset in the segment, node" for a node start
++        // and "offset in the segment, null" for a node end
++        var marks = [];
++        var marksCount = 0;
++        var failed = false;
++        var failure;
++
++        function notify() {
++            var segmentStart = css.length;
++            var lineBreak = segment.indexOf('\n');
++
++            for (var i = 0; i < marksCount; i += 2) {
++                var offset = marks[i];
++                var markNode = marks[i + 1];
++
++                while (lineBreak !== -1 && lineBreak < offset) {
++                    line++;
++                    lineStart = segmentStart + lineBreak + 1;
++                    lineBreak = segment.indexOf('\n', lineBreak + 1);
++                }
++
++                if (markNode !== null) {
++                    enter(markNode, line, segmentStart + offset - lineStart);
++                } else {
++                    leave(line, segmentStart + offset - lineStart);
++                }
++            }
++
++            while (lineBreak !== -1) {
++                line++;
++                lineStart = segmentStart + lineBreak + 1;
++                lineBreak = segment.indexOf('\n', lineBreak + 1);
++            }
++        }
++
++        function flushSegment() {
++            if (!failed) {
++                // an exception in a handler shouldn't break CSS generation, since
++                // a generation failure has a priority; the exception is thrown
++                // once CSS is generated
++                try {
++                    notify();
++                } catch (e) {
++                    failed = true;
++                    failure = e;
++                }
++            }
++
++            css += segment;
++            segment = '';
++            marksCount = 0;
++        }
++
++        var context = {
++            generate: function(processChunk, node, item, list) {
++                var handler = handlers[node.type];
++
++                if (handler === undefined) {
++                    throw new Error('Unknown node type: ' + node.type);
++                }
++
++                if (handler.track) {
++                    marks[marksCount++] = segment.length;
++                    marks[marksCount++] = node;
++                    handler.generate.call(this, processChunk, node, item, list);
++                    marks[marksCount++] = segment.length;
++                    marks[marksCount++] = null;
++                } else {
++                    handler.generate.call(this, processChunk, node, item, list);
++                }
++            },
++            each: each,
++            eachComma: eachComma
++        };
++
++        context.generate(function(chunk) {
++            segment += chunk;
++
++            if (segment.length > SEGMENT_SIZE) {
++                flushSegment();
++            }
++        }, node);
++
++        flushSegment();
++
++        if (failed) {
++            throw failure;
++        }
++
++        return css;
++    };
++}
++
+ function getTypesFromConfig(config) {
+     var types = {};
+ 
+@@ -128,17 +255,18 @@ function getTypesFromConfig(config) {
+ 
+ module.exports = function(config) {
+     var types = getTypesFromConfig(config);
+-    var markupGenerator = createMarkupGenerator(types);
++    var trackingGenerator = createTrackingGenerator(types, sourceMapGenerator.trackNodes);
+ 
+     return {
+         translate: createGenerator(types),
+         translateWithSourceMap: function(node) {
+-            return sourceMapGenerator(markupGenerator, node);
++            return sourceMapGenerator(trackingGenerator, node);
+         },
+-        translateMarkup: markupGenerator
++        translateMarkup: createMarkupGenerator(types)
+     };
+ };
+ 
+ module.exports.createGenerator = createGenerator;
+ module.exports.createMarkupGenerator = createMarkupGenerator;
++module.exports.createTrackingGenerator = createTrackingGenerator;
+ module.exports.sourceMap = require('./sourceMap');
+diff --git a/lib/generator/sourceMap.js b/lib/generator/sourceMap.js
+index 9ea21eb..9a6733c 100644
+--- a/lib/generator/sourceMap.js
++++ b/lib/generator/sourceMap.js
+@@ -7,26 +7,15 @@ var trackNodes = {
+     Declaration: true
+ };
+ 
++// generator should be a tracking generator for trackNodes (see createTrackingGenerator())
+ module.exports = function generateSourceMap(generator, ast) {
+-    function updateGeneratedPos(buffer) {
+-        for (; bufferPos < buffer.length; bufferPos++) {
+-            if (buffer.charCodeAt(bufferPos) === 10) { // \n
+-                generated.line++;
+-                generated.column = 0;
+-            } else {
+-                generated.column++;
+-            }
+-        }
+-    }
+-
+     var map = new SourceMapGenerator();
+-    var bufferPos = 0;
+     var generated = {
+         line: 1,
+         column: 0
+     };
+     var original = {
+-        line: 0,
++        line: 0, // should be zero to add first mapping
+         column: 0
+     };
+     var sourceMappingActive = false;
+@@ -38,10 +27,9 @@ module.exports = function generateSourceMap(generator, ast) {
+         generated: activatedGenerated
+     };
+ 
+-    var css = generator(ast, function(node, buffer) {
++    var css = generator(ast, function(node, generatedLine, generatedColumn) {
+         if (!node.loc ||
+-            !node.loc.start ||
+-            !trackNodes.hasOwnProperty(node.type)) {
++            !node.loc.start) {
+             return;
+         }
+ 
+@@ -53,7 +41,8 @@ module.exports = function generateSourceMap(generator, ast) {
+             original.line = line;
+             original.column = column;
+ 
+-            updateGeneratedPos(buffer);
++            generated.line = generatedLine;
++            generated.column = generatedColumn;
+ 
+             if (sourceMappingActive) {
+                 sourceMappingActive = false;
+@@ -71,11 +60,10 @@ module.exports = function generateSourceMap(generator, ast) {
+             });
+         }
+ 
+-    }, function(node, buffer) {
+-        if (sourceMappingActive && trackNodes.hasOwnProperty(node.type)) {
+-            updateGeneratedPos(buffer);
+-            activatedGenerated.line = generated.line;
+-            activatedGenerated.column = generated.column;
++    }, function(generatedLine, generatedColumn) {
++        if (sourceMappingActive) {
++            activatedGenerated.line = generatedLine;
++            activatedGenerated.column = generatedColumn;
+         }
+     });
+ 
+@@ -88,3 +76,5 @@ module.exports = function generateSourceMap(generator, ast) {
+         map: map
+     };
+ };
++
++module.exports.trackNodes = trackNodes;

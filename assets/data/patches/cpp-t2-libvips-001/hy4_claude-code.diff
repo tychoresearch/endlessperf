@@ -1,0 +1,688 @@
+diff --git a/libvips/resample/shrink.c b/libvips/resample/shrink.c
+index 7b0e139..b7d9006 100644
+--- a/libvips/resample/shrink.c
++++ b/libvips/resample/shrink.c
+@@ -12,6 +12,11 @@
+  * 	- expand cache hint
+  * 22/4/22 kleisauke
+  * 	- add @ceil option
++ * 11/11/26
++ * 	- fuse the horizontal and vertical box shrinks into a single pass for
++ * 	  integer factors, avoiding the intermediate image and its line cache
++ * 	- specialise the box sums on small factors and band counts so the inner
++ * 	  loops are contiguous and the compiler can vectorise them
+  */
+ 
+ /*
+@@ -73,13 +78,597 @@ typedef VipsResampleClass VipsShrinkClass;
+ 
+ G_DEFINE_TYPE(VipsShrink, vips_shrink, VIPS_TYPE_RESAMPLE);
+ 
++/* The per-thread state for the fused integer shrink.
++ */
++typedef struct _VipsShrinkSeq {
++	VipsRegion *ir; /* Region on the (doubly embedded) input image */
++	VipsPel *tmp;   /* One vertically-shrunk scanline */
++} VipsShrinkSeq;
++
++/* The generic box sums below are careful ports of the macros in shrinkv.c and
++ * shrinkh.c. The arithmetic (including the fixed-point uchar path and the
++ * `amend` rounding) must stay bit-identical to the two separate operations,
++ * since vips_shrink() used to be exactly shrinkv() followed by shrinkh().
++ *
++ * `vs` / `hs` are the box sizes, `ls` is the input region row stride measured
++ * in elements, and `width` is the number of pixels on the scanline.
++ */
++
++/* ------------------------------------------------------------------ */
++/* Generic vertical box sum: average `vs` input rows into one scanline. */
++/* ------------------------------------------------------------------ */
++
++#define VSHRINK_UCHAR(BANDS) \
++	{ \
++		unsigned char *restrict p = (unsigned char *) pin; \
++		unsigned char *restrict q = (unsigned char *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < BANDS; b++) { \
++				int sum = amend; \
++				unsigned char *restrict ptr = p + b; \
++				unsigned char *restrict end = ptr + (vs * ls); \
++				for (; ptr < end; ptr += ls) \
++					sum += *ptr; \
++				q[b] = (sum * multiplier) >> 24; \
++			} \
++			p += BANDS; \
++			q += BANDS; \
++		} \
++	}
++
++#define VSHRINK_INT(ACC_TYPE, TYPE, BANDS) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < BANDS; b++) { \
++				ACC_TYPE sum = amend; \
++				TYPE *restrict ptr = p + b; \
++				TYPE *restrict end = ptr + (vs * ls); \
++				for (; ptr < end; ptr += ls) \
++					sum += *ptr; \
++				q[b] = sum / vs; \
++			} \
++			p += BANDS; \
++			q += BANDS; \
++		} \
++	}
++
++#define VSHRINK_FLOAT(TYPE) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < bands; b++) { \
++				double sum = 0.0; \
++				TYPE *restrict ptr = p + b; \
++				TYPE *restrict end = ptr + (vs * ls); \
++				for (; ptr < end; ptr += ls) \
++					sum += *ptr; \
++				q[b] = sum / vs; \
++			} \
++			p += bands; \
++			q += bands; \
++		} \
++	}
++
++static void
++vips_shrink_vline_generic(VipsBandFormat fmt, int bands, int vs,
++	VipsPel *qout, VipsPel *pin, gint64 ls, int width)
++{
++	int amend = vs / 2;
++	unsigned int multiplier = (1LL << 32) / ((1 << 8) * vs);
++	int x, b;
++
++	switch (fmt) {
++	case VIPS_FORMAT_UCHAR:
++		switch (bands) {
++		case 1:
++			VSHRINK_UCHAR(1);
++			break;
++		case 3:
++			VSHRINK_UCHAR(3);
++			break;
++		case 4:
++			VSHRINK_UCHAR(4);
++			break;
++		default:
++			VSHRINK_UCHAR(bands);
++			break;
++		}
++		break;
++	case VIPS_FORMAT_CHAR:
++		VSHRINK_INT(int, char, bands);
++		break;
++	case VIPS_FORMAT_USHORT:
++		VSHRINK_INT(int, unsigned short, bands);
++		break;
++	case VIPS_FORMAT_SHORT:
++		VSHRINK_INT(int, short, bands);
++		break;
++	case VIPS_FORMAT_UINT:
++		VSHRINK_INT(gint64, unsigned int, bands);
++		break;
++	case VIPS_FORMAT_INT:
++		VSHRINK_INT(gint64, int, bands);
++		break;
++	case VIPS_FORMAT_FLOAT:
++		VSHRINK_FLOAT(float);
++		break;
++	case VIPS_FORMAT_DOUBLE:
++		VSHRINK_FLOAT(double);
++		break;
++	case VIPS_FORMAT_COMPLEX:
++		VSHRINK_FLOAT(float);
++		break;
++	case VIPS_FORMAT_DPCOMPLEX:
++		VSHRINK_FLOAT(double);
++		break;
++
++	default:
++		g_assert_not_reached();
++	}
++}
++
++/* -------------------------------------------------------------------- */
++/* Generic horizontal box sum: average `hs` adjacent pixels into one.    */
++/* -------------------------------------------------------------------- */
++
++#define HSHRINK_UCHAR(BANDS) \
++	{ \
++		unsigned char *restrict p = (unsigned char *) pin; \
++		unsigned char *restrict q = (unsigned char *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < BANDS; b++) { \
++				int sum = amend; \
++				for (x1 = b; x1 < ne; x1 += BANDS) \
++					sum += p[x1]; \
++				q[b] = (sum * multiplier) >> 24; \
++			} \
++			p += ne; \
++			q += BANDS; \
++		} \
++	}
++
++#define HSHRINK_INT(ACC_TYPE, TYPE, BANDS) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < BANDS; b++) { \
++				ACC_TYPE sum = amend; \
++				for (x1 = b; x1 < ne; x1 += BANDS) \
++					sum += p[x1]; \
++				q[b] = sum / hs; \
++			} \
++			p += ne; \
++			q += BANDS; \
++		} \
++	}
++
++#define HSHRINK_FLOAT(TYPE) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++\
++		for (x = 0; x < width; x++) { \
++			for (b = 0; b < bands; b++) { \
++				double sum = 0.0; \
++				for (x1 = b; x1 < ne; x1 += bands) \
++					sum += p[x1]; \
++				q[b] = sum / hs; \
++			} \
++			p += ne; \
++			q += bands; \
++		} \
++	}
++
++static void
++vips_shrink_hline_generic(VipsBandFormat fmt, int bands, int hs,
++	VipsPel *qout, VipsPel *pin, int width)
++{
++	int amend = hs / 2;
++	unsigned int multiplier = (1LL << 32) / ((1 << 8) * hs);
++	const int ne = hs * bands;
++	int x, x1, b;
++
++	switch (fmt) {
++	case VIPS_FORMAT_UCHAR:
++		switch (bands) {
++		case 1:
++			HSHRINK_UCHAR(1);
++			break;
++		case 3:
++			HSHRINK_UCHAR(3);
++			break;
++		case 4:
++			HSHRINK_UCHAR(4);
++			break;
++		default:
++			HSHRINK_UCHAR(bands);
++			break;
++		}
++		break;
++	case VIPS_FORMAT_CHAR:
++		HSHRINK_INT(int, char, bands);
++		break;
++	case VIPS_FORMAT_USHORT:
++		HSHRINK_INT(int, unsigned short, bands);
++		break;
++	case VIPS_FORMAT_SHORT:
++		HSHRINK_INT(int, short, bands);
++		break;
++	case VIPS_FORMAT_UINT:
++		HSHRINK_INT(gint64, unsigned int, bands);
++		break;
++	case VIPS_FORMAT_INT:
++		HSHRINK_INT(gint64, int, bands);
++		break;
++	case VIPS_FORMAT_FLOAT:
++		HSHRINK_FLOAT(float);
++		break;
++	case VIPS_FORMAT_DOUBLE:
++		HSHRINK_FLOAT(double);
++		break;
++	case VIPS_FORMAT_COMPLEX:
++		HSHRINK_FLOAT(float);
++		break;
++	case VIPS_FORMAT_DPCOMPLEX:
++		HSHRINK_FLOAT(double);
++		break;
++
++	default:
++		g_assert_not_reached();
++	}
++}
++
++/* -------------------------------------------------------------------- */
++/* Specialised one-pass kernels.                                        */
++/*                                                                      */
++/* With a compile-time box size the row/tap loops unroll and the flat     */
++/* scanline loop becomes contiguous, which the compiler can vectorise.    */
++/* The values are summed in exactly the same order as the generic loops,  */
++/* so the results are bit-identical (in particular for float, where the   */
++/* additions must not be reassociated).                                   */
++/* -------------------------------------------------------------------- */
++
++#define VSHRINK_UCHAR_V(VSN) \
++	{ \
++		unsigned char *restrict p = (unsigned char *) pin; \
++		unsigned char *restrict q = (unsigned char *) qout; \
++		const int n = width * bands; \
++		const int amend = (VSN) / 2; \
++		const unsigned int multiplier = (1LL << 32) / ((1 << 8) * (VSN)); \
++		unsigned char *r[VSN]; \
++		int c, k; \
++\
++		for (k = 0; k < (VSN); k++) \
++			r[k] = p + (size_t) k * ls; \
++		for (c = 0; c < n; c++) { \
++			int sum = amend; \
++			for (k = 0; k < (VSN); k++) \
++				sum += r[k][c]; \
++			q[c] = (sum * multiplier) >> 24; \
++		} \
++	}
++
++#define VSHRINK_INT_V(VSN, ACC_TYPE, TYPE) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++		const int n = width * bands; \
++		const ACC_TYPE amend = (VSN) / 2; \
++		TYPE *r[VSN]; \
++		int c, k; \
++\
++		for (k = 0; k < (VSN); k++) \
++			r[k] = p + (size_t) k * ls; \
++		for (c = 0; c < n; c++) { \
++			ACC_TYPE sum = amend; \
++			for (k = 0; k < (VSN); k++) \
++				sum += r[k][c]; \
++			q[c] = sum / (VSN); \
++		} \
++	}
++
++#define VSHRINK_FLOAT_V(VSN, TYPE) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++		const int n = width * bands; \
++		TYPE *r[VSN]; \
++		int c, k; \
++\
++		for (k = 0; k < (VSN); k++) \
++			r[k] = p + (size_t) k * ls; \
++		for (c = 0; c < n; c++) { \
++			double sum = 0.0; \
++			for (k = 0; k < (VSN); k++) \
++				sum += r[k][c]; \
++			q[c] = sum / (VSN); \
++		} \
++	}
++
++#define HSHRINK_UCHAR_H(HSN, BANDS) \
++	{ \
++		unsigned char *restrict p = (unsigned char *) pin; \
++		unsigned char *restrict q = (unsigned char *) qout; \
++		const int amend = (HSN) / 2; \
++		const unsigned int multiplier = (1LL << 32) / ((1 << 8) * (HSN)); \
++		int x, b, k; \
++\
++		for (x = 0; x < width; x++) { \
++			unsigned char *src = p + (size_t) x * (HSN) * (BANDS); \
++			for (b = 0; b < (BANDS); b++) { \
++				int sum = amend; \
++				for (k = 0; k < (HSN); k++) \
++					sum += src[(size_t) k * (BANDS) + b]; \
++				q[(size_t) x * (BANDS) + b] = (sum * multiplier) >> 24; \
++			} \
++		} \
++	}
++
++#define HSHRINK_INT_H(HSN, ACC_TYPE, TYPE, BANDS) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++		const ACC_TYPE amend = (HSN) / 2; \
++		int x, b, k; \
++\
++		for (x = 0; x < width; x++) { \
++			TYPE *src = p + (size_t) x * (HSN) * (BANDS); \
++			for (b = 0; b < (BANDS); b++) { \
++				ACC_TYPE sum = amend; \
++				for (k = 0; k < (HSN); k++) \
++					sum += src[(size_t) k * (BANDS) + b]; \
++				q[(size_t) x * (BANDS) + b] = sum / (HSN); \
++			} \
++		} \
++	}
++
++#define HSHRINK_FLOAT_H(HSN, TYPE, BANDS) \
++	{ \
++		TYPE *restrict p = (TYPE *) pin; \
++		TYPE *restrict q = (TYPE *) qout; \
++		int x, b, k; \
++\
++		for (x = 0; x < width; x++) { \
++			TYPE *src = p + (size_t) x * (HSN) * (BANDS); \
++			for (b = 0; b < (BANDS); b++) { \
++				double sum = 0.0; \
++				for (k = 0; k < (HSN); k++) \
++					sum += src[(size_t) k * (BANDS) + b]; \
++				q[(size_t) x * (BANDS) + b] = sum / (HSN); \
++			} \
++		} \
++	}
++
++/* Instantiate the format (and, for uchar, band count) switch for one
++ * compile-time box size. Complex is handled by the shrinkv/shrinkh fallback
++ * in build and never reaches here.
++ */
++#define VLINE_CASE(VSN) \
++	switch (fmt) { \
++	case VIPS_FORMAT_UCHAR: \
++		VSHRINK_UCHAR_V(VSN); \
++		break; \
++	case VIPS_FORMAT_CHAR: \
++		VSHRINK_INT_V(VSN, int, char); \
++		break; \
++	case VIPS_FORMAT_USHORT: \
++		VSHRINK_INT_V(VSN, int, unsigned short); \
++		break; \
++	case VIPS_FORMAT_SHORT: \
++		VSHRINK_INT_V(VSN, int, short); \
++		break; \
++	case VIPS_FORMAT_UINT: \
++		VSHRINK_INT_V(VSN, gint64, unsigned int); \
++		break; \
++	case VIPS_FORMAT_INT: \
++		VSHRINK_INT_V(VSN, gint64, int); \
++		break; \
++	case VIPS_FORMAT_FLOAT: \
++		VSHRINK_FLOAT_V(VSN, float); \
++		break; \
++	case VIPS_FORMAT_DOUBLE: \
++		VSHRINK_FLOAT_V(VSN, double); \
++		break; \
++	default: \
++		g_assert_not_reached(); \
++	}
++
++#define HLINE_CASE(HSN) \
++	switch (fmt) { \
++	case VIPS_FORMAT_UCHAR: \
++		switch (bands) { \
++		case 1: \
++			HSHRINK_UCHAR_H(HSN, 1); \
++			break; \
++		case 3: \
++			HSHRINK_UCHAR_H(HSN, 3); \
++			break; \
++		case 4: \
++			HSHRINK_UCHAR_H(HSN, 4); \
++			break; \
++		default: \
++			HSHRINK_UCHAR_H(HSN, bands); \
++			break; \
++		} \
++		break; \
++	case VIPS_FORMAT_CHAR: \
++		HSHRINK_INT_H(HSN, int, char, bands); \
++		break; \
++	case VIPS_FORMAT_USHORT: \
++		HSHRINK_INT_H(HSN, int, unsigned short, bands); \
++		break; \
++	case VIPS_FORMAT_SHORT: \
++		HSHRINK_INT_H(HSN, int, short, bands); \
++		break; \
++	case VIPS_FORMAT_UINT: \
++		HSHRINK_INT_H(HSN, gint64, unsigned int, bands); \
++		break; \
++	case VIPS_FORMAT_INT: \
++		HSHRINK_INT_H(HSN, gint64, int, bands); \
++		break; \
++	case VIPS_FORMAT_FLOAT: \
++		HSHRINK_FLOAT_H(HSN, float, bands); \
++		break; \
++	case VIPS_FORMAT_DOUBLE: \
++		HSHRINK_FLOAT_H(HSN, double, bands); \
++		break; \
++	default: \
++		g_assert_not_reached(); \
++	}
++
++/* Box size specialisation. Small integer factors are by far the common case;
++ * larger ones use the generic strided loops, which produce identical results.
++ */
++static void
++vips_shrink_vline(VipsBandFormat fmt, int bands, int vs,
++	VipsPel *qout, VipsPel *pin, gint64 ls, int width)
++{
++	switch (vs) {
++	case 2: VLINE_CASE(2); break;
++	case 3: VLINE_CASE(3); break;
++	case 4: VLINE_CASE(4); break;
++	case 5: VLINE_CASE(5); break;
++	case 6: VLINE_CASE(6); break;
++	case 7: VLINE_CASE(7); break;
++	case 8: VLINE_CASE(8); break;
++	case 10: VLINE_CASE(10); break;
++	case 16: VLINE_CASE(16); break;
++	default:
++		vips_shrink_vline_generic(fmt, bands, vs, qout, pin, ls, width);
++		break;
++	}
++}
++
++static void
++vips_shrink_hline(VipsBandFormat fmt, int bands, int hs,
++	VipsPel *qout, VipsPel *pin, int width)
++{
++	switch (hs) {
++	case 2: HLINE_CASE(2); break;
++	case 3: HLINE_CASE(3); break;
++	case 4: HLINE_CASE(4); break;
++	case 5: HLINE_CASE(5); break;
++	case 6: HLINE_CASE(6); break;
++	case 7: HLINE_CASE(7); break;
++	case 8: HLINE_CASE(8); break;
++	case 10: HLINE_CASE(10); break;
++	case 16: HLINE_CASE(16); break;
++	default:
++		vips_shrink_hline_generic(fmt, bands, hs, qout, pin, width);
++		break;
++	}
++}
++
++static void *
++vips_shrink_start(VipsImage *out, void *a, void *b)
++{
++	VipsImage *in = (VipsImage *) a;
++	VipsShrink *shrink = (VipsShrink *) b;
++	VipsShrinkSeq *seq = g_new(VipsShrinkSeq, 1);
++	const int bands = in->Bands *
++		(vips_band_format_iscomplex(in->BandFmt) ? 2 : 1);
++	const int hs = (int) shrink->hshrink;
++	const size_t es = VIPS_IMAGE_SIZEOF_ELEMENT(in);
++
++	seq->ir = vips_region_new(in);
++	/* One temp scanline, wide enough for the full output width. */
++	seq->tmp = g_malloc((size_t) out->Xsize * hs * bands * es);
++
++	return seq;
++}
++
++static int
++vips_shrink_stop(void *vseq, void *a, void *b)
++{
++	VipsShrinkSeq *seq = (VipsShrinkSeq *) vseq;
++
++	g_object_unref(seq->ir);
++	g_free(seq->tmp);
++	g_free(seq);
++
++	return 0;
++}
++
++/* Generate a strip of the output in a single pass: read `vs` input rows, box
++ * average them vertically into a temp scanline, then box average that
++ * horizontally into the output. Avoids the intermediate (halved) image and the
++ * line cache the two-operation pipeline needs.
++ */
++static int
++vips_shrink_gen(VipsRegion *out_region,
++	void *vseq, void *a, void *b, gboolean *stop)
++{
++	VipsShrinkSeq *seq = (VipsShrinkSeq *) vseq;
++	VipsRegion *ir = seq->ir;
++	VipsShrink *shrink = (VipsShrink *) b;
++	VipsResample *resample = VIPS_RESAMPLE(shrink);
++	VipsRect *r = &out_region->valid;
++	const int hs = (int) shrink->hshrink;
++	const int vs = (int) shrink->vshrink;
++	const int bands = resample->in->Bands *
++		(vips_band_format_iscomplex(resample->in->BandFmt) ? 2 : 1);
++	const VipsBandFormat fmt = resample->in->BandFmt;
++	const size_t es = VIPS_IMAGE_SIZEOF_ELEMENT(resample->in);
++	const int n_in = r->width * hs;
++
++	/* Aim for a modest number of input rows per prepare, so the input region
++	 * stays small even for large vertical shrink factors.
++	 */
++	int dy = VIPS_MAX(1, 512 / vs);
++
++	int y, y1;
++
++#ifdef DEBUG
++	printf("vips_shrink_gen: generating %d x %d at %d x %d\n",
++		r->width, r->height, r->left, r->top);
++#endif /*DEBUG*/
++
++	for (y = 0; y < r->height; y += dy) {
++		int chunk_height = VIPS_MIN(dy, r->height - y);
++		VipsRect s;
++
++		s.left = r->left * hs;
++		s.top = (r->top + y) * vs;
++		s.width = n_in;
++		s.height = chunk_height * vs;
++		if (vips_region_prepare(ir, &s))
++			return -1;
++
++		/* The region stride (in elements) is only valid after prepare. */
++		const gint64 ls = VIPS_REGION_LSKIP(ir) / es;
++
++		for (y1 = 0; y1 < chunk_height; y1++) {
++			const int oy = r->top + y + y1;
++			VipsPel *vin = VIPS_REGION_ADDR(ir, r->left * hs, oy * vs);
++			VipsPel *out = VIPS_REGION_ADDR(out_region, r->left, oy);
++
++			vips_shrink_vline(fmt, bands, vs, seq->tmp, vin, ls, n_in);
++			vips_shrink_hline(fmt, bands, hs, out, seq->tmp, r->width);
++		}
++	}
++
++	VIPS_COUNT_PIXELS(out_region, "vips_shrink_gen");
++
++	return 0;
++}
++
+ static int
+ vips_shrink_build(VipsObject *object)
+ {
++	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(object);
+ 	VipsResample *resample = VIPS_RESAMPLE(object);
+ 	VipsShrink *shrink = (VipsShrink *) object;
+ 	VipsImage **t = (VipsImage **)
+-		vips_object_local_array(object, 2);
++		vips_object_local_array(object, 5);
+ 
+ 	int hshrink_int;
+ 	int vshrink_int;
+@@ -103,7 +692,14 @@ vips_shrink_build(VipsObject *object)
+ 			vips_image_write(t[1], resample->out))
+ 			return -1;
+ 	}
+-	else {
++	else if (vips_band_format_iscomplex(resample->in->BandFmt)) {
++		/* For complex images VIPS_IMAGE_SIZEOF_ELEMENT() is twice the
++		 * size of the element type the box-filter loops use, so the
++		 * row stride is measured in half-rows. The fused path below
++		 * prepares a differently-shaped input region and cannot
++		 * reproduce those exact offsets. Keep the original two-stage
++		 * pipeline for complex, where this is observable.
++		 */
+ 		if (vips_shrinkv(resample->in, &t[0], shrink->vshrink,
+ 				"ceil", shrink->ceil,
+ 				NULL) ||
+@@ -113,6 +709,56 @@ vips_shrink_build(VipsObject *object)
+ 			vips_image_write(t[1], resample->out))
+ 			return -1;
+ 	}
++	else {
++		/* Integer shrink factors. Fuse the horizontal and vertical box
++		 * shrinks into a single pass. We still need the same edge
++		 * extension the two separate operations applied: pad the height
++		 * to a multiple of the vertical factor (as shrinkv does), and
++		 * add hshrink columns on the right (as shrinkh does).
++		 */
++		VipsImage *in = resample->in;
++		VipsImage *embedded;
++
++		if (vips_embed(in, &t[0],
++				0, 0,
++				in->Xsize, VIPS_ROUND_UP(in->Ysize, vshrink_int),
++				"extend", VIPS_EXTEND_COPY,
++				NULL))
++			return -1;
++
++		if (vips_embed(t[0], &t[1],
++				0, 0,
++				t[0]->Xsize + hshrink_int, t[0]->Ysize,
++				"extend", VIPS_EXTEND_COPY,
++				NULL))
++			return -1;
++		embedded = t[1];
++
++		if (vips_image_pipelinev(resample->out,
++				VIPS_DEMAND_STYLE_THINSTRIP, embedded, NULL))
++			return -1;
++
++		/* Size output. Don't change xres/yres, leave that to the
++		 * application layer.
++		 */
++		resample->out->Xsize = shrink->ceil
++			? VIPS_CEIL((double) in->Xsize / hshrink_int)
++			: VIPS_ROUND_UINT((double) in->Xsize / hshrink_int);
++		resample->out->Ysize = shrink->ceil
++			? VIPS_CEIL((double) in->Ysize / vshrink_int)
++			: VIPS_ROUND_UINT((double) in->Ysize / vshrink_int);
++		if (resample->out->Xsize <= 0 ||
++			resample->out->Ysize <= 0) {
++			vips_error(class->nickname,
++				"%s", _("image has shrunk to nothing"));
++			return -1;
++		}
++
++		if (vips_image_generate(resample->out,
++				vips_shrink_start, vips_shrink_gen, vips_shrink_stop,
++				embedded, shrink))
++			return -1;
++	}
+ 
+ 	return 0;
+ }

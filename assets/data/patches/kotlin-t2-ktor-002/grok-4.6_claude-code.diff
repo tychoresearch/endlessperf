@@ -1,0 +1,318 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..24fd3df 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -356,6 +356,9 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+     return max - remaining
+ }
+ 
++private const val CR_BYTE: Byte = '\r'.code.toByte()
++private const val LF_BYTE: Byte = '\n'.code.toByte()
++
+ /**
+  * Reads a line of UTF-8 characters to the specified [out] buffer.
+  * It recognizes CR, LF and CRLF as a line delimiter.
+@@ -366,69 +369,195 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  * @return `true` if a new line separator was found or max bytes appended. `false` if no new line separator and no bytes read.
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+-@OptIn(InternalAPI::class, InternalIoApi::class)
++@OptIn(InternalAPI::class, InternalIoApi::class, UnsafeIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return false
+ 
+     var consumed = 0
+-    while (!isClosedForRead) {
+-        awaitContent()
+-
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
+-
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
+-            if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
+-            } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
+-                consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++    // Bytes of the current line already known not to contain CR/LF. Avoids re-scanning
++    // the head on every extra chunk while waiting for a delimiter.
++    var scanned = 0L
++
++    while (true) {
++        val buffer = readBuffer.buffer
++
++        if (scanned == 0L) {
++            when (buffer.tryReadUtf8LineTo(out)) {
++                LINE_COMPLETE -> return true
++                LINE_NEED_LF -> {
++                    skipLfAfterCr()
++                    return true
++                }
++            }
++            scanned = buffer.headSize().toLong()
++        }
+ 
+-                if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
++        if (scanned < buffer.size) {
++            val eol = buffer.findCrOrLfFrom(scanned)
++            if (eol >= 0) {
++                if (eol > 0) out.append(buffer.readString(eol))
++                val delim = buffer.readByte()
++                if (delim == CR_BYTE) skipLfAfterCr()
++                return true
+             }
++            scanned = buffer.size
++        }
+ 
++        // No delimiter in currently buffered data.
++        if (max != Int.MAX_VALUE) {
++            val count = minOf(max - consumed, readBuffer.remaining.toInt())
++            consumed += count
++            if (count > 0) out.append(readBuffer.readString(count.toLong()))
++            if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
++            scanned = 0
++            awaitContent()
++            if (readBuffer.exhausted()) return true
+             continue
+         }
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
++        val size = buffer.size
++        if (size >= CHANNEL_MAX_SIZE) {
++            // Must consume to avoid a writer/reader deadlock at the channel cap.
++            out.append(readBuffer.readString())
++            scanned = 0
++            if (readBuffer.exhausted()) awaitContent()
++            if (readBuffer.exhausted()) return true
++            continue
+         }
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++        // Wait for a delimiter (or EOF) before decoding. Consuming a partial buffer
++        // would split a UTF-8 sequence across two readString calls and invent U+FFFD.
++        awaitContent(size.toInt() + 1)
++        if (readBuffer.buffer.size > size) continue
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
+-            }
++        if (!readBuffer.exhausted()) out.append(readBuffer.readString())
++        return true
++    }
++}
++
++@OptIn(InternalAPI::class, InternalIoApi::class)
++private suspend fun ByteReadChannel.skipLfAfterCr() {
++    if (readBuffer.exhausted()) awaitContent()
++    if (!readBuffer.exhausted() && readBuffer.buffer[0] == LF_BYTE) {
++        readBuffer.discard(1)
++    }
++}
++
++private const val LINE_NEED_MORE: Int = 0
++private const val LINE_COMPLETE: Int = 1
++private const val LINE_NEED_LF: Int = 2
+ 
+-            return true
++/**
++ * Attempts to read a complete CR / LF / CRLF-terminated line from the head segment.
++ *
++ * @return [LINE_COMPLETE] if a line was consumed, [LINE_NEED_LF] if a CR at the end of
++ * the head was consumed and the caller should check for a following LF (possibly after
++ * awaiting more input), or [LINE_NEED_MORE] if no delimiter is in the head segment.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.tryReadUtf8LineTo(out: Appendable): Int {
++    var result = LINE_NEED_MORE
++    UnsafeBufferOperations.readFromHead(this) { data, start, endExclusive ->
++        val eol = indexOfCrOrLf(data, start, endExclusive)
++        if (eol < 0) return@readFromHead 0
++
++        if (eol > start) appendLineBytes(out, data, start, eol)
++
++        var consume = eol - start + 1
++        if (data[eol] == CR_BYTE) {
++            if (eol + 1 < endExclusive) {
++                if (data[eol + 1] == LF_BYTE) consume++
++                result = LINE_COMPLETE
++            } else {
++                result = LINE_NEED_LF
++            }
++        } else {
++            result = LINE_COMPLETE
+         }
++        consume
++    }
++    return result
++}
++
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.headSize(): Int {
++    var size = 0
++    UnsafeBufferOperations.readFromHead(this) { _, start, endExclusive ->
++        size = endExclusive - start
++        0
++    }
++    return size
++}
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
++/**
++ * First CR or LF at or after [startIndex], or -1. CR is only searched up to the first LF
++ * so an LF-only body is a single pass over each byte.
++ */
++private fun Buffer.findCrOrLfFrom(startIndex: Long): Long {
++    val lf = indexOf(LF_BYTE, startIndex)
++    val crLimit = if (lf < 0) Long.MAX_VALUE else lf
++    val cr = indexOf(CR_BYTE, startIndex, crLimit)
++    return when {
++        cr < 0 -> lf
++        lf < 0 -> cr
++        else -> min(cr, lf)
++    }
++}
++
++/**
++ * Decode `[start], [end)` into [out]. ASCII is copied as Latin-1; anything with
++ * the high bit set is decoded as UTF-8.
++ */
++private fun appendLineBytes(out: Appendable, data: ByteArray, start: Int, end: Int) {
++    if (start >= end) return
++    var i = start
++    while (i < end) {
++        if (data[i] < 0) {
++            out.append(data.decodeToString(start, end))
++            return
+         }
++        i++
+     }
++    appendAsciiLine(out, data, start, end)
++}
+ 
+-    return true
++internal expect fun appendAsciiLine(out: Appendable, data: ByteArray, start: Int, end: Int)
++
++/**
++ * Returns the index of the first CR or LF in [data] in `[start], [endExclusive)`, or -1 if none.
++ */
++private fun indexOfCrOrLf(data: ByteArray, start: Int, endExclusive: Int): Int {
++    var i = start
++    val end8 = endExclusive - 7
++    while (i < end8) {
++        var b = data[i]
++        if (b == LF_BYTE || b == CR_BYTE) return i
++        b = data[i + 1]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 1
++        b = data[i + 2]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 2
++        b = data[i + 3]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 3
++        b = data[i + 4]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 4
++        b = data[i + 5]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 5
++        b = data[i + 6]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 6
++        b = data[i + 7]
++        if (b == LF_BYTE || b == CR_BYTE) return i + 7
++        i += 8
++    }
++    while (i < endExclusive) {
++        val b = data[i]
++        if (b == LF_BYTE || b == CR_BYTE) return i
++        i++
++    }
++    return -1
+ }
+ 
++
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend inline fun ByteReadChannel.read(crossinline block: suspend (ByteArray, Int, Int) -> Int): Int {
+     if (isClosedForRead) return -1
+diff --git a/ktor-io/jsAndWasmShared/src/io/ktor/utils/io/AppendLineBytes.jsAndWasmShared.kt b/ktor-io/jsAndWasmShared/src/io/ktor/utils/io/AppendLineBytes.jsAndWasmShared.kt
+new file mode 100644
+index 0000000..990f2ea
+--- /dev/null
++++ b/ktor-io/jsAndWasmShared/src/io/ktor/utils/io/AppendLineBytes.jsAndWasmShared.kt
+@@ -0,0 +1,19 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++internal actual fun appendAsciiLine(out: Appendable, data: ByteArray, start: Int, end: Int) {
++    if (out is StringBuilder) {
++        val sb = out
++        sb.ensureCapacity(sb.length + (end - start))
++        var i = start
++        while (i < end) {
++            sb.append(data[i].toInt().toChar())
++            i++
++        }
++    } else {
++        out.append(data.decodeToString(start, end))
++    }
++}
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/AppendLineBytes.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/AppendLineBytes.jvm.kt
+new file mode 100644
+index 0000000..6b7c82a
+--- /dev/null
++++ b/ktor-io/jvm/src/io/ktor/utils/io/AppendLineBytes.jvm.kt
+@@ -0,0 +1,11 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++import java.nio.charset.StandardCharsets
++
++internal actual fun appendAsciiLine(out: Appendable, data: ByteArray, start: Int, end: Int) {
++    out.append(String(data, start, end - start, StandardCharsets.ISO_8859_1))
++}
+diff --git a/ktor-io/posix/src/io/ktor/utils/io/AppendLineBytes.posix.kt b/ktor-io/posix/src/io/ktor/utils/io/AppendLineBytes.posix.kt
+new file mode 100644
+index 0000000..990f2ea
+--- /dev/null
++++ b/ktor-io/posix/src/io/ktor/utils/io/AppendLineBytes.posix.kt
+@@ -0,0 +1,19 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++internal actual fun appendAsciiLine(out: Appendable, data: ByteArray, start: Int, end: Int) {
++    if (out is StringBuilder) {
++        val sb = out
++        sb.ensureCapacity(sb.length + (end - start))
++        var i = start
++        while (i < end) {
++            sb.append(data[i].toInt().toChar())
++            i++
++        }
++    } else {
++        out.append(data.decodeToString(start, end))
++    }
++}

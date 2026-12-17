@@ -1,0 +1,714 @@
+diff --git a/cJSON.c b/cJSON.c
+index bc95cde..a753335 100644
+--- a/cJSON.c
++++ b/cJSON.c
+@@ -44,6 +44,10 @@
+ #include <limits.h>
+ #include <ctype.h>
+ 
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
++
+ #ifdef ENABLE_LOCALES
+ #include <locale.h>
+ #endif
+@@ -208,6 +212,353 @@ CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
+     }
+ }
+ 
++/* Keep the public, NULL-terminated next/prev chains and the cJSON ABI intact.
++ * Containers allocated here carry private append bookkeeping after the public
++ * structure. A registry lets the API also accept ordinary, caller-owned cJSON
++ * structures without reading beyond them. Cache allocation failure is harmless:
++ * appending then uses the ordinary list walk.
++ *
++ * Index the saved heads and tails as well as the containers themselves. This
++ * lets unlinking/freeing a node update all affected reference views without
++ * invalidating unrelated containers. */
++#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
++#define CJSON_APPEND_CACHE 1
++
++typedef struct append_cache
++{
++    cJSON item; /* must be first, so the allocation can be freed normally */
++    struct append_cache *next[3]; /* indexed by container, head and saved tail */
++    struct append_cache **previous[2]; /* links into the head and tail indexes */
++    cJSON *head;
++    cJSON *tail;
++} append_cache;
++
++typedef struct append_bucket
++{
++    append_cache *first[3];
++} append_bucket;
++
++static append_bucket *append_buckets = NULL;
++static size_t append_bucket_count = 0;
++static size_t append_item_count = 0;
++static void (CJSON_CDECL *append_buckets_free)(void *) = NULL;
++
++#if defined(_MSC_VER)
++static volatile long append_lock = 0;
++static void lock_append_cache(void)
++{
++    while (_InterlockedExchange(&append_lock, 1))
++    {
++    }
++}
++static void unlock_append_cache(void)
++{
++    _InterlockedExchange(&append_lock, 0);
++}
++#else
++static volatile int append_lock = 0;
++static void lock_append_cache(void)
++{
++    while (__sync_lock_test_and_set(&append_lock, 1))
++    {
++    }
++}
++static void unlock_append_cache(void)
++{
++    __sync_lock_release(&append_lock);
++}
++#endif
++
++static size_t append_hash(const void *item, size_t count)
++{
++    size_t hash = (size_t)item;
++    hash ^= hash >> 4;
++    hash *= (size_t)2654435761UL;
++    hash ^= hash >> 16;
++    return hash & (count - 1);
++}
++
++/* The caller holds append_lock. */
++static append_cache *find_append_cache(const cJSON *item)
++{
++    append_cache *entry = NULL;
++    if (append_bucket_count == 0)
++    {
++        return NULL;
++    }
++    entry = append_buckets[append_hash(item, append_bucket_count)].first[0];
++    while ((entry != NULL) && (&entry->item != item))
++    {
++        entry = entry->next[0];
++    }
++    return entry;
++}
++
++/* The caller holds append_lock. Reindexing also puts the most recently used
++ * tail first, so interleaved appends through references to the same list can
++ * share it instead of repeatedly walking each other's additions. */
++static void set_append_cache(append_cache *entry, cJSON *head, cJSON *tail)
++{
++    size_t index = 0;
++    for (index = 1; index < 3; index++)
++    {
++        cJSON *old_key = (index == 1) ? entry->head : entry->tail;
++        cJSON *new_key = (index == 1) ? head : tail;
++        if (old_key == new_key)
++        {
++            if ((new_key == NULL) || (index == 2) || (append_buckets[append_hash(new_key, append_bucket_count)].first[index] == entry))
++            {
++                continue;
++            }
++        }
++        if (old_key != NULL)
++        {
++            *entry->previous[index - 1] = entry->next[index];
++            if (entry->next[index] != NULL)
++            {
++                entry->next[index]->previous[index - 1] = entry->previous[index - 1];
++            }
++        }
++        entry->next[index] = NULL;
++        entry->previous[index - 1] = NULL;
++        if (new_key != NULL)
++        {
++            append_cache **bucket = &append_buckets[append_hash(new_key, append_bucket_count)].first[index];
++            entry->next[index] = *bucket;
++            entry->previous[index - 1] = bucket;
++            if (*bucket != NULL)
++            {
++                (*bucket)->previous[index - 1] = &entry->next[index];
++            }
++            *bucket = entry;
++        }
++    }
++    entry->head = head;
++    entry->tail = tail;
++}
++
++static void save_append_cache(cJSON *parent, cJSON *head, cJSON *tail)
++{
++    append_cache *entry = NULL;
++    lock_append_cache();
++    entry = find_append_cache(parent);
++    if (entry != NULL)
++    {
++        set_append_cache(entry, head, tail);
++    }
++    unlock_append_cache();
++}
++
++static void register_append_cache(append_cache *entry, const internal_hooks *hooks)
++{
++    append_bucket *buckets = NULL;
++    append_bucket *old_buckets = NULL;
++    void (CJSON_CDECL *old_free)(void *) = NULL;
++    size_t count = 0;
++    size_t i = 0;
++
++    lock_append_cache();
++    if (append_item_count < append_bucket_count)
++    {
++        size_t index = append_hash(&entry->item, append_bucket_count);
++        entry->next[0] = append_buckets[index].first[0];
++        append_buckets[index].first[0] = entry;
++        append_item_count++;
++        unlock_append_cache();
++        return;
++    }
++    if ((append_item_count >= append_bucket_count) && (append_bucket_count <= ((size_t)-1) / 2))
++    {
++        count = append_bucket_count ? append_bucket_count * 2 : 16;
++    }
++    unlock_append_cache();
++
++    /* Never call an application's allocation hooks while holding the lock. */
++    if ((count != 0) && (count <= ((size_t)-1) / sizeof(*buckets)))
++    {
++        buckets = (append_bucket*)hooks->allocate(count * sizeof(*buckets));
++        if (buckets != NULL)
++        {
++            memset(buckets, 0, count * sizeof(*buckets));
++        }
++    }
++
++    lock_append_cache();
++    if ((buckets != NULL) && (count > append_bucket_count))
++    {
++        for (i = 0; i < append_bucket_count; i++)
++        {
++            append_cache *current = append_buckets[i].first[0];
++            while (current != NULL)
++            {
++                append_cache *next = current->next[0];
++                size_t index = 0;
++                for (index = 0; index < 3; index++)
++                {
++                    const cJSON *key = (index == 0) ? &current->item : ((index == 1) ? current->head : current->tail);
++                    current->next[index] = NULL;
++                    if (key != NULL)
++                    {
++                        append_cache **bucket = &buckets[append_hash(key, count)].first[index];
++                        current->next[index] = *bucket;
++                        if (index != 0)
++                        {
++                            current->previous[index - 1] = bucket;
++                            if (*bucket != NULL)
++                            {
++                                (*bucket)->previous[index - 1] = &current->next[index];
++                            }
++                        }
++                        *bucket = current;
++                    }
++                }
++                current = next;
++            }
++        }
++        old_buckets = append_buckets;
++        old_free = append_buckets_free;
++        append_buckets = buckets;
++        append_bucket_count = count;
++        append_buckets_free = hooks->deallocate;
++        buckets = NULL;
++    }
++    if (append_bucket_count != 0)
++    {
++        size_t index = append_hash(&entry->item, append_bucket_count);
++        entry->next[0] = append_buckets[index].first[0];
++        append_buckets[index].first[0] = entry;
++        append_item_count++;
++    }
++    unlock_append_cache();
++
++    if (old_buckets != NULL)
++    {
++        old_free(old_buckets);
++    }
++    if (buckets != NULL)
++    {
++        hooks->deallocate(buckets);
++    }
++}
++
++static void unregister_append_cache(const void *item)
++{
++    append_cache **link = NULL;
++    append_bucket *buckets = NULL;
++    void (CJSON_CDECL *deallocate)(void *) = NULL;
++
++    lock_append_cache();
++    if (append_bucket_count != 0)
++    {
++        size_t index = 0;
++        /* A caller may free a child without freeing its container. Never leave
++         * a saved pointer to that allocation, even if its address is reused. */
++        for (index = 1; index < 3; index++)
++        {
++            append_cache *entry = append_buckets[append_hash(item, append_bucket_count)].first[index];
++            while (entry != NULL)
++            {
++                append_cache *next = entry->next[index];
++                if (((index == 1) ? entry->head : entry->tail) == item)
++                {
++                    set_append_cache(entry, NULL, NULL);
++                }
++                entry = next;
++            }
++        }
++        link = &append_buckets[append_hash(item, append_bucket_count)].first[0];
++        while ((*link != NULL) && (&(*link)->item != item))
++        {
++            link = &(*link)->next[0];
++        }
++        if (*link != NULL)
++        {
++            append_cache *entry = *link;
++            *link = entry->next[0];
++            set_append_cache(entry, NULL, NULL);
++            append_item_count--;
++            if (append_item_count == 0)
++            {
++                buckets = append_buckets;
++                deallocate = append_buckets_free;
++                append_buckets = NULL;
++                append_bucket_count = 0;
++                append_buckets_free = NULL;
++            }
++        }
++    }
++    unlock_append_cache();
++    if (buckets != NULL)
++    {
++        deallocate(buckets);
++    }
++}
++
++/* A saved tail can lag behind the actual tail after an append through another
++ * reference. It only needs to remain reachable from its saved head. */
++static void change_append_cache(cJSON *parent, const cJSON *item, cJSON *replacement)
++{
++    append_cache *entry = NULL;
++    lock_append_cache();
++    if (append_bucket_count == 0)
++    {
++        unlock_append_cache();
++        return;
++    }
++    entry = append_buckets[append_hash(item, append_bucket_count)].first[1];
++    while (entry != NULL)
++    {
++        append_cache *next = entry->next[1];
++        if (entry->head == item)
++        {
++            if ((&entry->item == parent) && (parent->child == item))
++            {
++                cJSON *head = replacement ? replacement : item->next;
++                cJSON *tail = (entry->tail == item) ? head : entry->tail;
++                set_append_cache(entry, head, tail);
++            }
++            else
++            {
++                /* Other references still start at the detached item, whose
++                 * next pointer is cleared. Replacing it frees that head. */
++                set_append_cache(entry, replacement ? NULL : entry->head, replacement ? NULL : entry->head);
++            }
++        }
++        entry = next;
++    }
++    entry = append_buckets[append_hash(item, append_bucket_count)].first[2];
++    while (entry != NULL)
++    {
++        append_cache *next = entry->next[2];
++        if ((entry->tail == item) && (entry->head != item))
++        {
++            cJSON *tail = replacement ? replacement : (item->next ? item->next : item->prev);
++            set_append_cache(entry, entry->head, tail);
++        }
++        entry = next;
++    }
++    unlock_append_cache();
++}
++#else
++#define CJSON_APPEND_CACHE 0
++static void unregister_append_cache(const void *item)
++{
++    (void)item;
++}
++static void change_append_cache(cJSON *parent, const cJSON *item, cJSON *replacement)
++{
++    (void)parent;
++    (void)item;
++    (void)replacement;
++}
++static void save_append_cache(cJSON *parent, cJSON *head, cJSON *tail)
++{
++    (void)parent;
++    (void)head;
++    (void)tail;
++}
++#endif
++
+ /* Internal constructor. */
+ static cJSON *cJSON_New_Item(const internal_hooks * const hooks)
+ {
+@@ -220,6 +571,22 @@ static cJSON *cJSON_New_Item(const internal_hooks * const hooks)
+     return node;
+ }
+ 
++static cJSON *new_item_with_append_cache(const internal_hooks *hooks)
++{
++#if CJSON_APPEND_CACHE
++    append_cache *entry = (append_cache*)hooks->allocate(sizeof(append_cache));
++    if (entry == NULL)
++    {
++        return cJSON_New_Item(hooks);
++    }
++    memset(entry, 0, sizeof(*entry));
++    register_append_cache(entry, hooks);
++    return &entry->item;
++#else
++    return cJSON_New_Item(hooks);
++#endif
++}
++
+ /* Delete a cJSON structure. */
+ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
+ {
+@@ -239,6 +606,7 @@ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
+         {
+             global_hooks.deallocate(item->string);
+         }
++        unregister_append_cache(item);
+         global_hooks.deallocate(item);
+         item = next;
+     }
+@@ -1032,7 +1400,7 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return
+     buffer.offset = 0;
+     buffer.hooks = global_hooks;
+ 
+-    item = cJSON_New_Item(&global_hooks);
++    item = new_item_with_append_cache(&global_hooks);
+     if (item == NULL) /* memory fail */
+     {
+         goto fail;
+@@ -1392,7 +1760,7 @@ static cJSON_bool parse_array(cJSON * const item, parse_buffer * const input_buf
+     do
+     {
+         /* allocate next item */
+-        cJSON *new_item = cJSON_New_Item(&(input_buffer->hooks));
++        cJSON *new_item = new_item_with_append_cache(&(input_buffer->hooks));
+         if (new_item == NULL)
+         {
+             goto fail; /* allocation failure */
+@@ -1433,6 +1801,7 @@ success:
+ 
+     item->type = cJSON_Array;
+     item->child = head;
++    save_append_cache(item, head, current_item);
+ 
+     input_buffer->offset++;
+ 
+@@ -1546,7 +1915,7 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
+     do
+     {
+         /* allocate next item */
+-        cJSON *new_item = cJSON_New_Item(&(input_buffer->hooks));
++        cJSON *new_item = new_item_with_append_cache(&(input_buffer->hooks));
+         if (new_item == NULL)
+         {
+             goto fail; /* allocation failure */
+@@ -1605,6 +1974,7 @@ success:
+ 
+     item->type = cJSON_Object;
+     item->child = head;
++    save_append_cache(item, head, current_item);
+ 
+     input_buffer->offset++;
+     return true;
+@@ -1848,7 +2218,14 @@ static cJSON *create_reference(const cJSON *item, const internal_hooks * const h
+         return NULL;
+     }
+ 
+-    reference = cJSON_New_Item(hooks);
++    if ((item->child != NULL) || cJSON_IsArray(item) || cJSON_IsObject(item))
++    {
++        reference = new_item_with_append_cache(hooks);
++    }
++    else
++    {
++        reference = cJSON_New_Item(hooks);
++    }
+     if (reference == NULL)
+     {
+         return NULL;
+@@ -1864,6 +2241,9 @@ static cJSON *create_reference(const cJSON *item, const internal_hooks * const h
+ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+ {
+     cJSON *child = NULL;
++#if CJSON_APPEND_CACHE
++    append_cache *entry = NULL;
++#endif
+ 
+     if ((item == NULL) || (array == NULL))
+     {
+@@ -1876,16 +2256,51 @@ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+     {
+         /* list is empty, start new one */
+         array->child = item;
++        return true;
+     }
+-    else
++    if (child->next == NULL)
++    {
++        /* The tail of a singleton is already known. No bookkeeping is needed
++         * for either of these cases; existing saved tails remain reachable. */
++        suffix_object(child, item);
++        return true;
++    }
++
++#if CJSON_APPEND_CACHE
++    lock_append_cache();
++    entry = find_append_cache(array);
++    if (append_bucket_count != 0)
+     {
+-        /* append to the end */
+-        while (child->next)
++        append_cache *view = append_buckets[append_hash(child, append_bucket_count)].first[1];
++        while ((view != NULL) && (view->head != child))
+         {
+-            child = child->next;
++            view = view->next[1];
+         }
+-        suffix_object(child, item);
++        if (view != NULL)
++        {
++            child = view->tail;
++        }
++    }
++#endif
++    /* append to the end */
++    while (child->next)
++    {
++        child = child->next;
++    }
++    suffix_object(child, item);
++
++#if CJSON_APPEND_CACHE
++    if (entry != NULL)
++    {
++        cJSON *tail = item;
++        while (tail->next != NULL)
++        {
++            tail = tail->next;
++        }
++        set_append_cache(entry, array->child, tail);
+     }
++    unlock_append_cache();
++#endif
+ 
+     return true;
+ }
+@@ -2095,6 +2510,8 @@ CJSON_PUBLIC(cJSON *) cJSON_DetachItemViaPointer(cJSON *parent, cJSON * const it
+         return NULL;
+     }
+ 
++    change_append_cache(parent, item, NULL);
++
+     if (item->prev != NULL)
+     {
+         /* not the first element */
+@@ -2179,6 +2596,16 @@ CJSON_PUBLIC(void) cJSON_InsertItemInArray(cJSON *array, int which, cJSON *newit
+     after_inserted->prev = newitem;
+     if (after_inserted == array->child)
+     {
++#if CJSON_APPEND_CACHE
++        append_cache *entry = NULL;
++        lock_append_cache();
++        entry = find_append_cache(array);
++        if ((entry != NULL) && (entry->head == after_inserted))
++        {
++            set_append_cache(entry, newitem, entry->tail);
++        }
++        unlock_append_cache();
++#endif
+         array->child = newitem;
+     }
+     else
+@@ -2199,6 +2626,8 @@ CJSON_PUBLIC(cJSON_bool) cJSON_ReplaceItemViaPointer(cJSON * const parent, cJSON
+         return true;
+     }
+ 
++    change_append_cache(parent, item, replacement);
++
+     replacement->next = item->next;
+     replacement->prev = item->prev;
+ 
+@@ -2364,7 +2793,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateStringReference(const char *string)
+ 
+ CJSON_PUBLIC(cJSON *) cJSON_CreateObjectReference(const cJSON *child)
+ {
+-    cJSON *item = cJSON_New_Item(&global_hooks);
++    cJSON *item = new_item_with_append_cache(&global_hooks);
+     if (item != NULL) {
+         item->type = cJSON_Object | cJSON_IsReference;
+         item->child = (cJSON*)cast_away_const(child);
+@@ -2374,7 +2803,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateObjectReference(const cJSON *child)
+ }
+ 
+ CJSON_PUBLIC(cJSON *) cJSON_CreateArrayReference(const cJSON *child) {
+-    cJSON *item = cJSON_New_Item(&global_hooks);
++    cJSON *item = new_item_with_append_cache(&global_hooks);
+     if (item != NULL) {
+         item->type = cJSON_Array | cJSON_IsReference;
+         item->child = (cJSON*)cast_away_const(child);
+@@ -2402,7 +2831,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateRaw(const char *raw)
+ 
+ CJSON_PUBLIC(cJSON *) cJSON_CreateArray(void)
+ {
+-    cJSON *item = cJSON_New_Item(&global_hooks);
++    cJSON *item = new_item_with_append_cache(&global_hooks);
+     if(item)
+     {
+         item->type=cJSON_Array;
+@@ -2413,7 +2842,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateArray(void)
+ 
+ CJSON_PUBLIC(cJSON *) cJSON_CreateObject(void)
+ {
+-    cJSON *item = cJSON_New_Item(&global_hooks);
++    cJSON *item = new_item_with_append_cache(&global_hooks);
+     if (item)
+     {
+         item->type = cJSON_Object;
+@@ -2455,6 +2884,10 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateIntArray(const int *numbers, int count)
+         p = n;
+     }
+ 
++    if (a != NULL)
++    {
++        save_append_cache(a, a->child, p);
++    }
+     return a;
+ }
+ 
+@@ -2491,6 +2924,10 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateFloatArray(const float *numbers, int count)
+         p = n;
+     }
+ 
++    if (a != NULL)
++    {
++        save_append_cache(a, a->child, p);
++    }
+     return a;
+ }
+ 
+@@ -2527,6 +2964,10 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateDoubleArray(const double *numbers, int count)
+         p = n;
+     }
+ 
++    if (a != NULL)
++    {
++        save_append_cache(a, a->child, p);
++    }
+     return a;
+ }
+ 
+@@ -2563,6 +3004,10 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateStringArray(const char *const *strings, int co
+         p = n;
+     }
+ 
++    if (a != NULL)
++    {
++        save_append_cache(a, a->child, p);
++    }
+     return a;
+ }
+ 
+@@ -2580,7 +3025,14 @@ CJSON_PUBLIC(cJSON *) cJSON_Duplicate(const cJSON *item, cJSON_bool recurse)
+         goto fail;
+     }
+     /* Create new item */
+-    newitem = cJSON_New_Item(&global_hooks);
++    if ((item->child != NULL) || cJSON_IsArray(item) || cJSON_IsObject(item))
++    {
++        newitem = new_item_with_append_cache(&global_hooks);
++    }
++    else
++    {
++        newitem = cJSON_New_Item(&global_hooks);
++    }
+     if (!newitem)
+     {
+         goto fail;
+@@ -2635,6 +3087,7 @@ CJSON_PUBLIC(cJSON *) cJSON_Duplicate(const cJSON *item, cJSON_bool recurse)
+         child = child->next;
+     }
+ 
++    save_append_cache(newitem, newitem->child, next);
+     return newitem;
+ 
+ fail:
+@@ -2975,5 +3428,6 @@ CJSON_PUBLIC(void *) cJSON_malloc(size_t size)
+ 
+ CJSON_PUBLIC(void) cJSON_free(void *object)
+ {
++    unregister_append_cache(object);
+     global_hooks.deallocate(object);
+ }
+diff --git a/cJSON_Utils.c b/cJSON_Utils.c
+index 3a535b1..331f3f3 100644
+--- a/cJSON_Utils.c
++++ b/cJSON_Utils.c
+@@ -400,23 +400,7 @@ static cJSON *detach_item_from_array(cJSON *array, size_t which)
+         /* item doesn't exist */
+         return NULL;
+     }
+-    if (c->prev)
+-    {
+-        /* not the first element */
+-        c->prev->next = c->next;
+-    }
+-    if (c->next)
+-    {
+-        c->next->prev = c->prev;
+-    }
+-    if (c==array->child)
+-    {
+-        array->child = c->next;
+-    }
+-    /* make sure the detached item doesn't point anywhere anymore */
+-    c->prev = c->next = NULL;
+-
+-    return c;
++    return cJSON_DetachItemViaPointer(array, c);
+ }
+ 
+ /* detach an item at the given path */
+@@ -702,6 +686,12 @@ static cJSON_bool insert_item_in_array(cJSON *array, size_t which, cJSON *newite
+         return 1;
+     }
+ 
++    if (child == array->child)
++    {
++        cJSON_InsertItemInArray(array, 0, newitem);
++        return 1;
++    }
++
+     /* insert into the linked list */
+     newitem->next = child;
+     newitem->prev = child->prev;

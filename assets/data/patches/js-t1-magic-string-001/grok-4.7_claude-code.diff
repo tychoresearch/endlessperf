@@ -1,0 +1,547 @@
+diff --git a/src/Chunk.js b/src/Chunk.js
+index 53ce9a5..e826928 100644
+--- a/src/Chunk.js
++++ b/src/Chunk.js
+@@ -11,11 +11,11 @@ export default class Chunk {
+ 		this.storeName = false;
+ 		this.edited = false;
+ 
+-		// we make these non-enumerable, for sanity while debugging
+-		Object.defineProperties(this, {
+-			previous: { writable: true, value: null },
+-			next: { writable: true, value: null },
+-		});
++		// Linked-list pointers. Kept as ordinary fields (not defineProperty):
++		// tens of thousands of chunks are created for edit-heavy files, and
++		// defineProperty dominated that cost.
++		this.previous = null;
++		this.next = null;
+ 	}
+ 
+ 	appendLeft(content) {
+diff --git a/src/MagicString.js b/src/MagicString.js
+index 2a6fe77..7625ab0 100644
+--- a/src/MagicString.js
++++ b/src/MagicString.js
+@@ -16,6 +16,12 @@ const warned = {
+ 	storeName: false,
+ };
+ 
++// Chunks are kept in original-index order as a list of small arrays so that
++// finding and splitting a chunk is O(log n) (or O(1) at the ends) instead of
++// walking a linked list and probing a sparse object map. Output order is still
++// the previous/next linked list, which `move()` can reorder.
++const BLOCK_MAX = 64;
++
+ export default class MagicString {
+ 	constructor(string, options = {}) {
+ 		const chunk = new Chunk(0, string.length, string);
+@@ -27,21 +33,201 @@ export default class MagicString {
+ 			firstChunk: { writable: true, value: chunk },
+ 			lastChunk: { writable: true, value: chunk },
+ 			lastSearchedChunk: { writable: true, value: chunk },
+-			byStart: { writable: true, value: {} },
+-			byEnd: { writable: true, value: {} },
+ 			filename: { writable: true, value: options.filename },
+ 			indentExclusionRanges: { writable: true, value: options.indentExclusionRanges },
+ 			sourcemapLocations: { writable: true, value: new BitSet() },
+ 			storedNames: { writable: true, value: {} },
+ 			indentStr: { writable: true, value: undefined },
+-		});
++			_blocks: { writable: true, value: [[chunk]] },
++			_indexDirty: { writable: true, value: true },
++			_fingerBi: { writable: true, value: 0 },
++			_fingerCi: { writable: true, value: 0 },
++			_fingerChunk: { writable: true, value: chunk },
++			_splitResult: { writable: true, value: { left: null, right: null } },
++			_byStart: { writable: true, value: null },
++			_byEnd: { writable: true, value: null },
++			});
+ 
+ 		if (DEBUG) {
+ 			Object.defineProperty(this, 'stats', { value: new Stats() });
+ 		}
++		}
++
++	// External readers (and the integrity checker) see the same byStart/byEnd
++	// maps as before. Built lazily so edit-heavy paths never touch them.
++	get byStart() {
++		this._syncLookup();
++		return this._byStart;
++	}
++
++	get byEnd() {
++		this._syncLookup();
++		return this._byEnd;
++	}
++
++	_syncLookup() {
++		if (!this._indexDirty) return;
++
++		const byStart = {};
++		const byEnd = {};
++		const blocks = this._blocks;
++		for (let i = 0; i < blocks.length; i++) {
++			const block = blocks[i];
++			for (let j = 0; j < block.length; j++) {
++				const chunk = block[j];
++				byStart[chunk.start] = chunk;
++				byEnd[chunk.end] = chunk;
++			}
++		}
++
++		this._byStart = byStart;
++		this._byEnd = byEnd;
++		this._indexDirty = false;
++	}
++
++	// Rightmost chunk with chunk.start <= index, or null if index is outside
++	// the original string. Updates the finger to that chunk.
++	_locate(index) {
++		const blocks = this._blocks;
++		const nb = blocks.length;
++		const fingerChunk = this._fingerChunk;
++
++		if (fingerChunk) {
++			const b = blocks[this._fingerBi];
++			if (b && b[this._fingerCi] === fingerChunk) {
++				if (index >= fingerChunk.start && index < fingerChunk.end) return fingerChunk;
++				if (index === fingerChunk.end) {
++					const bi = this._fingerBi;
++					const ci = this._fingerCi;
++					if (ci + 1 < b.length) {
++						const next = b[ci + 1];
++						if (next.start === index) {
++							this._fingerCi = ci + 1;
++							this._fingerChunk = next;
++							return next;
++						}
++					} else if (bi + 1 < nb) {
++						const next = blocks[bi + 1][0];
++						if (next.start === index) {
++							this._fingerBi = bi + 1;
++							this._fingerCi = 0;
++							this._fingerChunk = next;
++							return next;
++						}
++					}
++					return fingerChunk;
++				}
++			}
++		}
++
++		const lastBlock = blocks[nb - 1];
++		const last = lastBlock[lastBlock.length - 1];
++		if (index >= last.start) {
++			if (index > last.end) return null;
++			this._fingerBi = nb - 1;
++			this._fingerCi = lastBlock.length - 1;
++			this._fingerChunk = last;
++			return last;
++		}
++
++		const first = blocks[0][0];
++		if (index < first.end) {
++			if (index < first.start) return null;
++			this._fingerBi = 0;
++			this._fingerCi = 0;
++			this._fingerChunk = first;
++			return first;
++		}
++
++		let lo = 0;
++		let hi = nb - 1;
++		while (lo < hi) {
++			const mid = (lo + hi + 1) >> 1;
++			if (blocks[mid][0].start <= index) lo = mid;
++			else hi = mid - 1;
++		}
++
++		const block = blocks[lo];
++		let clo = 0;
++		let chi = block.length - 1;
++		while (clo < chi) {
++			const mid = (clo + chi + 1) >> 1;
++			if (block[mid].start <= index) clo = mid;
++			else chi = mid - 1;
++		}
++
++		const chunk = block[clo];
++		if (index > chunk.end) return null;
++		this._fingerBi = lo;
++		this._fingerCi = clo;
++		this._fingerChunk = chunk;
++		return chunk;
++	}
++
++	_chunkAfter(bi, ci) {
++		const blocks = this._blocks;
++		const block = blocks[bi];
++		if (ci + 1 < block.length) return block[ci + 1];
++		if (bi + 1 < blocks.length) return blocks[bi + 1][0];
++		return null;
++	}
++
++	_chunkBefore(bi, ci) {
++		if (ci > 0) return this._blocks[bi][ci - 1];
++		if (bi > 0) {
++			const block = this._blocks[bi - 1];
++			return block[block.length - 1];
++		}
++		return null;
++	}
++
++	_chunkStartingAt(index) {
++		const chunk = this._locate(index);
++		if (chunk && chunk.start === index) return chunk;
++		return null;
++	}
++
++	_chunkEndingAt(index) {
++		const chunk = this._locate(index);
++		if (!chunk) return null;
++		if (chunk.end === index) return chunk;
++		if (chunk.start === index) {
++			const prev = this._chunkBefore(this._fingerBi, this._fingerCi);
++			if (prev && prev.end === index) return prev;
++		}
++		return null;
++	}
++
++	// Insert newChunk immediately after the chunk at (bi, ci).
++	_insertChunkAfterKnown(bi, ci, newChunk) {
++		const blocks = this._blocks;
++		const block = blocks[bi];
++		const insertAt = ci + 1;
++
++		if (insertAt === block.length && bi === blocks.length - 1) {
++			block.push(newChunk);
++		} else {
++			block.splice(insertAt, 0, newChunk);
++		}
++
++		if (block.length > BLOCK_MAX) {
++			const mid = block.length >> 1;
++			const right = block.splice(mid, block.length - mid);
++			blocks.splice(bi + 1, 0, right);
++			if (insertAt >= mid) {
++				this._fingerBi = bi + 1;
++				this._fingerCi = insertAt - mid;
++			} else {
++				this._fingerBi = bi;
++				this._fingerCi = insertAt;
++			}
++		} else {
++			this._fingerBi = bi;
++			this._fingerCi = insertAt;
++		}
+ 
+-		this.byStart[0] = chunk;
+-		this.byEnd[string.length] = chunk;
++		this._fingerChunk = newChunk;
++		this._indexDirty = true;
+ 	}
+ 
+ 	addSourcemapLocation(char) {
+@@ -60,9 +246,8 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('appendLeft');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byEnd[index];
++		const split = this._split(index);
++		const chunk = split && split.left;
+ 
+ 		if (chunk) {
+ 			chunk.appendLeft(content);
+@@ -79,9 +264,8 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('appendRight');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byStart[index];
++		const split = this._split(index);
++		const chunk = split && split.right;
+ 
+ 		if (chunk) {
+ 			chunk.appendRight(content);
+@@ -98,11 +282,9 @@ export default class MagicString {
+ 
+ 		let originalChunk = this.firstChunk;
+ 		let clonedChunk = (cloned.firstChunk = cloned.lastSearchedChunk = originalChunk.clone());
++		const clonedChunks = [clonedChunk];
+ 
+ 		while (originalChunk) {
+-			cloned.byStart[clonedChunk.start] = clonedChunk;
+-			cloned.byEnd[clonedChunk.end] = clonedChunk;
+-
+ 			const nextOriginalChunk = originalChunk.next;
+ 			const nextClonedChunk = nextOriginalChunk && nextOriginalChunk.clone();
+ 
+@@ -111,6 +293,7 @@ export default class MagicString {
+ 				nextClonedChunk.previous = clonedChunk;
+ 
+ 				clonedChunk = nextClonedChunk;
++				clonedChunks.push(clonedChunk);
+ 			}
+ 
+ 			originalChunk = nextOriginalChunk;
+@@ -118,6 +301,26 @@ export default class MagicString {
+ 
+ 		cloned.lastChunk = clonedChunk;
+ 
++		let ordered = clonedChunks;
++		for (let i = 1; i < clonedChunks.length; i++) {
++			if (clonedChunks[i].start < clonedChunks[i - 1].start) {
++				ordered = clonedChunks.slice().sort((a, b) => a.start - b.start);
++				break;
++			}
++		}
++		const blocks = [];
++		const target = BLOCK_MAX >> 1 || 1;
++		for (let i = 0; i < ordered.length; i += target) {
++			blocks.push(ordered.slice(i, i + target));
++		}
++		cloned._blocks = blocks;
++		cloned._indexDirty = true;
++		cloned._fingerBi = 0;
++		cloned._fingerCi = 0;
++		cloned._fingerChunk = blocks[0][0];
++		cloned._byStart = null;
++		cloned._byEnd = null;
++
+ 		if (this.indentExclusionRanges) {
+ 			cloned.indentExclusionRanges = this.indentExclusionRanges.slice();
+ 		}
+@@ -316,13 +519,15 @@ export default class MagicString {
+ 		this._split(end);
+ 		this._split(index);
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
++		// Missing map entries are undefined (not null) so out-of-range moves throw
++		// the same TypeError as the old byStart/byEnd lookups.
++		const first = this._chunkStartingAt(start) || undefined;
++		const last = this._chunkEndingAt(end) || undefined;
+ 
+ 		const oldLeft = first.previous;
+ 		const oldRight = last.next;
+ 
+-		const newRight = this.byStart[index];
++		const newRight = this._chunkStartingAt(index) || undefined;
+ 		if (!newRight && last === this.lastChunk) return this;
+ 		const newLeft = newRight ? newRight.previous : this.lastChunk;
+ 
+@@ -362,8 +567,11 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('overwrite');
+ 
+-		this._split(start);
+-		this._split(end);
++		// Shared _splitResult: read each side before the next _split.
++		const startSplit = this._split(start);
++		const first = (startSplit && startSplit.right) || undefined;
++		const endSplit = this._split(end);
++		const last = (endSplit && endSplit.left) || undefined;
+ 
+ 		if (options === true) {
+ 			if (!warned.storeName) {
+@@ -387,13 +595,12 @@ export default class MagicString {
+ 			});
+ 		}
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
+-
+ 		if (first) {
+ 			let chunk = first;
+ 			while (chunk !== last) {
+-				if (chunk.next !== this.byStart[chunk.end]) {
++				// A missing index entry is undefined; chunk.next is null. Preserve that.
++				const nextIndex = this._chunkStartingAt(chunk.end) || undefined;
++				if (chunk.next !== nextIndex) {
+ 					throw new Error('Cannot overwrite across a split point');
+ 				}
+ 				chunk = chunk.next;
+@@ -426,9 +633,8 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('insertRight');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byEnd[index];
++		const split = this._split(index);
++		const chunk = split && split.left;
+ 
+ 		if (chunk) {
+ 			chunk.prependLeft(content);
+@@ -445,9 +651,8 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('insertRight');
+ 
+-		this._split(index);
+-
+-		const chunk = this.byStart[index];
++		const split = this._split(index);
++		const chunk = split && split.right;
+ 
+ 		if (chunk) {
+ 			chunk.prependRight(content);
+@@ -470,17 +675,16 @@ export default class MagicString {
+ 
+ 		if (DEBUG) this.stats.time('remove');
+ 
+-		this._split(start);
++		const startSplit = this._split(start);
++		let chunk = startSplit && startSplit.right;
+ 		this._split(end);
+ 
+-		let chunk = this.byStart[start];
+-
+ 		while (chunk) {
+ 			chunk.intro = '';
+ 			chunk.outro = '';
+ 			chunk.edit('');
+ 
+-			chunk = end > chunk.end ? this.byStart[chunk.end] : null;
++			chunk = end > chunk.end ? this._chunkStartingAt(chunk.end) : null;
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('remove');
+@@ -587,18 +791,53 @@ export default class MagicString {
+ 	}
+ 
+ 	_split(index) {
+-		if (this.byStart[index] || this.byEnd[index]) return;
++		const result = this._splitResult;
++		const chunk = this._locate(index);
++		if (!chunk || index < chunk.start || index > chunk.end) {
++			result.left = null;
++			result.right = null;
++			return null;
++		}
++
++		if (chunk.start === index || chunk.end === index) {
++			let left = null;
++			let right = null;
++			if (chunk.end === index) left = chunk;
++			if (chunk.start === index) right = chunk;
++			if (left === null) {
++				const prev = this._chunkBefore(this._fingerBi, this._fingerCi);
++				if (prev && prev.end === index) left = prev;
++			}
++			if (right === null) {
++				const next = this._chunkAfter(this._fingerBi, this._fingerCi);
++				if (next && next.start === index) right = next;
++			}
++			result.left = left;
++			result.right = right;
++			return result;
++		}
+ 
+ 		if (DEBUG) this.stats.time('_split');
+ 
+-		let chunk = this.lastSearchedChunk;
+-		const searchForward = index > chunk.end;
++		if (chunk.edited && chunk.content.length) {
++			// zero-length edited chunks are a special case (overlapping replacements)
++			const loc = getLocator(this.original)(index);
++			throw new Error(
++				`Cannot split a chunk that has already been edited (${loc.line}:${loc.column} – "${chunk.original}")`
++			);
++		}
+ 
+-		while (chunk) {
+-			if (chunk.contains(index)) return this._splitChunk(chunk, index);
++		const newChunk = chunk.split(index);
++		this._insertChunkAfterKnown(this._fingerBi, this._fingerCi, newChunk);
+ 
+-			chunk = searchForward ? this.byStart[chunk.end] : this.byEnd[chunk.start];
+-		}
++		if (chunk === this.lastChunk) this.lastChunk = newChunk;
++
++		this.lastSearchedChunk = chunk;
++		if (DEBUG) this.stats.timeEnd('_split');
++
++		result.left = chunk;
++		result.right = newChunk;
++		return result;
+ 	}
+ 
+ 	_splitChunk(chunk, index) {
+@@ -610,11 +849,19 @@ export default class MagicString {
+ 			);
+ 		}
+ 
++		if (DEBUG) this.stats.time('_split');
++
+ 		const newChunk = chunk.split(index);
+ 
+-		this.byEnd[index] = chunk;
+-		this.byStart[index] = newChunk;
+-		this.byEnd[newChunk.end] = newChunk;
++		let bi = this._fingerBi;
++		let ci = this._fingerCi;
++		const block = this._blocks[bi];
++		if (!block || block[ci] !== chunk) {
++			this._locate(chunk.start);
++			bi = this._fingerBi;
++			ci = this._fingerCi;
++		}
++		this._insertChunkAfterKnown(bi, ci, newChunk);
+ 
+ 		if (chunk === this.lastChunk) this.lastChunk = newChunk;
+ 
+@@ -628,7 +875,9 @@ export default class MagicString {
+ 
+ 		let chunk = this.firstChunk;
+ 		while (chunk) {
+-			str += chunk.toString();
++			if (chunk.intro) str += chunk.intro;
++			str += chunk.content;
++			if (chunk.outro) str += chunk.outro;
+ 			chunk = chunk.next;
+ 		}
+ 
+@@ -683,9 +932,16 @@ export default class MagicString {
+ 					this.lastChunk = chunk.next;
+ 				}
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				const newChunk = chunk.next;
++				let bi = this._fingerBi;
++				let ci = this._fingerCi;
++				const block = this._blocks[bi];
++				if (!block || block[ci] !== chunk) {
++					this._locate(chunk.start);
++					bi = this._fingerBi;
++					ci = this._fingerCi;
++				}
++				this._insertChunkAfterKnown(bi, ci, newChunk);
+ 			}
+ 
+ 			if (aborted) return true;
+@@ -715,9 +971,16 @@ export default class MagicString {
+ 				// special case...
+ 				if (chunk === this.lastChunk) this.lastChunk = chunk.next;
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				const newChunk = chunk.next;
++				let bi = this._fingerBi;
++				let ci = this._fingerCi;
++				const block = this._blocks[bi];
++				if (!block || block[ci] !== chunk) {
++					this._locate(chunk.start);
++					bi = this._fingerBi;
++					ci = this._fingerCi;
++				}
++				this._insertChunkAfterKnown(bi, ci, newChunk);
+ 			}
+ 
+ 			if (aborted) return true;

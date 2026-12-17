@@ -1,0 +1,553 @@
+diff --git a/common/hugio/hasBytesWriter.go b/common/hugio/hasBytesWriter.go
+index 5148c82..c035dd6 100644
+--- a/common/hugio/hasBytesWriter.go
++++ b/common/hugio/hasBytesWriter.go
+@@ -23,9 +23,10 @@ type HasBytesWriter struct {
+ 	Match   bool
+ 	Pattern []byte
+ 
+-	i    int
++	// tail holds the last len(Pattern)-1 bytes written, so that a pattern
++	// spanning two (or more) Write calls is still found.
++	tail []byte
+ 	done bool
+-	buff []byte
+ }
+ 
+ func (h *HasBytesWriter) Write(p []byte) (n int, err error) {
+@@ -33,25 +34,35 @@ func (h *HasBytesWriter) Write(p []byte) (n int, err error) {
+ 		return len(p), nil
+ 	}
+ 
+-	if len(h.buff) == 0 {
+-		h.buff = make([]byte, len(h.Pattern)*2)
++	if len(h.Pattern) == 0 {
++		// An empty pattern matches everything (as before).
++		h.Match = true
++		h.done = true
++		return len(p), nil
++	}
++
++	// Scan the new data prefixed with the tail of the previous write, so
++	// that patterns spanning write boundaries are found.
++	// This does one vectorized scan per Write instead of one per byte.
++	buf := p
++	if len(h.tail) > 0 {
++		buf = make([]byte, 0, len(h.tail)+len(p))
++		buf = append(buf, h.tail...)
++		buf = append(buf, p...)
++	}
++
++	if bytes.Contains(buf, h.Pattern) {
++		h.Match = true
++		h.done = true
++		return len(p), nil
+ 	}
+ 
+-	for i := range p {
+-		h.buff[h.i] = p[i]
+-		h.i++
+-		if h.i == len(h.buff) {
+-			// Shift left.
+-			copy(h.buff, h.buff[len(h.buff)/2:])
+-			h.i = len(h.buff) / 2
+-		}
+-
+-		if bytes.Contains(h.buff, h.Pattern) {
+-			h.Match = true
+-			h.done = true
+-			return len(p), nil
+-		}
++	// Keep the last len(Pattern)-1 bytes for the next write.
++	keep := len(h.Pattern) - 1
++	if len(buf) > keep {
++		buf = buf[len(buf)-keep:]
+ 	}
++	h.tail = append(h.tail[:0], buf...)
+ 
+ 	return len(p), nil
+ }
+diff --git a/helpers/path.go b/helpers/path.go
+index ba95be6..3d951c9 100644
+--- a/helpers/path.go
++++ b/helpers/path.go
+@@ -23,6 +23,7 @@ import (
+ 	"regexp"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/gohugoio/hugo/common/herrors"
+ 	"github.com/gohugoio/hugo/common/text"
+@@ -314,7 +315,7 @@ func OpenFileForWriting(fs afero.Fs, filename string) (afero.File, error) {
+ 		if !herrors.IsNotExist(err) {
+ 			return nil, err
+ 		}
+-		if err = fs.MkdirAll(filepath.Dir(filename), 0o777); err != nil { //  before umask
++		if err = mkDirAllCached(fs, filepath.Dir(filename), 0o777); err != nil { //  before umask
+ 			return nil, err
+ 		}
+ 		f, err = fs.Create(filename)
+@@ -323,6 +324,63 @@ func OpenFileForWriting(fs afero.Fs, filename string) (afero.File, error) {
+ 	return f, err
+ }
+ 
++// dirExistCache caches the directories known to exist (and those known not to)
++// for the current process, keyed by filesystem, to avoid repeated MkdirAll
++// syscalls when writing many files to the same set of directories.
++var dirExistCache = &dirCache{dirs: make(map[afero.Fs]*sync.Map)}
++
++type dirCache struct {
++	mu   sync.Mutex
++	dirs map[afero.Fs]*sync.Map
++}
++
++func (c *dirCache) get(fs afero.Fs) *sync.Map {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	m, found := c.dirs[fs]
++	if !found {
++		m = &sync.Map{}
++		c.dirs[fs] = m
++	}
++	return m
++}
++
++// mkDirAllCached does a MkdirAll on fs, but skips the call if we know (or
++// fairly recently found out) that the directory already exists.
++func mkDirAllCached(fs afero.Fs, dir string, perm os.FileMode) error {
++	m := dirExistCache.get(fs)
++	if _, found := m.Load(dir); found {
++		// We have already created or verified this directory.
++		return nil
++	}
++	// Try to create only the leaf directory first. In the common case the
++	// parent already exists (files are usually written in batches to the
++	// same directory level), so this saves the stat-walk that MkdirAll
++	// performs on every path element.
++	err := fs.Mkdir(dir, perm)
++	if err == nil {
++		m.Store(dir, struct{}{})
++		return nil
++	}
++	if os.IsExist(err) {
++		// Let the filesystem decide, as MkdirAll would have.
++		if err := fs.MkdirAll(dir, perm); err != nil {
++			return err
++		}
++		m.Store(dir, struct{}{})
++		return nil
++	}
++	if !os.IsNotExist(err) {
++		return err
++	}
++	// Some parent is missing: create the full chain.
++	if err := fs.MkdirAll(dir, perm); err != nil {
++		return err
++	}
++	m.Store(dir, struct{}{})
++	return nil
++}
++
+ // GetCacheDir returns a cache dir from the given filesystem and config.
+ // The dir will be created if it does not exist.
+ func GetCacheDir(fs afero.Fs, cacheDir string) (string, error) {
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..71058ad 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -124,7 +124,7 @@ type pageTrees struct {
+ 	treePagesResources doctree.WalkableTrees[contentNodeI]
+ 
+ 	// This tree contains all taxonomy entries, e.g "/tags/blue/page1"
+-	treeTaxonomyEntries *doctree.TreeShiftTree[*weightedContentNode]
++	treeTaxonomyEntries *doctree.TaxonomyTree[*weightedContentNode]
+ 
+ 	// Stores the state for _content.gotmpl files.
+ 	// Mostly releveant for rebuilds.
+@@ -419,14 +419,13 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ 		}
+ 
+ 		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+ 			paths.AddTrailingSlash(q.Path),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				p := n.n.(*pageState)
++			func(e doctree.TaxonomyEntry[*weightedContentNode]) (bool, error) {
++				p := e.Value.n.(*pageState)
+ 				if !include(p) {
+ 					return false, nil
+ 				}
+-				pas = append(pas, pageWithWeight0{n.weight, p})
++				pas = append(pas, pageWithWeight0{e.Value.weight, p})
+ 				return false, nil
+ 			},
+ 		)
+@@ -451,18 +450,9 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+ 		var pas page.Pages
+ 
+-		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+-			paths.AddTrailingSlash(prefix),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
+-				return false, nil
+-			},
+-		)
+-		if err != nil {
+-			return nil, err
++		entries := m.treeTaxonomyEntries.GetEntriesForPage(prefix, path)
++		for _, e := range entries {
++			pas = append(pas, e.Value.term)
+ 		}
+ 
+ 		page.SortByDefault(pas)
+@@ -1008,11 +998,10 @@ func (m *pageMap) debugPrint(prefix string, maxLevel int, w io.Writer) {
+ 		switch p.Kind() {
+ 		case kinds.KindTerm:
+ 			m.treeTaxonomyEntries.WalkPrefix(
+-				doctree.LockTypeNone,
+ 				keyPage+"/",
+-				func(s string, n *weightedContentNode) (bool, error) {
++				func(e doctree.TaxonomyEntry[*weightedContentNode]) (bool, error) {
+ 					fmt.Fprint(w, strings.Repeat(indentStr, lenIndent+4))
+-					fmt.Fprintln(w, s)
++					fmt.Fprintln(w, e.TermPath+"/"+e.PagePath)
+ 					return false, nil
+ 				},
+ 			)
+@@ -1500,11 +1489,10 @@ func (sa *sitePagesAssembler) applyAggregatesToTaxonomiesAndTerms() error {
+ 						sa.pageMap.treePages.Delete(s)
+ 						sa.pageMap.treeTaxonomyEntries.DeletePrefix(paths.AddTrailingSlash(s))
+ 					} else if err := sa.pageMap.treeTaxonomyEntries.WalkPrefix(
+-						doctree.LockTypeRead,
+ 						paths.AddTrailingSlash(s),
+-						func(ss string, wn *weightedContentNode) (bool, error) {
++						func(e doctree.TaxonomyEntry[*weightedContentNode]) (bool, error) {
+ 							// Send the date info up the tree.
+-							pw.WalkContext.SendEvent(&doctree.Event[contentNodeI]{Source: wn.n, Path: ss, Name: eventName})
++							pw.WalkContext.SendEvent(&doctree.Event[contentNodeI]{Source: e.Value.n, Path: e.TermPath + "/" + e.PagePath, Name: eventName})
+ 							return false, nil
+ 						},
+ 					); err != nil {
+@@ -1622,7 +1610,7 @@ func (sa *sitePagesAssembler) assembleTermsAndTranslations() error {
+ 
+ 					key := pi.Base() + s
+ 
+-					entries.Insert(key, &weightedContentNode{
++					entries.InsertInto(strings.TrimSuffix(key, s), strings.TrimPrefix(s, "/"), &weightedContentNode{
+ 						weight: weight,
+ 						n:      n,
+ 						term:   &pageWithOrdinal{pageState: term.(*pageState), ordinal: i},
+@@ -2057,10 +2045,9 @@ func (m *pageMap) CreateSiteTaxonomies(ctx context.Context) error {
+ 					k := strings.ToLower(p.m.term)
+ 
+ 					err := m.treeTaxonomyEntries.WalkPrefix(
+-						doctree.LockTypeRead,
+ 						paths.AddTrailingSlash(s),
+-						func(ss string, wn *weightedContentNode) (bool, error) {
+-							taxonomy[k] = append(taxonomy[k], page.NewWeightedPage(wn.weight, wn.n.(page.Page), wn.term.Page()))
++						func(e doctree.TaxonomyEntry[*weightedContentNode]) (bool, error) {
++							taxonomy[k] = append(taxonomy[k], page.NewWeightedPage(e.Value.weight, e.Value.n.(page.Page), e.Value.term.Page()))
+ 							return false, nil
+ 						},
+ 					)
+diff --git a/hugolib/doctree/taxonomytree.go b/hugolib/doctree/taxonomytree.go
+new file mode 100644
+index 0000000..83a4e7b
+--- /dev/null
++++ b/hugolib/doctree/taxonomytree.go
+@@ -0,0 +1,277 @@
++// Copyright 2024 The Hugo Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package doctree
++
++import (
++	"sort"
++	"strings"
++	"sync"
++)
++
++// TaxonomyEntry is one entry in a TaxonomyTree.
++type TaxonomyEntry[T any] struct {
++	// The path of the term this entry belongs to, e.g. "/tags/blue".
++	TermPath string
++
++	// The path of the page this entry belongs to, e.g. "blog/p1" for the
++	// page "/blog/p1".
++	PagePath string
++
++	// The value.
++	Value T
++}
++
++// TaxonomyTree is the storage for taxonomy entries, e.g. "/tags/blue/blog/p1".
++//
++// The entries are stored grouped by term, which allows two important queries
++// to be served efficiently:
++//
++//   - all entries below a term (WalkPrefix), and
++//   - all entries for one page in one taxonomy (GetEntriesForPage), the query
++//     behind Page.GetTerms.
++//
++// The latter is served from an inverted index (page path -> entries) built in
++// one pass over all entries, so the total cost of a full build is linear in
++// the number of entries instead of linear in entries x pages.
++//
++// It is safe for concurrent use.
++type TaxonomyTree[T any] struct {
++	// The shiftable dimension (e.g. language).
++	d int
++	v int
++
++	zero T
++
++	trees []*taxonomyTreeOne[T]
++}
++
++// NewTaxonomyTree creates a new TaxonomyTree with the given dimension.
++func NewTaxonomyTree[T any](d, length int) *TaxonomyTree[T] {
++	if length <= 0 {
++		panic("length must be > 0")
++	}
++	trees := make([]*taxonomyTreeOne[T], length)
++	for i := range trees {
++		trees[i] = newTaxonomyTreeOne[T]()
++	}
++	return &TaxonomyTree[T]{d: d, trees: trees}
++}
++
++// Shape returns a copy of the tree pinned to the given dimension value.
++// Note that it takes a value receiver so that each site gets its own
++// copy of the dimension state, sharing the underlying trees.
++func (t TaxonomyTree[T]) Shape(d, v int) *TaxonomyTree[T] {
++	if d != t.d {
++		panic("dimension mismatch")
++	}
++	if v >= len(t.trees) {
++		panic("value out of range")
++	}
++	t.v = v
++	return &t
++}
++
++func (t *TaxonomyTree[T]) current() *taxonomyTreeOne[T] {
++	return t.trees[t.v]
++}
++
++// InsertInto inserts or replaces the value for the (termPath, pagePath) pair.
++// The pagePath is relative to the termPath, e.g. "blog/p1" for the key
++// "/tags/blue/blog/p1".
++func (t *TaxonomyTree[T]) InsertInto(termPath, pagePath string, v T) {
++	t.current().insertInto(termPath, pagePath, v)
++}
++
++// Len returns the number of entries in the current dimension.
++func (t *TaxonomyTree[T]) Len() int {
++	return t.current().len()
++}
++
++// GetEntriesForPage returns all entries for the page with the given absolute
++// path (e.g. "/blog/p1") in the taxonomy with the given path (e.g. "/tags"),
++// in the current dimension.
++// The returned slice is shared, callers must not modify it.
++func (t *TaxonomyTree[T]) GetEntriesForPage(taxonomy, pagePath string) []TaxonomyEntry[T] {
++	return t.current().getEntriesForPage(taxonomy, pagePath)
++}
++
++// WalkPrefix calls f for all entries with a term path that has the given
++// path prefix, in sorted key order ("<termPath>/<pagePath>").
++func (t *TaxonomyTree[T]) WalkPrefix(prefix string, f func(e TaxonomyEntry[T]) (bool, error)) error {
++	return t.current().walkPrefix(prefix, f)
++}
++
++// DeletePrefix deletes all entries with a term path that has the given path
++// prefix, in all dimensions.
++func (t *TaxonomyTree[T]) DeletePrefix(prefix string) int {
++	var count int
++	for _, tt := range t.trees {
++		count += tt.deletePrefix(prefix)
++	}
++	return count
++}
++
++type taxonomyTreeOne[T any] struct {
++	mu sync.RWMutex
++
++	// entries holds the entries grouped by term path, then page path.
++	entries map[string]map[string]T
++
++	// index holds the entries grouped by page path (absolute), built lazily
++	// by getEntriesForPage and invalidated on any insert or delete.
++	index map[string][]TaxonomyEntry[T]
++}
++
++func newTaxonomyTreeOne[T any]() *taxonomyTreeOne[T] {
++	return &taxonomyTreeOne[T]{
++		entries: make(map[string]map[string]T),
++	}
++}
++
++func (t *taxonomyTreeOne[T]) insertInto(termPath, pagePath string, v T) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++
++	m, found := t.entries[termPath]
++	if !found {
++		m = make(map[string]T)
++		t.entries[termPath] = m
++	}
++	m[pagePath] = v
++	t.index = nil
++}
++
++func (t *taxonomyTreeOne[T]) len() int {
++	t.mu.RLock()
++	defer t.mu.RUnlock()
++	return t.lenLocked()
++}
++
++func (t *taxonomyTreeOne[T]) lenLocked() int {
++	var count int
++	for _, m := range t.entries {
++		count += len(m)
++	}
++	return count
++}
++
++func (t *taxonomyTreeOne[T]) getEntriesForPage(taxonomy, pagePath string) []TaxonomyEntry[T] {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++
++	if t.index == nil {
++		t.buildIndexLocked()
++	}
++
++	entries := t.index[pagePath]
++	if taxonomy == "" || taxonomy == "/" {
++		return entries
++	}
++
++	// Filter to the terms in the given taxonomy.
++	var filtered []TaxonomyEntry[T]
++	for _, e := range entries {
++		if hasPathPrefix(e.TermPath, taxonomy) {
++			filtered = append(filtered, e)
++		}
++	}
++	return filtered
++}
++
++// buildIndexLocked builds the page path -> entries index.
++// Called with the write lock held.
++func (t *taxonomyTreeOne[T]) buildIndexLocked() {
++	index := make(map[string][]TaxonomyEntry[T])
++	for termPath, m := range t.entries {
++		for pagePath, v := range m {
++			index["/"+pagePath] = append(index["/"+pagePath], TaxonomyEntry[T]{
++				TermPath: termPath,
++				PagePath: pagePath,
++				Value:    v,
++			})
++		}
++	}
++	t.index = index
++}
++
++func (t *taxonomyTreeOne[T]) walkPrefix(prefix string, f func(e TaxonomyEntry[T]) (bool, error)) error {
++	t.mu.RLock()
++	defer t.mu.RUnlock()
++
++	prefix = strings.TrimSuffix(prefix, "/")
++
++	// Collect and sort the term paths so that the walk order is
++	// deterministic (and matches the lexical order of the full keys
++	// used before).
++	termPaths := make([]string, 0, len(t.entries))
++	for termPath := range t.entries {
++		if hasPathPrefix(termPath, prefix) {
++			termPaths = append(termPaths, termPath)
++		}
++	}
++	if len(termPaths) == 0 {
++		return nil
++	}
++	sort.Strings(termPaths)
++
++	for _, termPath := range termPaths {
++		m := t.entries[termPath]
++		pagePaths := make([]string, 0, len(m))
++		for pagePath := range m {
++			pagePaths = append(pagePaths, pagePath)
++		}
++		sort.Strings(pagePaths)
++		for _, pagePath := range pagePaths {
++			b, err := f(TaxonomyEntry[T]{TermPath: termPath, PagePath: pagePath, Value: m[pagePath]})
++			if err != nil {
++				return err
++			}
++			if b {
++				return nil
++			}
++		}
++	}
++	return nil
++}
++
++func (t *taxonomyTreeOne[T]) deletePrefix(prefix string) int {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++
++	prefix = strings.TrimSuffix(prefix, "/")
++
++	var count int
++	for termPath := range t.entries {
++		if hasPathPrefix(termPath, prefix) {
++			count += len(t.entries[termPath])
++			delete(t.entries, termPath)
++		}
++	}
++	if count > 0 {
++		t.index = nil
++	}
++	return count
++}
++
++// hasPathPrefix reports whether the slash separated path s has the path
++// prefix prefix, matching at path element boundaries.
++func hasPathPrefix(s, prefix string) bool {
++	if prefix == "" {
++		return true
++	}
++	if len(s) < len(prefix) || s[:len(prefix)] != prefix {
++		return false
++	}
++	return len(s) == len(prefix) || s[len(prefix)] == '/'
++}
+diff --git a/hugolib/site_new.go b/hugolib/site_new.go
+index 2ba5ef2..19ab46e 100644
+--- a/hugolib/site_new.go
++++ b/hugolib/site_new.go
+@@ -188,7 +188,7 @@ func NewHugoSites(cfg deps.DepsCfg) (*HugoSites, error) {
+ 		treeResources: doctree.New(
+ 			treeConfig,
+ 		),
+-		treeTaxonomyEntries:           doctree.NewTreeShiftTree[*weightedContentNode](doctree.DimensionLanguage.Index(), len(confm.Languages)),
++		treeTaxonomyEntries:           doctree.NewTaxonomyTree[*weightedContentNode](doctree.DimensionLanguage.Index(), len(confm.Languages)),
+ 		treePagesFromTemplateAdapters: doctree.NewTreeShiftTree[*pagesfromdata.PagesFromTemplate](doctree.DimensionLanguage.Index(), len(confm.Languages)),
+ 	}
+ 

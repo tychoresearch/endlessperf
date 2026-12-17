@@ -1,0 +1,392 @@
+diff --git a/buffer/buffer.go b/buffer/buffer.go
+index 9e929cd..5f4aadd 100644
+--- a/buffer/buffer.go
++++ b/buffer/buffer.go
+@@ -42,6 +42,26 @@ func (b *Buffer) AppendByte(v byte) {
+ 	b.bs = append(b.bs, v)
+ }
+ 
++// Spare returns the unused capacity of the Buffer as a slice of at least n
++// bytes, growing the Buffer if necessary. The returned slice may be longer
++// than n and may be written to directly; call Advance to make the bytes
++// written part of the Buffer. Any other write to the Buffer invalidates the
++// slice.
++func (b *Buffer) Spare(n int) []byte {
++	if cap(b.bs)-len(b.bs) < n {
++		bs := append(b.bs[:cap(b.bs)], make([]byte, n)...)
++		b.bs = bs[:len(b.bs)]
++	}
++	return b.bs[len(b.bs):]
++}
++
++// Advance grows the Buffer by n bytes, which must be no more than the length
++// of the slice last returned by Spare, and which the caller must have
++// written.
++func (b *Buffer) Advance(n int) {
++	b.bs = b.bs[:len(b.bs)+n]
++}
++
+ // AppendString writes a string to the Buffer.
+ func (b *Buffer) AppendString(s string) {
+ 	b.bs = append(b.bs, s...)
+diff --git a/zapcore/json_encoder.go b/zapcore/json_encoder.go
+index ce6838d..32b8800 100644
+--- a/zapcore/json_encoder.go
++++ b/zapcore/json_encoder.go
+@@ -22,7 +22,9 @@ package zapcore
+ 
+ import (
+ 	"encoding/base64"
++	"encoding/binary"
+ 	"math"
++	"math/bits"
+ 	"time"
+ 	"unicode/utf8"
+ 
+@@ -235,10 +237,7 @@ func (enc *jsonEncoder) AppendBool(val bool) {
+ }
+ 
+ func (enc *jsonEncoder) AppendByteString(val []byte) {
+-	enc.addElementSeparator()
+-	enc.buf.AppendByte('"')
+-	enc.safeAddByteString(val)
+-	enc.buf.AppendByte('"')
++	appendJSONString(enc.buf, val, false, false, enc.spaced)
+ }
+ 
+ // appendComplex appends the encoded form of the provided complex128 value.
+@@ -290,10 +289,7 @@ func (enc *jsonEncoder) AppendReflected(val interface{}) error {
+ }
+ 
+ func (enc *jsonEncoder) AppendString(val string) {
+-	enc.addElementSeparator()
+-	enc.buf.AppendByte('"')
+-	enc.safeAddString(val)
+-	enc.buf.AppendByte('"')
++	appendJSONString(enc.buf, val, false, false, enc.spaced)
+ }
+ 
+ func (enc *jsonEncoder) AppendTimeLayout(time time.Time, layout string) {
+@@ -442,14 +438,7 @@ func (enc *jsonEncoder) closeOpenNamespaces() {
+ }
+ 
+ func (enc *jsonEncoder) addKey(key string) {
+-	enc.addElementSeparator()
+-	enc.buf.AppendByte('"')
+-	enc.safeAddString(key)
+-	enc.buf.AppendByte('"')
+-	enc.buf.AppendByte(':')
+-	if enc.spaced {
+-		enc.buf.AppendByte(' ')
+-	}
++	appendJSONString(enc.buf, key, false, true, enc.spaced)
+ }
+ 
+ func (enc *jsonEncoder) addElementSeparator() {
+@@ -486,73 +475,251 @@ func (enc *jsonEncoder) appendFloat(val float64, bitSize int) {
+ // Unlike the standard library's encoder, it doesn't attempt to protect the
+ // user from browser vulnerabilities or JSONP-related problems.
+ func (enc *jsonEncoder) safeAddString(s string) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
+-			i++
+-			continue
+-		}
+-		r, size := utf8.DecodeRuneInString(s[i:])
+-		if enc.tryAddRuneError(r, size) {
+-			i++
+-			continue
+-		}
+-		enc.buf.AppendString(s[i : i+size])
+-		i += size
+-	}
++	appendJSONString(enc.buf, s, true, false, false)
+ }
+ 
+ // safeAddByteString is no-alloc equivalent of safeAddString(string(s)) for s []byte.
+ func (enc *jsonEncoder) safeAddByteString(s []byte) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
++	appendJSONString(enc.buf, s, true, false, false)
++}
++
++// appendJSONString appends s to buf, escaping the bytes that can't appear
++// verbatim inside a JSON string. Unless raw is set, the escaped string is
++// preceded by an element separator, if one is needed, and surrounded by
++// double quotes; if key is set, a colon (and a space, when spaced is set)
++// follows the closing quote.
++//
++// The bytes are written straight into the buffer's spare capacity, eight at a
++// time, so that a string that needs no escaping costs a single pass over it.
++// Only a byte that needs escaping takes the slower path at the bottom of the
++// loop.
++func appendJSONString[T string | []byte](buf *buffer.Buffer, s T, raw, key, spaced bool) {
++	// Room for s, for the delimiters around it, and for the few bytes that
++	// the word-sized writes below may write past the end of s.
++	spare := buf.Spare(len(s) + 16)
++	n := 0 // number of bytes of spare written so far
++	if !raw {
++		if last := buf.Len() - 1; last >= 0 {
++			switch buf.Bytes()[last] {
++			case '{', '[', ':', ',', ' ':
++			default:
++				spare[n] = ','
++				n++
++				if spaced {
++					spare[n] = ' '
++					n++
++				}
++			}
++		}
++		spare[n] = '"'
++		n++
++	}
++
++	i := 0
++	for i < len(s) {
++		if i+8 <= len(s) {
++			w := load64(s, i)
++			binary.LittleEndian.PutUint64(spare[n:], w)
++			if m := jsonEscapeMask(w); m == 0 {
++				i += 8
++				n += 8
++				continue
++			} else {
++				k := bits.TrailingZeros64(m) >> 3
++				i += k
++				n += k
++			}
++		} else if len(s) >= 8 {
++			// Fewer than eight bytes are left. Copy the last eight bytes of
++			// s again and drop the flags of the bytes we've already handled.
++			// Raising those bytes to 0x7f first keeps them from borrowing
++			// into the bytes that are left, which would flag them by accident.
++			skip := uint(i+8-len(s)) * 8
++			w := load64(s, len(s)-8) | (_byteSafe & (1<<skip - 1))
++			binary.LittleEndian.PutUint64(spare[n:], w)
++			if m := jsonEscapeMask(w) >> skip; m == 0 {
++				n += len(s) - i
++				i = len(s)
++				continue
++			} else {
++				k := bits.TrailingZeros64(m) >> 3
++				i += k
++				n += k
++			}
++		} else if c := s[i]; jsonSafeByte[c] {
++			// Strings shorter than a word are copied byte by byte.
++			spare[n] = c
+ 			i++
++			n++
+ 			continue
+ 		}
+-		r, size := utf8.DecodeRune(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++
++		// s[i] can't be copied verbatim. Commit what we have and start over
++		// in a fresh slice of spare capacity: room for the escape sequence
++		// and for whatever is left of s. (The loop below writes at most six
++		// bytes for every byte of s it consumes, so one escape sequence per
++		// slice of spare capacity is all we need to keep room for.)
++		buf.Advance(n)
++		spare = buf.Spare(len(s) - i + 16)
++		n = 0
++
++		if c := s[i]; c < utf8.RuneSelf {
++			// Control characters, the double quote and the backslash get
++			// escape sequences of their own.
++			spare[0] = '\\'
++			switch c {
++			case '\\', '"':
++				spare[1] = c
++				n = 2
++			case '\n':
++				spare[1] = 'n'
++				n = 2
++			case '\r':
++				spare[1] = 'r'
++				n = 2
++			case '\t':
++				spare[1] = 't'
++				n = 2
++			default:
++				// Encode bytes < 0x20, except for the escape sequences above.
++				spare[1] = 'u'
++				spare[2] = '0'
++				spare[3] = '0'
++				spare[4] = _hex[c>>4]
++				spare[5] = _hex[c&0xF]
++				n = 6
++			}
+ 			i++
+ 			continue
+ 		}
+-		enc.buf.Write(s[i : i+size])
+-		i += size
+-	}
+-}
+-
+-// tryAddRuneSelf appends b if it is valid UTF-8 character represented in a single byte.
+-func (enc *jsonEncoder) tryAddRuneSelf(b byte) bool {
+-	if b >= utf8.RuneSelf {
+-		return false
+-	}
+-	if b >= 0x20 && b != '\\' && b != '"' {
+-		enc.buf.AppendByte(b)
+-		return true
+-	}
+-	switch b {
+-	case '\\', '"':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte(b)
+-	case '\n':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('n')
+-	case '\r':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('r')
+-	case '\t':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('t')
+-	default:
+-		// Encode bytes < 0x20, except for the escape sequences above.
+-		enc.buf.AppendString(`\u00`)
+-		enc.buf.AppendByte(_hex[b>>4])
+-		enc.buf.AppendByte(_hex[b&0xF])
++
++		// Valid multi-byte UTF-8 is copied verbatim. Text that is mostly
++		// non-ASCII (CJK, emoji, ...) spends most of its time here, so keep
++		// validating until we're back to ASCII instead of rescanning from
++		// the top.
++		for i < len(s) && s[i] >= utf8.RuneSelf {
++			size := utf8SeqLen(s, i)
++			if size == 0 {
++				break
++			}
++			for j := 0; j < size; j++ {
++				spare[n+j] = s[i+j]
++			}
++			i += size
++			n += size
++		}
++		if i < len(s) && s[i] >= utf8.RuneSelf {
++			// Every byte of an invalid sequence is replaced individually.
++			spare[n] = '\\'
++			spare[n+1] = 'u'
++			spare[n+2] = 'f'
++			spare[n+3] = 'f'
++			spare[n+4] = 'f'
++			spare[n+5] = 'd'
++			n += 6
++			i++
++		}
+ 	}
+-	return true
++
++	if !raw {
++		spare[n] = '"'
++		n++
++		if key {
++			spare[n] = ':'
++			n++
++			if spaced {
++				spare[n] = ' '
++				n++
++			}
++		}
++	}
++	buf.Advance(n)
++}
++
++// load64 returns the eight bytes of s starting at i as a little-endian word.
++// The compiler merges the byte-wise loads into a single unaligned load.
++func load64[T string | []byte](s T, i int) uint64 {
++	// Slicing first lets the compiler prove that all eight loads are in
++	// bounds, leaving a single check on the slice expression itself.
++	b := s[i : i+8]
++	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
++		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+ }
+ 
+-func (enc *jsonEncoder) tryAddRuneError(r rune, size int) bool {
+-	if r == utf8.RuneError && size == 1 {
+-		enc.buf.AppendString(`\ufffd`)
+-		return true
++const (
++	_byteLSB  = 0x0101010101010101
++	_byteMSB  = 0x8080808080808080
++	_byteSafe = 0x7F7F7F7F7F7F7F7F // OR-ing a byte with 0x7f makes it safe to copy
++)
++
++// jsonEscapeMask flags the bytes of w that can't be copied verbatim into a
++// JSON string: control characters, the double quote, the backslash, and
++// bytes that are part of a multi-byte UTF-8 sequence. A flagged byte has its
++// most significant bit set.
++//
++// Only the lowest flag is trustworthy: the subtractions borrow into the bytes
++// above a flagged byte, so callers must consume the flags bottom-up.
++func jsonEscapeMask(w uint64) uint64 {
++	// Subtracting 0x20 from a byte sets its top bit if the byte is below
++	// 0x20; subtracting one from x ^ c does the same for bytes equal to c.
++	// Bytes with their top bit already set are flagged separately.
++	quote := w ^ (_byteLSB * '"')
++	slash := w ^ (_byteLSB * '\\')
++	return (((w - _byteLSB*0x20) | (quote - _byteLSB) | (slash - _byteLSB)) &^ w | w) & _byteMSB
++}
++
++// jsonSafeByte reports for each byte value whether it can be copied verbatim
++// into a JSON string.
++var jsonSafeByte = func() (safe [256]bool) {
++	for c := 0x20; c < utf8.RuneSelf; c++ {
++		safe[c] = c != '"' && c != '\\'
++	}
++	return safe
++}()
++
++// utf8Lead describes the multi-byte UTF-8 sequence that starts with a given
++// first byte: its total length, and the range its second byte must be in.
++type utf8Lead struct {
++	length   uint8 // 0 if the byte can't start a multi-byte sequence
++	secondLo uint8
++	secondHi uint8
++}
++
++var utf8Leads = func() (leads [256]utf8Lead) {
++	// The ranges are those of unicode/utf8: they reject overlong encodings,
++	// surrogates and code points beyond U+10FFFF.
++	set := func(lo, hi byte, length, secondLo, secondHi uint8) {
++		for b := lo; b <= hi; b++ {
++			leads[b] = utf8Lead{length, secondLo, secondHi}
++		}
+ 	}
+-	return false
++	set(0xC2, 0xDF, 2, 0x80, 0xBF)
++	set(0xE0, 0xE0, 3, 0xA0, 0xBF)
++	set(0xE1, 0xEC, 3, 0x80, 0xBF)
++	set(0xED, 0xED, 3, 0x80, 0x9F)
++	set(0xEE, 0xEF, 3, 0x80, 0xBF)
++	set(0xF0, 0xF0, 4, 0x90, 0xBF)
++	set(0xF1, 0xF3, 4, 0x80, 0xBF)
++	set(0xF4, 0xF4, 4, 0x80, 0x8F)
++	return leads
++}()
++
++// utf8SeqLen returns the length of the valid multi-byte UTF-8 sequence at
++// s[i:], or 0 if s[i:] doesn't start with one.
++func utf8SeqLen[T string | []byte](s T, i int) int {
++	lead := utf8Leads[s[i]]
++	n := int(lead.length)
++	if n == 0 || n > len(s)-i {
++		return 0
++	}
++	if c := s[i+1]; c < lead.secondLo || c > lead.secondHi {
++		return 0
++	}
++	if n > 2 && s[i+2]&0xC0 != 0x80 {
++		return 0
++	}
++	if n > 3 && s[i+3]&0xC0 != 0x80 {
++		return 0
++	}
++	return n
+ }

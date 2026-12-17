@@ -1,0 +1,275 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+index ee915ca7..80c96373 100644
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -146,6 +146,23 @@
+ #  endif  /* _MSC_VER */
+ #endif /* LZ4_FORCE_INLINE */
+ 
++/* LZ4_NOINLINE :
++ * keep a function out of line, so that it gets its own register allocation.
++ * Used for the hot compression loop when it is specialized for one set of
++ * compile-time parameters : inlining it into a large multi-purpose caller
++ * measurably degrades the generated code. */
++#ifndef LZ4_NOINLINE
++#  if defined (_MSC_VER) && !defined (__clang__)    /* MSVC */
++#    define LZ4_NOINLINE static __declspec(noinline)
++#  else
++#    if defined (__GNUC__) || defined (__clang__)
++#      define LZ4_NOINLINE static __attribute__((noinline))
++#    else
++#      define LZ4_NOINLINE static
++#    endif
++#  endif  /* _MSC_VER */
++#endif /* LZ4_NOINLINE */
++
+ /* LZ4_FORCE_O2 and LZ4_FORCE_INLINE
+  * gcc on ppc64le generates an unrolled SIMDized loop for LZ4_wildCopy8,
+  * together with a simple 8-byte copy loop as a fall-back path.
+@@ -300,6 +317,9 @@ static int LZ4_isAligned(const void* ptr, size_t alignment)
+ *  Types
+ **************************************/
+ #include <limits.h>
++#if ! LZ4_FREESTANDING
++#  include <wchar.h>   /* wmemset() : used by LZ4_fillTable() */
++#endif
+ #if defined(__cplusplus) || (defined (__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L) /* C99 */)
+ # include <stdint.h>
+   typedef unsigned char BYTE; /*uint8_t not necessarily blessed to alias arbitrary type*/
+@@ -719,6 +739,29 @@ unsigned LZ4_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* pInLimit)
+ static const int LZ4_64Klimit = ((64 KB) + (MFLIMIT-1));
+ static const U32 LZ4_skipTrigger = 6;  /* Increase this value ==> compression run slower on incompressible data */
+ 
++/* LZ4_NO_POSITION :
++ *  value given to the slots of an empty table by LZ4_fillTable().
++ *  It's the position of the last MINMATCH bytes of the block being compressed :
++ *  always within the block, hence always a valid candidate (which the match
++ *  check rejects, like any candidate which doesn't match), but never a position
++ *  registered in the table, since the search stops MFLIMIT bytes before the
++ *  end of the block. */
++#define LZ4_NO_POSITION(srcSize)  ((U32)(srcSize) - MINMATCH)
++
++/* LZ4_fillTable() :
++ *  Give the same value to all slots of the table.
++ *  Note : a plain loop is ~2x slower than a memset() of the same size,
++ *         hence wmemset() when wchar_t is as wide as a slot. */
++static void LZ4_fillTable(U32* const table, U32 const value)
++{
++#if ! LZ4_FREESTANDING && defined(WCHAR_MAX) && ((WCHAR_MAX == 0x7FFFFFFFu) || (WCHAR_MAX == 0xFFFFFFFFu))
++    wmemset((wchar_t*)table, (wchar_t)value, LZ4_HASH_SIZE_U32);
++#else
++    size_t i;
++    for (i = 0; i < LZ4_HASH_SIZE_U32; i++) table[i] = value;
++#endif
++}
++
+ 
+ /*-************************************
+ *  Local Structures and types
+@@ -749,7 +792,18 @@ typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
+  *                   ->dictCtx->hashTable.
+  */
+ typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
+-typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
++/* dictIssue_directive :
++ * - noDictIssue     : all table entries are presumed within reach (distance <= LZ4_DISTANCE_MAX)
++ * - dictSmall       : table entries older than the (short) dictionary must be rejected
++ * - noDistanceIssue : the table is known to only contain positions within
++ *                     LZ4_DISTANCE_MAX of the current position, so the
++ *                     distance check can be skipped
++ * - freshTable      : the table was just filled with LZ4_NO_POSITION, a value which
++ *                     is not a position within the block. Such a slot is not a
++ *                     candidate : this is only checked once a candidate matched,
++ *                     hence it adds nothing to the search loop.
++ * - freshTableNoDist: same, and all positions are within reach of each other */
++typedef enum { noDictIssue = 0, dictSmall, noDistanceIssue, freshTable, freshTableNoDist } dictIssue_directive;
+ 
+ 
+ /*-************************************
+@@ -967,6 +1021,9 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+         (dictDirective == usingDictCtx) ? startIndex - dictCtx->currentOffset : 0;   /* make indexes in dictCtx comparable with indexes in current context */
+ 
+     int const maybe_extMem = (dictDirective == usingExtDict) || (dictDirective == usingDictCtx);
++    int const rejectNoPosition = (dictIssue == freshTable) || (dictIssue == freshTableNoDist);
++    U32 const noPosition = LZ4_NO_POSITION(inputSize);
++    int const noDistanceCheck = (dictIssue == noDistanceIssue) || (dictIssue == freshTableNoDist);
+     U32 const prefixIdxLimit = startIndex - dictSize;   /* used when dictDirective == dictSmall */
+     const BYTE* const dictEnd = dictionary ? dictionary + dictSize : dictionary;
+     const BYTE* anchor = (const BYTE*) source;
+@@ -1057,7 +1114,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                 U32 const h = forwardH;
+                 U32 const current = (U32)(forwardIp - base);
+                 U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
+-                assert(matchIndex <= current);
++                assert(rejectNoPosition || (matchIndex <= current));
+                 assert(forwardIp - base < (ptrdiff_t)(2 GB - 1));
+                 ip = forwardIp;
+                 forwardIp += step;
+@@ -1097,14 +1154,16 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+ 
+                 DEBUGLOG(7, "candidate at pos=%u  (offset=%u \n", matchIndex, current - matchIndex);
+                 if ((dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
+-                assert(matchIndex < current);
+-                if ( ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
++                assert(rejectNoPosition || (matchIndex < current));
++                if ( !noDistanceCheck
++                  && ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
+                   && (matchIndex+LZ4_DISTANCE_MAX < current)) {
+                     continue;
+                 } /* too far */
+-                assert((current - matchIndex) <= LZ4_DISTANCE_MAX);  /* match now expected within distance */
++                assert(rejectNoPosition || ((current - matchIndex) <= LZ4_DISTANCE_MAX));  /* match now expected within distance */
+ 
+                 if (LZ4_read32(match) == LZ4_read32(ip)) {
++                    if (rejectNoPosition && unlikely(matchIndex == noPosition)) continue;   /* not a candidate */
+                     if (maybe_extMem) offset = current - matchIndex;
+                     break;   /* match found */
+                 }
+@@ -1266,7 +1325,7 @@ _next_match:
+             U32 const h = LZ4_hashPosition(ip, tableType);
+             U32 const current = (U32)(ip-base);
+             U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
+-            assert(matchIndex < current);
++            assert(rejectNoPosition || (matchIndex < current));
+             if (dictDirective == usingDictCtx) {
+                 if (matchIndex < startIndex) {
+                     /* there was no match, try the dictionary */
+@@ -1292,16 +1351,20 @@ _next_match:
+                 match = base + matchIndex;
+             }
+             LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+-            assert(matchIndex < current);
++            assert(rejectNoPosition || (matchIndex < current));
+             if ( ((dictIssue==dictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
+-              && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
++              && ((noDistanceCheck
++                   || ((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX))) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
+               && (LZ4_read32(match) == LZ4_read32(ip)) ) {
+-                token=op++;
+-                *token=0;
+-                if (maybe_extMem) offset = current - matchIndex;
+-                DEBUGLOG(6, "seq.start:%i, literals=%u, match.start:%i",
+-                            (int)(anchor-(const BYTE*)source), 0, (int)(ip-(const BYTE*)source));
+-                goto _next_match;
++                if (rejectNoPosition && unlikely(matchIndex == noPosition)) { /* not a candidate */ }
++                else {
++                    token=op++;
++                    *token=0;
++                    if (maybe_extMem) offset = current - matchIndex;
++                    DEBUGLOG(6, "seq.start:%i, literals=%u, match.start:%i",
++                                (int)(anchor-(const BYTE*)source), 0, (int)(ip-(const BYTE*)source));
++                    goto _next_match;
++                }
+             }
+         }
+ 
+@@ -1715,6 +1778,86 @@ static void LZ4_renormDictT(LZ4_stream_t_internal* LZ4_dict, int nextSize)
+ }
+ 
+ 
++/* LZ4_compress_staleTable() :
++ *  Compress a block which can't reference any previously compressed content,
++ *  leaving the table content untouched.
++ *  Every entry is then older than the block, and gets rejected by the dictSmall
++ *  check. This costs one additional data-dependent branch per position, but it
++ *  is cheaper than resetting the whole table for a small block.
++ */
++LZ4_NOINLINE int LZ4_compress_staleTable(LZ4_stream_t_internal* const cctx,
++                 const char* const src, char* const dst,
++                 const int srcSize, const int dstCapacity,
++                 const int acceleration)
++{
++    if (dstCapacity >= LZ4_compressBound(srcSize)) {   /* compression success is guaranteed */
++        return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, 0, notLimited, byU32, noDict, dictSmall, acceleration);
++    }
++    return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, dstCapacity, limitedOutput, byU32, noDict, dictSmall, acceleration);
++}
++
++
++/* LZ4_compress_freshTable() :
++ *  Compress a block which can't reference any previously compressed content,
++ *  from a table where every slot holds LZ4_NO_POSITION (see LZ4_compress_noHistory()).
++ *  Such a slot points at the end of the block, which is always a valid candidate,
++ *  rejected by the match check like any other candidate : the match check remains
++ *  the only data-dependent branch of the search loop.
++ */
++LZ4_NOINLINE int LZ4_compress_freshTable(LZ4_stream_t_internal* const cctx,
++                 const char* const src, char* const dst,
++                 const int srcSize, const int dstCapacity,
++                 const int acceleration)
++{
++    /* all positions are within the block, hence within reach of each other
++     * when the block is small enough : the distance check is dead code */
++    if (srcSize <= 64 KB) {
++        if (dstCapacity >= LZ4_compressBound(srcSize)) {   /* compression success is guaranteed */
++            return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, 0, notLimited, byU32, noDict, freshTableNoDist, acceleration);
++        }
++        return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, dstCapacity, limitedOutput, byU32, noDict, freshTableNoDist, acceleration);
++    }
++    if (dstCapacity >= LZ4_compressBound(srcSize)) {   /* compression success is guaranteed */
++        return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, 0, notLimited, byU32, noDict, freshTable, acceleration);
++    }
++    return LZ4_compress_generic(cctx, src, dst, srcSize, NULL, dstCapacity, limitedOutput, byU32, noDict, freshTable, acceleration);
++}
++
++
++/* LZ4_compress_noHistory() :
++ *  Compress a block which can't reference any previously compressed content :
++ *  no dictionary, no prefix, no attached dictionary context.
++ *  Every entry of the table is then stale, and must be rejected.
++ *  Rejecting them on the fly costs one additional data-dependent branch per
++ *  position, which is about as unpredictable as the match search itself.
++ *  Resetting the table is faster, but only pays off for blocks large enough to
++ *  amortize it (see threshold below).
++ */
++static int LZ4_compress_noHistory(LZ4_stream_t_internal* const cctx,
++                 const char* const src, char* const dst,
++                 const int srcSize, const int dstCapacity,
++                 const int acceleration)
++{
++    /* Resetting the table costs about as much as visiting 256 positions.
++     * With @acceleration, a block of N bytes visits about 64*(sqrt(a*a + N/32) - a)
++     * positions, so it takes N >= 256*(a+2) bytes to amortize the reset. */
++    if ( ((tableType_t)cctx->tableType != clearedTable)
++      && (srcSize >= (int)(LZ4_HASHTABLESIZE / 64) * (acceleration + 2)) ) {
++        DEBUGLOG(4, "LZ4_compress_noHistory: resetting table in %p", (void*)cctx);
++        /* All slots become "no position" : a valid candidate which never matches.
++         * The match check remains the only data-dependent branch of the search loop,
++         * and the output is exactly the one obtained by rejecting stale entries. */
++        LZ4_fillTable(cctx->hashTable, LZ4_NO_POSITION(srcSize));
++        cctx->tableType = (U32)byU32;   /* the table is now in byU32 format */
++        cctx->currentOffset = 0;
++        return LZ4_compress_freshTable(cctx, src, dst, srcSize, dstCapacity, acceleration);
++    }
++    /* An already empty table, or a block too small to amortize a reset :
++     * reject stale entries on the fly. */
++    return LZ4_compress_staleTable(cctx, src, dst, srcSize, dstCapacity, acceleration);
++}
++
++
+ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+                                 const char* source, char* dest,
+                                 int inputSize, int maxOutputSize,
+@@ -1730,6 +1873,22 @@ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+     if (acceleration < 1) acceleration = LZ4_ACCELERATION_DEFAULT;
+     if (acceleration > LZ4_ACCELERATION_MAX) acceleration = LZ4_ACCELERATION_MAX;
+ 
++    /* No history : this block is independent from everything compressed before.
++     * It gets a dedicated path, which restarts from a clean table whenever it's
++     * worth it (see LZ4_compress_noHistory()). */
++    if ( (streamPtr->dictSize == 0)
++      && (streamPtr->dictCtx == NULL)
++      && (inputSize > 0)
++      && ((U32)inputSize <= (U32)LZ4_MAX_INPUT_SIZE) ) {   /* else, let the generic path reject it */
++        int const result = LZ4_compress_noHistory(streamPtr, source, dest, inputSize, maxOutputSize, acceleration);
++        /* the block becomes the (only) history of the next one.
++         * Note : even if compression failed for lack of room in @dest,
++         * the stream must be left in the same state as the generic path would. */
++        streamPtr->dictionary = (const BYTE*)source;
++        streamPtr->dictSize = (U32)inputSize;
++        return result;
++    }
++
+     /* invalidate tiny dictionaries */
+     if ( (streamPtr->dictSize < 4)     /* tiny dictionary : not enough for a hash */
+       && (dictEnd != source)           /* prefix mode */

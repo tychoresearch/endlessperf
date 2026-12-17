@@ -1,0 +1,186 @@
+diff --git a/model/time.go b/model/time.go
+index c909b8a..e054108 100644
+--- a/model/time.go
++++ b/model/time.go
+@@ -18,7 +18,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"math"
+-	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -183,54 +182,141 @@ func (d *Duration) Type() string {
+ 	return "duration"
+ }
+ 
+-var durationRE = regexp.MustCompile("^(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?$")
++// Nanoseconds per unit, and the largest coefficient that may be multiplied by
++// each of them without overflowing a time.Duration (int64). The units are
++// indexed in the exact order of the historical regular expression:
++// y, w, d, h, m, s, ms (0..6). A valid string lists each at most once, from
++// largest to smallest, so the indices must strictly increase.
++const (
++	nsMS = int64(time.Millisecond)
++	nsS  = int64(time.Second)
++	nsM  = int64(time.Minute)
++	nsH  = int64(time.Hour)
++	nsD  = int64(24 * time.Hour)
++	nsW  = int64(7 * 24 * time.Hour)
++	nsY  = int64(365 * 24 * time.Hour)
++
++	maxInt64 = int64(math.MaxInt64)
++	// maxCoef is the largest coefficient that can be valid for any unit
++	// (it is the limit for the smallest unit, ms). Capping the digit
++	// accumulator here keeps it from ever overflowing int64.
++	maxCoef = maxInt64 / nsMS
++
++	limMS = maxCoef
++	limS  = maxInt64 / nsS
++	limM  = maxInt64 / nsM
++	limH  = maxInt64 / nsH
++	limD  = maxInt64 / nsD
++	limW  = maxInt64 / nsW
++	limY  = maxInt64 / nsY
++)
++
++var (
++	errEmptyDuration = errors.New("empty duration string")
++	errOutOfRange    = errors.New("duration out of range")
++)
++
++type durationUnit struct {
++	idx int8
++	ns  int64
++	lim int64
++}
++
++// durationUnits is indexed by the unit's first byte. A zero ns marks an
++// invalid unit. "ms" is handled separately since it is two bytes.
++var durationUnits = [256]durationUnit{
++	'y': {0, nsY, limY},
++	'w': {1, nsW, limW},
++	'd': {2, nsD, limD},
++	'h': {3, nsH, limH},
++	'm': {4, nsM, limM},
++	's': {5, nsS, limS},
++}
+ 
+ // ParseDuration parses a string into a time.Duration, assuming that a year
+ // always has 365d, a week always has 7d, and a day always has 24h.
+-func ParseDuration(durationStr string) (Duration, error) {
+-	switch durationStr {
++//
++// This is a hand-written equivalent of the historical regular expression
++//
++//	^(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?$
++//
++// It accepts exactly the same strings and computes exactly the same values,
++// but does so with a single allocation-free pass instead of a regexp engine.
++func ParseDuration(s string) (Duration, error) {
++	switch s {
+ 	case "0":
+ 		// Allow 0 without a unit.
+ 		return 0, nil
+ 	case "":
+-		return 0, errors.New("empty duration string")
++		return 0, errEmptyDuration
+ 	}
+-	matches := durationRE.FindStringSubmatch(durationStr)
+-	if matches == nil {
+-		return 0, fmt.Errorf("not a valid duration string: %q", durationStr)
+-	}
+-	var dur time.Duration
+ 
+-	// Parse the match at pos `pos` in the regex and use `mult` to turn that
+-	// into ms, then add that value to the total parsed duration.
+-	var overflowErr error
+-	m := func(pos int, mult time.Duration) {
+-		if matches[pos] == "" {
+-			return
++	var (
++		dur      int64 // accumulated nanoseconds
++		prevUnit = -1  // index of the previous unit; units must strictly increase
++		overflow bool
++	)
++	mc := maxCoef
++	for i, n := 0, len(s); i < n; {
++		// Every component starts with one or more decimal digits.
++		if c := s[i]; c < '0' || c > '9' {
++			return 0, fmt.Errorf("not a valid duration string: %q", s)
++		}
++		// Accumulate the coefficient. Once it exceeds maxCoef we stop
++		// updating v (but keep consuming digits) so v can never wrap; a
++		// capped value is always out of range for every unit.
++		var v int64
++		for i < n {
++			c := s[i]
++			if c < '0' || c > '9' {
++				break
++			}
++			if v <= mc {
++				v = v*10 + int64(c-'0')
++			}
++			i++
++		}
++		if i == n {
++			return 0, fmt.Errorf("not a valid duration string: %q", s)
+ 		}
+-		n, _ := strconv.Atoi(matches[pos])
+ 
+-		// Check if the provided duration overflows time.Duration (> ~ 290years).
+-		if n > int((1<<63-1)/mult/time.Millisecond) {
+-			overflowErr = errors.New("duration out of range")
++		// Parse the unit. "ms" is the only two-byte unit. A leading 'm'
++		// directly followed by 's' must be milliseconds: the regexp can never
++		// match a lone minute there, because the leftover "s" can neither
++		// begin another component nor satisfy the anchored end.
++		u := durationUnits[s[i]]
++		if u.ns == 0 {
++			return 0, fmt.Errorf("not a valid duration string: %q", s)
++		}
++		idx, ns, lim := int(u.idx), u.ns, u.lim
++		i++
++		if u.idx == 4 && i < n && s[i] == 's' {
++			idx, ns, lim = 6, nsMS, limMS
++			i++
+ 		}
+-		d := time.Duration(n) * time.Millisecond
+-		dur += d * mult
+ 
+-		if dur < 0 {
+-			overflowErr = errors.New("duration out of range")
++		// Units must appear at most once and from largest to smallest.
++		if idx <= prevUnit {
++			return 0, fmt.Errorf("not a valid duration string: %q", s)
++		}
++		prevUnit = idx
++
++		// Accumulate, detecting both per-coefficient overflow (v > lim, the
++		// same threshold as n > (1<<63-1)/mult/time.Millisecond) and running
++		// sum overflow (the same condition as the old "dur < 0" check).
++		if v > lim {
++			overflow = true
++		} else if contrib := v * ns; contrib > maxInt64-dur {
++			overflow = true
++		} else {
++			dur += contrib
+ 		}
+ 	}
+ 
+-	m(2, 1000*60*60*24*365) // y
+-	m(4, 1000*60*60*24*7)   // w
+-	m(6, 1000*60*60*24)     // d
+-	m(8, 1000*60*60)        // h
+-	m(10, 1000*60)          // m
+-	m(12, 1000)             // s
+-	m(14, 1)                // ms
+-
+-	return Duration(dur), overflowErr
++	if overflow {
++		return Duration(dur), errOutOfRange
++	}
++	return Duration(dur), nil
+ }
+ 
+ func (d Duration) String() string {

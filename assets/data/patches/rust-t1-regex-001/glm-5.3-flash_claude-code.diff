@@ -1,0 +1,366 @@
+diff --git a/regex-automata/src/util/pool.rs b/regex-automata/src/util/pool.rs
+index 7f4a1c2..e3ac1e1 100644
+--- a/regex-automata/src/util/pool.rs
++++ b/regex-automata/src/util/pool.rs
+@@ -1,8 +1,11 @@
+ // This module provides a relatively simple thread-safe pool of reusable
+-// objects. For the most part, it's implemented by a stack represented by a
+-// Mutex<Vec<T>>. It has one small trick: because unlocking a mutex is somewhat
+-// costly, in the case where a pool is accessed by the first thread that tried
+-// to get a value, we bypass the mutex. Here are some benchmarks showing the
++// objects. For the most part, it's implemented by a set of sharded hand-off
++// slots (see 'Slot' below), with the values themselves living in a stack
++// represented by a Mutex<Vec<T>> as a fallback for when there are more
++// simultaneous users of a pool than there are slots. It has one small trick:
++// because unlocking a mutex is somewhat costly, in the case where a pool is
++// accessed by the first thread that tried to get a value, we bypass the
++// slots and the mutex entirely. Here are some benchmarks showing the
+ // difference.
+ //
+ // 2022-10-15: These benchmarks are from the old regex crate and they aren't
+@@ -232,7 +235,8 @@ mod inner {
+     use core::{
+         cell::UnsafeCell,
+         panic::{RefUnwindSafe, UnwindSafe},
+-        sync::atomic::{AtomicUsize, Ordering},
++        ptr::null_mut,
++        sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+     };
+ 
+     use alloc::{boxed::Box, vec, vec::Vec};
+@@ -291,6 +295,127 @@ mod inner {
+         };
+     );
+ 
++    /// The number of independent hand-off slots in a pool. Each slot holds at
++    /// most one spare value and uses its own atomic "lock word", so
++    /// simultaneous users of a pool only contend with each other when they
++    /// are assigned the same slot (which requires more simultaneous users
++    /// than there are slots).
++    ///
++    /// This is sized so that every thread on a "typical" many-core machine
++    /// gets its own slot, which keeps simultaneous searches from touching
++    /// each other's cache lines at all. Values that don't fit into any slot
++    /// are put on a shared overflow stack, so a pool's capacity still scales
++    /// with the number of simultaneous users (just like the unsharded
++    /// design), while the common case of a handful of threads never touches
++    /// the overflow stack. (The slots cost 64 bytes each, so doubling their
++    /// number is cheap, and more slots just means fewer threads fall back to
++    /// the overflow stack on machines with many cores.)
++    const POOL_SHARDS: usize = 16;
++
++    /// One independent hand-off slot for a pooled value.
++    ///
++    /// This is a simple lock-free single-value hand-off: the atomic pointer
++    /// is either null (no spare value available) or points at a `Box<T>`
++    /// that some thread deposited for reuse. A `get` claims the value with a
++    /// single CAS from non-null to null; a `put` deposits its value with a
++    /// single CAS from null to non-null. So one full get/put cycle by a
++    /// thread that never collides with another thread is just two atomic
++    /// operations on this slot's cache line.
++    ///
++    /// (The struct below is aligned to 64 bytes so that different slots of
++    /// the same pool never share a cache line. Without the padding, all of a
++    /// pool's slots would sit adjacent in memory and threads using different
++    /// slots would still invalidate each other's cache lines.)
++    #[repr(align(64))]
++    struct Slot<T> {
++        value: AtomicPtr<T>,
++    }
++
++    impl<T> Slot<T> {
++        fn new() -> Slot<T> {
++            Slot { value: AtomicPtr::new(null_mut()) }
++        }
++
++        /// Try to take the spare value held by this slot, if there is one.
++        fn take(&self) -> Option<Box<T>> {
++            // A plain load here (instead of an atomic read-modify-write)
++            // keeps scanning empty slots cheap. If the load races with a
++            // concurrent 'put', we just miss the value that showed up and
++            // fall back to allocating a new one. If it races with a
++            // concurrent 'take' of a value we saw, the 'swap' below returns
++            // null and we fall back as well.
++            if self.value.load(Ordering::Acquire).is_null() {
++                return None;
++            }
++            let ptr = self.value.swap(null_mut(), Ordering::AcqRel);
++            if ptr.is_null() {
++                return None;
++            }
++            // SAFETY: A non-null pointer in 'value' always comes from a
++            // 'Box::into_raw' done by 'put' below, and only one thread can
++            // ever observe it (the CAS/swap above guarantees exactly one
++            // taker). So it is safe to reconstruct the Box here. Note that
++            // the layout of 'Box<T>' is guaranteed to be a non-null pointer
++            // to T, so going through the raw pointer directly is valid.
++            Some(unsafe { Box::from_raw(ptr) })
++        }
++
++        /// Try to deposit 'value' into this slot for reuse by a future
++        /// search. If the slot already holds a value, then 'value' is
++        /// returned back to the caller (which should just drop it, since
++        /// this pool already has enough spare values).
++        fn put(&self, value: Box<T>) -> Option<Box<T>> {
++            let ptr = Box::into_raw(value);
++            match self.value.compare_exchange(
++                null_mut(),
++                ptr,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => None,
++                // The slot was already full. Take our pointer back and let
++                // the caller drop it (or try another slot).
++                Err(_) => {
++                    // SAFETY: 'ptr' was created by 'Box::into_raw' just
++                    // above and no other thread ever observed it because the
++                    // CAS failed.
++                    Some(unsafe { Box::from_raw(ptr) })
++                }
++            }
++        }
++    }
++
++    impl<T> Drop for Slot<T> {
++        fn drop(&mut self) {
++            let ptr = *self.value.get_mut();
++            if !ptr.is_null() {
++                // SAFETY: See 'Slot::take'. When a pool is dropped there are
++                // no concurrent accesses to any of its slots, so the pointer
++                // can only be here because some thread put a value here and
++                // no thread ever took it.
++                drop(unsafe { Box::from_raw(ptr) });
++            }
++        }
++    }
++
++    impl<T: core::fmt::Debug> core::fmt::Debug for Slot<T> {
++        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++            let ptr = self.value.load(Ordering::Acquire);
++            f.debug_struct("Slot").field("filled", &!ptr.is_null()).finish()
++        }
++    }
++
++    // SAFETY: A slot's only state is the atomic pointer described above, and
++    // its invariant (null, or a valid owned Box<T> that no thread but its
++    // CAS-winner may touch) holds at every program point, including across a
++    // panic. This matches 'std::sync::Mutex<T>', which is RefUnwindSafe for
++    // any T for the same reason: shared mutable access to a slot cannot
++    // observe a broken invariant after an unwind.
++    impl<T> RefUnwindSafe for Slot<T> {}
++
++    // SAFETY: See the RefUnwindSafe impl above.
++    impl<T> UnwindSafe for Slot<T> {}
++
+     /// A thread safe pool utilizing std-only features.
+     ///
+     /// The main difference between this and the simplistic alloc-only pool is
+@@ -298,12 +423,29 @@ mod inner {
+     /// makes accesses by the owner of a pool faster than all other threads.
+     /// This makes the common case of running a regex within a single thread
+     /// faster by avoiding mutex unlocking.
++    ///
++    /// In addition, the shared stack of values is sharded: values put back
++    /// into the pool by non-owner threads are stored in one of a small number
++    /// of independent slots, indexed by the low bits of the thread's ID. With
++    /// only a few shards, two threads doing simultaneous searches will
++    /// usually use different slots, which keeps their get/put operations
++    /// contention free even when they frequently hand values back and forth.
++    /// (With a single shared stack, the mutex's lock word is a single point
++    /// of contention that serializes every search on every thread.)
+     pub(super) struct Pool<T, F> {
+-        /// A stack of T values to hand out. These are used when a Pool is
+-        /// accessed by a thread that didn't create it.
+-        stack: Mutex<Vec<Box<T>>>,
+-        /// A function to create more T values when stack is empty and a caller
+-        /// has requested a T.
++        /// Independent slots that hand out T values to threads other than the
++        /// pool's owner. Each slot can hold at most one value.
++        slots: [Slot<T>; POOL_SHARDS],
++        /// A stack of T values to hand out when all of the slots above are
++        /// already full. This exists so that the total number of values
++        /// retained by a pool still scales with the number of simultaneous
++        /// users, instead of being capped at the (small) number of slots.
++        /// Threads only end up here when there are more simultaneous users
++        /// of the pool than there are slots, which is a contended (and thus
++        /// slow) situation to begin with.
++        overflow: Mutex<Vec<Box<T>>>,
++        /// A function to create more T values when no value is available and
++        /// a caller has requested a T.
+         create: F,
+         /// The ID of the thread that owns this pool. The owner is the thread
+         /// that makes the first call to 'get'. When the owner calls 'get', it
+@@ -346,8 +488,13 @@ mod inner {
+     // If there is a way to achieve our performance goals using safe code, then
+     // I would very much welcome a patch. As it stands, the implementation
+     // below tries to balance safety with performance. The case where a Regex
+-    // is used from multiple threads simultaneously will suffer a bit since
+-    // getting a value out of the pool will require unlocking a mutex.
++    // is used from multiple threads simultaneously used to require unlocking
++    // a mutex for every pool access, but now the shared slots are lock-free
++    // single-value hand-offs (see 'Slot' above), so simultaneous searchers
++    // that get their own slot pay only two atomic operations per search for
++    // their pool accesses. The shared overflow stack still uses a mutex, but
++    // threads only reach it when there are more simultaneous users of the
++    // pool than there are slots.
+     //
+     // We require `F: Send + Sync` because we call `F` at any point on demand,
+     // potentially from multiple threads simultaneously.
+@@ -377,13 +524,19 @@ mod inner {
+             // thing we're waiting for is Mutex::new to be const.
+             let owner = AtomicUsize::new(THREAD_ID_UNOWNED);
+             let owner_val = UnsafeCell::new(None); // init'd on first access
+-            Pool { stack: Mutex::new(vec![]), create, owner, owner_val }
++            Pool {
++                slots: core::array::from_fn(|_| Slot::new()),
++                overflow: Mutex::new(vec![]),
++                create,
++                owner,
++                owner_val,
++            }
+         }
+     }
+ 
+     impl<T: Send, F: Fn() -> T> Pool<T, F> {
+         /// Get a value from the pool. This may block if another thread is also
+-        /// attempting to retrieve a value from the pool.
++        /// attempting to retrieve a value from the same slot of the pool.
+         pub(super) fn get(&self) -> PoolGuard<'_, T, F> {
+             // Our fast path checks if the caller is the thread that "owns"
+             // this pool. Or stated differently, whether it is the first thread
+@@ -407,9 +560,9 @@ mod inner {
+             self.get_slow(caller, owner)
+         }
+ 
+-        /// This is the "slow" version that goes through a mutex to pop an
+-        /// allocated value off a stack to return to the caller. (Or, if the
+-        /// stack is empty, a new value is created.)
++        /// This is the "slow" version that bypasses the special owned value
++        /// and instead tries to take a value from one of the pool's slots.
++        /// (Or, if no value is available anywhere, a new value is created.)
+         ///
+         /// If the pool has no owner, then this will set the owner.
+         #[cold]
+@@ -444,37 +597,85 @@ mod inner {
+                     return self.guard_owned(caller);
+                 }
+             }
+-            let mut stack = self.stack.lock().unwrap();
+-            let value = match stack.pop() {
+-                None => Box::new((self.create)()),
+-                Some(value) => value,
+-            };
+-            self.guard_stack(value)
++            // First try to take a value from the slot assigned to this
++            // thread. A slot is a lock-free single-value hand-off, so this is
++            // just one atomic swap in the common case.
++            let i = caller % POOL_SHARDS;
++            if let Some(value) = self.slots[i].take() {
++                return self.guard_stack(caller, value);
++            }
++            // Our slot was empty. The next best thing is the overflow stack,
++            // since another thread may have deposited a value there (because
++            // its own slot was full at the time). Taking that value avoids
++            // allocating a new one.
++            if let Some(value) = self.overflow.lock().unwrap().pop() {
++                return self.guard_stack(caller, value);
++            }
++            // Finally, peek at the other slots. One of them may have been
++            // left full by a thread that has since stopped searching, and
++            // taking such a "leftover" value also avoids an allocation. Note
++            // that this scan is on the slow path of a slow path: it only
++            // happens when our own slot is empty and the overflow stack has
++            // nothing for us.
++            let mut i = (i + 1) % POOL_SHARDS;
++            for _ in 1..POOL_SHARDS {
++                if let Some(value) = self.slots[i].take() {
++                    return self.guard_stack(caller, value);
++                }
++                i = (i + 1) % POOL_SHARDS;
++            }
++            let value = Box::new((self.create)());
++            self.guard_stack(caller, value)
+         }
+ 
+         /// Puts a value back into the pool. Callers don't need to call this.
+         /// Once the guard that's returned by 'get' is dropped, it is put back
+         /// into the pool automatically.
+-        fn put_value(&self, value: Box<T>) {
+-            let mut stack = self.stack.lock().unwrap();
+-            stack.push(value);
++        ///
++        /// Note that this does not always succeed in saving the value: if our
++        /// slot is full and the overflow stack can't take the value (because
++        /// another thread took a value from it in the interim), then the
++        /// value is simply dropped. This is what keeps the number of values
++        /// in a pool bounded by the maximum number of threads using it
++        /// simultaneously. (If a value is dropped here, then a future call to
++        /// 'get_slow' will just create a new one.)
++        fn put_value(&self, value: Box<T>, caller: usize) {
++            // Try to deposit the value into the slot assigned to this thread.
++            // Each slot can hold exactly one spare value and the deposit is a
++            // single CAS. A CAS (instead of a plain swap) is important here:
++            // if another thread took a value from this slot in the interim,
++            // clobbering would leak that value.
++            let mut value = Some(value);
++            let slot = &self.slots[caller % POOL_SHARDS];
++            let value = slot.put(value.take().unwrap());
++            let value = match value {
++                None => return,
++                Some(value) => value,
++            };
++            // Our slot was already full, which means some other thread
++            // deposited a value there for us (or is about to take ours). In
++            // that case, this pool has more spare values than active users,
++            // and the least contended place to put ours is the shared
++            // overflow stack.
++            self.overflow.lock().unwrap().push(value);
+         }
+ 
+         /// Create a guard that represents the special owned T.
+         fn guard_owned(&self, caller: usize) -> PoolGuard<'_, T, F> {
+-            PoolGuard { pool: self, value: Err(caller) }
++            PoolGuard { pool: self, caller, value: Err(caller) }
+         }
+ 
+-        /// Create a guard that contains a value from the pool's stack.
+-        fn guard_stack(&self, value: Box<T>) -> PoolGuard<'_, T, F> {
+-            PoolGuard { pool: self, value: Ok(value) }
++        /// Create a guard that contains a value from one of the pool's slots.
++        fn guard_stack(&self, caller: usize, value: Box<T>) -> PoolGuard<'_, T, F> {
++            PoolGuard { pool: self, caller, value: Ok(value) }
+         }
+     }
+ 
+     impl<T: core::fmt::Debug, F> core::fmt::Debug for Pool<T, F> {
+         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+             f.debug_struct("Pool")
+-                .field("stack", &self.stack)
++                .field("slots", &self.slots)
++                .field("overflow", &self.overflow)
+                 .field("owner", &self.owner)
+                 .field("owner_val", &self.owner_val)
+                 .finish()
+@@ -485,6 +686,12 @@ mod inner {
+     pub(super) struct PoolGuard<'a, T: Send, F: Fn() -> T> {
+         /// The pool that this guard is attached to.
+         pool: &'a Pool<T, F>,
++        /// The ID of the thread that created this guard. This is used to
++        /// pick which of the pool's slots a stack value should be returned
++        /// to. (It is recorded in the guard rather than looked up again at
++        /// put time both to avoid a TLS access and because a guard can be
++        /// moved to another thread before being dropped.)
++        caller: usize,
+         /// This is Err when the guard represents the special "owned" value.
+         /// In which case, the value is retrieved from 'pool.owner_val'. And
+         /// in the special case of `Err(THREAD_ID_DROPPED)`, it means the
+@@ -557,7 +764,7 @@ mod inner {
+         #[inline(always)]
+         fn put_imp(&mut self) {
+             match core::mem::replace(&mut self.value, Err(THREAD_ID_DROPPED)) {
+-                Ok(value) => self.pool.put_value(value),
++                Ok(value) => self.pool.put_value(value, self.caller),
+                 // If this guard has a value "owned" by the thread, then
+                 // the Pool guarantees that this is the ONLY such guard.
+                 // Therefore, in order to place it back into the pool and make

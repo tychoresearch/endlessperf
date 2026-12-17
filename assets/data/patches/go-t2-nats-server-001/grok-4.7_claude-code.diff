@@ -1,0 +1,396 @@
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..e582c79 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -247,6 +247,7 @@ type msgBlock struct {
+ 	cbytes      uint64 // Bytes count after last compaction. 0 if no compaction happened yet.
+ 	msgs        uint64 // User visible message count.
+ 	fss         *stree.SubjectTree[SimpleState]
++	mfseq       mfSeqCache // Multi-filter sequence index. Guarded by mb.mu.
+ 	kfn         string
+ 	lwts        int64
+ 	llts        int64
+@@ -3016,6 +3017,300 @@ loop:
+ 	return seq
+ }
+ 
++// mfSeqSlots bounds how many distinct multi-filters are remembered per block.
++// Catch-up uses one slot per consumer; a fixed set caps growth as consumers come and go.
++const mfSeqSlots = 8
++
++// mfProbeMax is the number of live messages inspected before deciding the next
++// match is far enough away to justify a sequence index or a subject-tree walk.
++// Checks are subject-only, so a few hundred misses is cheaper than a tree walk
++// over a large subject set, while still bounding a very selective filter.
++const mfProbeMax = 256
++
++// mfProbeSpan caps how far a probe walks, deletes included, so a large hole
++// cannot turn the probe into a full scan.
++const mfProbeSpan = 4096
++
++// mfSeqIndexMinSubjs is the smallest subject cardinality at which intersecting
++// the subject tree per lookup dominates a direct read. Below this the original
++// intersection is already cheap and a probe would only add work.
++const mfSeqIndexMinSubjs = 64
++
++// mfSeqSlot is a cached answer to "which sequences in this block match this filter?".
++// indexed is false when intersection is the cheaper strategy; that decision is
++// cached too so it is not rediscovered on every message.
++// Guarded by msgBlock.mu.
++type mfSeqSlot struct {
++	sl          *gsl.SimpleSublist
++	first, last uint64
++	msgs, bytes uint64
++	ndel        int
++	valid       bool
++	indexed     bool
++	seqs        []uint64
++}
++
++type mfSeqCache struct {
++	slots [mfSeqSlots]mfSeqSlot
++	next  int
++}
++
++func (c *mfSeqCache) match(sl *gsl.SimpleSublist, first, last, msgs, bytes uint64, ndel int) *mfSeqSlot {
++	if sl == nil {
++		return nil
++	}
++	for i := range c.slots {
++		s := &c.slots[i]
++		if s.valid && s.sl == sl && s.first == first && s.last == last && s.msgs == msgs && s.bytes == bytes && s.ndel == ndel {
++			return s
++		}
++	}
++	return nil
++}
++
++func (c *mfSeqCache) evict() *mfSeqSlot {
++	s := &c.slots[c.next%len(c.slots)]
++	c.next++
++	seqs := s.seqs[:0]
++	*s = mfSeqSlot{seqs: seqs}
++	return s
++}
++
++// multiSeqWorthBuilding reports whether one scan of the block is cheaper than
++// intersecting the subject tree once per matching message. The walk stops early
++// once the answer is yes.
++func (mb *msgBlock) multiSeqWorthBuilding(sl *gsl.SimpleSublist, span uint64) bool {
++	if mb.fss == nil || sl == nil || span == 0 {
++		return false
++	}
++	nsubj := 0
++	var nmsg uint64
++	worth := false
++	stree.IntersectGSL(mb.fss, sl, func(_ []byte, ss *SimpleState) bool {
++		nsubj++
++		nmsg += ss.Msgs
++		// span < nmsg*nsubj, without overflowing.
++		if nsubj >= mfSeqIndexMinSubjs && nmsg > span/uint64(nsubj) {
++			worth = true
++			return false
++		}
++		return true
++	})
++	return worth
++}
++
++// buildMultiFilterSeqs fills s.seqs with every live sequence in the block whose
++// subject matches sl. mb.mu should be held and s.first/s.last set.
++func (mb *msgBlock) buildMultiFilterSeqs(sl *gsl.SimpleSublist, s *mfSeqSlot) error {
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return err
++		}
++	}
++	first, last := s.first, s.last
++	seqs := s.seqs[:0]
++	for seq := first; seq <= last && seq >= first; seq++ {
++		if mb.dmap.Exists(seq) {
++			if end, ok := mb.dmap.SpanEnd(seq); ok && end >= seq {
++				if end == math.MaxUint64 || end >= last {
++					break
++				}
++				seq = end
++				continue
++			}
++			continue
++		}
++		match, err := mb.seqHasInterest(sl, seq)
++		if err != nil || !match {
++			if err == errNoCache || err == errPartialCache {
++				return err
++			}
++			if seq == math.MaxUint64 {
++				break
++			}
++			continue
++		}
++		seqs = append(seqs, seq)
++		if seq == math.MaxUint64 {
++			break
++		}
++	}
++	s.seqs = seqs
++	return nil
++}
++
++// ensureMultiFilterIndex returns the cached per-filter sequence index for this
++// block, building it when the message set has changed. indexed may be false
++// when the subject tree is the better tool. mb.mu should be held.
++func (mb *msgBlock) ensureMultiFilterIndex(sl *gsl.SimpleSublist, span uint64) (*mfSeqSlot, error) {
++	first := atomic.LoadUint64(&mb.first.seq)
++	last := atomic.LoadUint64(&mb.last.seq)
++	ndel := mb.dmap.Size()
++	if s := mb.mfseq.match(sl, first, last, mb.msgs, mb.bytes, ndel); s != nil {
++		return s, nil
++	}
++	s := mb.mfseq.evict()
++	s.sl = sl
++	s.first, s.last = first, last
++	s.msgs, s.bytes, s.ndel = mb.msgs, mb.bytes, ndel
++	s.valid = true
++	if mb.multiSeqWorthBuilding(sl, span) {
++		if err := mb.buildMultiFilterSeqs(sl, s); err != nil {
++			s.valid = false
++			return nil, err
++		}
++		s.indexed = true
++	}
++	return s, nil
++}
++
++// firstFromMultiSeqs returns the first indexed sequence at or after start.
++// ok is false when the entry no longer matches the cache and the caller should
++// fall back to a direct walk.
++func (mb *msgBlock) firstFromMultiSeqs(seqs []uint64, start, lseq uint64, sm *StoreMsg, didLoad *bool) (*StoreMsg, bool, bool) {
++	i := sort.Search(len(seqs), func(i int) bool { return seqs[i] >= start })
++	if i >= len(seqs) {
++		return nil, *didLoad, true
++	}
++	seq := seqs[i]
++	if mb.dmap.Exists(seq) {
++		return nil, false, false
++	}
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return nil, false, false
++		}
++		*didLoad = true
++	}
++	if sm == nil {
++		sm = new(StoreMsg)
++	}
++	llseq := mb.llseq
++	fsm, err := mb.cacheLookup(seq, sm)
++	if err != nil || fsm == nil || fsm.seq != seq {
++		return nil, false, false
++	}
++	expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++	return fsm, expireOk, true
++}
++
++// seqHasInterest reports whether the live message at seq matches sl.
++// Only the subject is read: misses do not copy the payload or checksum it.
++// mb.mu should be held and the cache loaded.
++func (mb *msgBlock) seqHasInterest(sl *gsl.SimpleSublist, seq uint64) (bool, error) {
++	if sl == nil {
++		return false, nil
++	}
++	if mb.cache == nil || mb.cache.fseq == 0 || len(mb.cache.idx) == 0 || len(mb.cache.buf) == 0 {
++		return false, errNoCache
++	}
++	if seq < mb.cache.fseq {
++		return false, errPartialCache
++	}
++	off, rl, _, err := mb.slotInfo(int(seq - mb.cache.fseq))
++	if err != nil {
++		return false, err
++	}
++	buf := mb.cache.buf
++	o := int(off)
++	if o < 0 || o+msgHdrSize > len(buf) || int(rl) < msgHdrSize {
++		return false, errPartialCache
++	}
++	rawSeq := binary.LittleEndian.Uint64(buf[o+4 : o+12])
++	if rawSeq&ebit != 0 {
++		return false, errDeletedMsg
++	}
++	if rawSeq != seq {
++		return false, errPartialCache
++	}
++	slen := int(binary.LittleEndian.Uint16(buf[o+20 : o+22]))
++	if slen < 0 || msgHdrSize+slen > int(rl) || o+msgHdrSize+slen > len(buf) {
++		return false, errPartialCache
++	}
++	// HasInterest only borrows the subject for the call.
++	subj := _EMPTY_
++	if slen > 0 {
++		subj = bytesToString(buf[o+msgHdrSize : o+msgHdrSize+slen])
++	}
++	return sl.HasInterest(subj), nil
++}
++
++// probeMultiMatch looks for a match in a short forward window.
++// done is set when the answer is final (match, hard error, or end of block).
++// Otherwise next is the first sequence the caller should continue from.
++func (mb *msgBlock) probeMultiMatch(sl *gsl.SimpleSublist, start, lseq uint64, sm *StoreMsg, didLoad *bool, updateLLTS *bool) (got *StoreMsg, expireOk bool, done bool, next uint64, err error) {
++	if mb.cacheNotLoaded() {
++		if err = mb.loadMsgsWithLock(); err != nil {
++			return nil, false, true, start, err
++		}
++		*didLoad = true
++	}
++	if sm == nil {
++		sm = new(StoreMsg)
++	}
++	scanned := 0
++	seq := start
++	spanLimit := start + mfProbeSpan
++	if spanLimit < start {
++		spanLimit = math.MaxUint64
++	}
++	for seq <= lseq && seq >= start && scanned < mfProbeMax && seq < spanLimit {
++		if mb.dmap.Exists(seq) {
++			*updateLLTS = true
++			if end, ok := mb.dmap.SpanEnd(seq); ok && end >= seq {
++				if end == math.MaxUint64 || end >= lseq {
++					return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++				}
++				seq = end + 1
++				if seq == 0 {
++					return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++				}
++				continue
++			}
++			if seq == math.MaxUint64 {
++				return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++			}
++			seq++
++			continue
++		}
++		// Reject from the subject alone. Non-matches skip checksum and payload copy;
++		// a hit still goes through cacheLookup, which copies and verifies.
++		match, merr := mb.seqHasInterest(sl, seq)
++		if merr != nil || !match {
++			if merr == errNoCache || merr == errPartialCache {
++				return nil, false, true, seq, merr
++			}
++			scanned++
++			if seq == math.MaxUint64 {
++				return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++			}
++			seq++
++			continue
++		}
++		llseq := mb.llseq
++		fsm, lerr := mb.cacheLookup(seq, sm)
++		if lerr != nil || fsm == nil || fsm.seq == 0 || !sl.HasInterest(fsm.subj) {
++			if lerr == errNoCache || lerr == errPartialCache {
++				return nil, false, true, seq, lerr
++			}
++			mb.llseq = llseq
++			scanned++
++			if seq == math.MaxUint64 {
++				return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++			}
++			seq++
++			continue
++		}
++		*updateLLTS = false
++		expireOk = seq == lseq && mb.llseq != llseq && mb.llseq == seq
++		return fsm, expireOk, true, seq, nil
++	}
++	if seq > lseq || seq < start {
++		return nil, *didLoad, true, lseq, ErrStoreMsgNotFound
++	}
++	return nil, false, false, seq, nil
++}
++
+ // Find the first matching message against a sublist.
+ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+ 	mb.mu.Lock()
+@@ -3044,6 +3339,60 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 		start = seq
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
++	if start > lseq {
++		return nil, didLoad, ErrStoreMsgNotFound
++	}
++
++	// Intersecting the subject tree is O(matching subjects) per message and
++	// dominates catch-up when a multi-filter covers a large subject space.
++	// Probe a short window first: dense filters hit on the first live message.
++	// When the next match is further away, serve later lookups from a sequence
++	// index built once per block. A cached "not worth indexing" decision skips
++	// the probe so selective filters stay on the original intersection.
++	fssSize := 0
++	if mb.fss != nil {
++		fssSize = mb.fss.Size()
++	}
++	gap := lseq - start
++	if fssSize >= mfSeqIndexMinSubjs && uint64(fssSize) < gap {
++		bfirst := atomic.LoadUint64(&mb.first.seq)
++		ndel := mb.dmap.Size()
++		slot := mb.mfseq.match(sl, bfirst, lseq, mb.msgs, mb.bytes, ndel)
++		if slot != nil && slot.indexed {
++			fsm, expireOk, ok := mb.firstFromMultiSeqs(slot.seqs, start, lseq, sm, &didLoad)
++			if ok {
++				if fsm == nil {
++					return nil, expireOk, ErrStoreMsgNotFound
++				}
++				return fsm, expireOk, nil
++			}
++			// Indexed sequence is gone; rebuild on the next call.
++			slot.valid = false
++		} else if slot == nil {
++			fsm, expireOk, done, next, perr := mb.probeMultiMatch(sl, start, lseq, sm, &didLoad, &updateLLTS)
++			if done {
++				return fsm, expireOk, perr
++			}
++			slot, perr = mb.ensureMultiFilterIndex(sl, gap)
++			if perr != nil {
++				return nil, false, perr
++			}
++			if slot != nil && slot.indexed {
++				fsm, expireOk, ok := mb.firstFromMultiSeqs(slot.seqs, next, lseq, sm, &didLoad)
++				if ok {
++					if fsm == nil {
++						return nil, expireOk, ErrStoreMsgNotFound
++					}
++					return fsm, expireOk, nil
++				}
++				slot.valid = false
++			}
++			start = next
++			if start > lseq {
++				return nil, didLoad, ErrStoreMsgNotFound
++			}
++		}
++	}
+ 
+ 	// If the FSS state has fewer entries than sequences in the linear scan,
+ 	// then use intersection instead as likely going to be cheaper. This will
+@@ -3083,6 +3432,10 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+ 					sm = fsm
+ 					hseq = ss.First
++					// Nothing earlier than the search floor is possible.
++					if hseq == start {
++						return false
++					}
+ 				}
+ 				return true
+ 			}
+@@ -3105,6 +3458,10 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 				if sl.HasInterest(fsm.subj) {
+ 					hseq = seq
+ 					sm = fsm
++					// Floor is optimal; stop walking the rest of the subject tree.
++					if hseq == start {
++						return false
++					}
+ 					break
+ 				}
+ 				// If we are here we did not match, so put the llseq back.

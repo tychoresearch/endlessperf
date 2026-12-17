@@ -1,0 +1,392 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..1d5171b 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -57,10 +57,319 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++local uLong adler32_combine_ OF((uLong adler1, uLong adler2, z_off64_t len2));
++
++#ifdef __AVX2__
++#include <immintrin.h>
++#include <stdint.h>
++
++/* Largest multiple of 64 that is <= NMAX.  32-bit s2 cannot overflow for a
++   block of this many bytes (same bound as the scalar NMAX). */
++#define NMAX_AVX2 5504
++
++/* Split large buffers into this many independent memory streams, then combine.
++   Four streams matches the STREAM-like probe used as the machine's read-bandwidth
++   ceiling; a single sequential stream cannot fill the memory controllers. */
++#define ADLER_STREAMS 4
++#define ADLER_SPLIT_MIN 32768
++/* Tile size for the 4-way split.  Each tile is quartered into 4 sequential
++   streams (STREAM-like MLP).  16 MiB tiles give 4 MiB of consecutive bytes
++   per stream — long enough to train the L2 streamer — without placing the
++   four pointers hundreds of MiB apart. */
++#define ADLER_TILE (16u << 20)
++
++static inline uint32_t adler32_hsum256(__m256i v) {
++    __m128i lo = _mm256_castsi256_si128(v);
++    __m128i hi = _mm256_extracti128_si256(v, 1);
++    __m128i s = _mm_add_epi32(lo, hi);
++    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e)); /* [1,0,3,2] */
++    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1)); /* [2,3,0,1] */
++    return (uint32_t)_mm_cvtsi128_si32(s);
++}
++
++/* 32,31,...,1.  255*32+255*31 = 16065 fits in signed 16-bit maddubs. */
++static const uint8_t adler_taps32[32] __attribute__((aligned(32))) = {
++    32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
++    16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1
++};
++
++/* 64,63,...,33 for the first half of a 64-byte step.  255*64+255*63 = 32385. */
++static const uint8_t adler_taps64[32] __attribute__((aligned(32))) = {
++    64,63,62,61,60,59,58,57,56,55,54,53,52,51,50,49,
++    48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33
++};
++
++/* One 32-byte AVX2 step.  Live values besides vs1/vs2: d, taps, vones, vzero. */
++#define ADLER_AVX2_STEP32(vs1, vs2, src) do { \
++    __m256i _d = _mm256_loadu_si256((const __m256i *)(src)); \
++    (vs2) = _mm256_add_epi32((vs2), _mm256_slli_epi32((vs1), 5)); \
++    (vs1) = _mm256_add_epi32((vs1), _mm256_sad_epu8(_d, vzero)); \
++    (vs2) = _mm256_add_epi32((vs2), \
++        _mm256_madd_epi16(_mm256_maddubs_epi16(_d, taps32), vones)); \
++} while (0)
++
++#define ADLER_AVX2_STEP64(vs1, vs2, src) do { \
++    __m256i _d0 = _mm256_loadu_si256((const __m256i *)(src)); \
++    __m256i _d1 = _mm256_loadu_si256((const __m256i *)((src) + 32)); \
++    (vs2) = _mm256_add_epi32((vs2), _mm256_slli_epi32((vs1), 6)); \
++    (vs1) = _mm256_add_epi32((vs1), _mm256_sad_epu8(_d0, vzero)); \
++    (vs1) = _mm256_add_epi32((vs1), _mm256_sad_epu8(_d1, vzero)); \
++    (vs2) = _mm256_add_epi32((vs2), \
++        _mm256_madd_epi16(_mm256_maddubs_epi16(_d0, taps64), vones)); \
++    (vs2) = _mm256_add_epi32((vs2), \
++        _mm256_madd_epi16(_mm256_maddubs_epi16(_d1, taps32), vones)); \
++} while (0)
++
++/* Process n bytes (any n) of a single contiguous buffer.  s1/s2 are in/out. */
++local void adler32_avx2(uint32_t *s1p, uint32_t *s2p,
++                        const unsigned char *buf, size_t n) {
++    const __m256i taps64 = _mm256_load_si256((const __m256i *)adler_taps64);
++    const __m256i taps32 = _mm256_load_si256((const __m256i *)adler_taps32);
++    const __m256i vones = _mm256_set1_epi16(1);
++    const __m256i vzero = _mm256_setzero_si256();
++    uint32_t s1 = *s1p;
++    uint32_t s2 = *s2p;
++
++    while (n >= 32) {
++        /* 5504 = 86*64 is the largest multiple of 64 that is <= NMAX. */
++        size_t k = n;
++        if (k > 5504)
++            k = 5504;
++        k &= ~(size_t)31;
++
++        __m256i vs1 = _mm256_setr_epi32((int)s1, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs2 = _mm256_setr_epi32((int)s2, 0, 0, 0, 0, 0, 0, 0);
++
++        size_t i = 0;
++        /* 128-byte step: two independent 64-byte weighted sums, one vs1 scale.
++           Hides maddubs latency that otherwise caps a single chain at ~20 GB/s. */
++        for (; i + 128 <= k; i += 128) {
++            const unsigned char *p = buf + i;
++            __m256i d0 = _mm256_loadu_si256((const __m256i *)p);
++            __m256i d1 = _mm256_loadu_si256((const __m256i *)(p + 32));
++            __m256i d2 = _mm256_loadu_si256((const __m256i *)(p + 64));
++            __m256i d3 = _mm256_loadu_si256((const __m256i *)(p + 96));
++            __m256i sh, sl;
++            vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(vs1, 7));
++            sh = _mm256_add_epi32(_mm256_sad_epu8(d0, vzero),
++                                  _mm256_sad_epu8(d1, vzero));
++            sl = _mm256_add_epi32(_mm256_sad_epu8(d2, vzero),
++                                  _mm256_sad_epu8(d3, vzero));
++            vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(sh, 6));
++            vs1 = _mm256_add_epi32(vs1, _mm256_add_epi32(sh, sl));
++            vs2 = _mm256_add_epi32(vs2,
++                _mm256_madd_epi16(_mm256_maddubs_epi16(d0, taps64), vones));
++            vs2 = _mm256_add_epi32(vs2,
++                _mm256_madd_epi16(_mm256_maddubs_epi16(d1, taps32), vones));
++            vs2 = _mm256_add_epi32(vs2,
++                _mm256_madd_epi16(_mm256_maddubs_epi16(d2, taps64), vones));
++            vs2 = _mm256_add_epi32(vs2,
++                _mm256_madd_epi16(_mm256_maddubs_epi16(d3, taps32), vones));
++        }
++        for (; i + 64 <= k; i += 64)
++            ADLER_AVX2_STEP64(vs1, vs2, buf + i);
++        if (i < k)
++            ADLER_AVX2_STEP32(vs1, vs2, buf + i);
++
++        s1 = adler32_hsum256(vs1);
++        s2 = adler32_hsum256(vs2);
++        MOD(s1);
++        MOD(s2);
++        buf += k;
++        n -= k;
++    }
++
++    while (n--) {
++        s1 += *buf++;
++        s2 += s1;
++    }
++    MOD(s1);
++    MOD(s2);
++
++    *s1p = s1;
++    *s2p = s2;
++}
++
++/* Four disjoint streams of n bytes (n multiple of 32).  Stream 0 continues
++   (s1,s2); streams 1-3 start from the identity checksum (s1=1,s2=0).  The
++   four partial checksums are combined in order, matching a sequential pass. */
++local void adler32_avx2_4way(uint32_t *s1p, uint32_t *s2p,
++                             const unsigned char *buf, size_t n)
++    __attribute__((noinline));
++local void adler32_avx2_4way(uint32_t *s1p, uint32_t *s2p,
++                             const unsigned char *buf, size_t n) {
++    const __m256i taps32 = _mm256_load_si256((const __m256i *)adler_taps32);
++    const __m256i vones = _mm256_set1_epi16(1);
++    const __m256i vzero = _mm256_setzero_si256();
++    const unsigned char *p0 = buf;
++    const unsigned char *p1 = buf + n;
++    const unsigned char *p2 = buf + 2 * n;
++    const unsigned char *p3 = buf + 3 * n;
++    uint32_t s1_0 = *s1p, s2_0 = *s2p;
++    uint32_t s1_1 = 1,    s2_1 = 0;
++    uint32_t s1_2 = 1,    s2_2 = 0;
++    uint32_t s1_3 = 1,    s2_3 = 0;
++    size_t off;
++
++    for (off = 0; off < n; ) {
++        size_t k = n - off;
++        if (k > NMAX_AVX2)
++            k = NMAX_AVX2;
++
++        __m256i vs1_0 = _mm256_setr_epi32((int)s1_0, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs2_0 = _mm256_setr_epi32((int)s2_0, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs1_1 = _mm256_setr_epi32((int)s1_1, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs2_1 = _mm256_setr_epi32((int)s2_1, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs1_2 = _mm256_setr_epi32((int)s1_2, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs2_2 = _mm256_setr_epi32((int)s2_2, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs1_3 = _mm256_setr_epi32((int)s1_3, 0, 0, 0, 0, 0, 0, 0);
++        __m256i vs2_3 = _mm256_setr_epi32((int)s2_3, 0, 0, 0, 0, 0, 0, 0);
++
++        {
++            /* Pin accumulators and constants so the 4-stream inner loop cannot
++               spill YMM (GCC otherwise keeps vs2 on the stack and serializes
++               the four loads).  ymm0-3 = data, ymm15 = scratch. */
++            const unsigned char *q0 = p0 + off;
++            const unsigned char *q1 = p1 + off;
++            const unsigned char *q2 = p2 + off;
++            const unsigned char *q3 = p3 + off;
++            const unsigned char *e0 = q0 + k;
++            register __m256i r_s10 asm("ymm4")  = vs1_0;
++            register __m256i r_s11 asm("ymm5")  = vs1_1;
++            register __m256i r_s12 asm("ymm6")  = vs1_2;
++            register __m256i r_s13 asm("ymm7")  = vs1_3;
++            register __m256i r_s20 asm("ymm8")  = vs2_0;
++            register __m256i r_s21 asm("ymm9")  = vs2_1;
++            register __m256i r_s22 asm("ymm10") = vs2_2;
++            register __m256i r_s23 asm("ymm11") = vs2_3;
++            register __m256i r_tap asm("ymm12") = taps32;
++            register __m256i r_one asm("ymm13") = vones;
++            register __m256i r_zer asm("ymm14") = vzero;
++            __asm__ __volatile__(
++                "1:\n\t"
++                "prefetcht0 768(%[p0])\n\t"
++                "prefetcht0 768(%[p1])\n\t"
++                "prefetcht0 768(%[p2])\n\t"
++                "prefetcht0 768(%[p3])\n\t"
++                /* four independent loads issued before any dependent compute */
++                "vmovdqu    (%[p0]), %%ymm0\n\t"
++                "vmovdqu    (%[p1]), %%ymm1\n\t"
++                "vmovdqu    (%[p2]), %%ymm2\n\t"
++                "vmovdqu    (%[p3]), %%ymm3\n\t"
++                "addq       $32, %[p0]\n\t"
++                "addq       $32, %[p1]\n\t"
++                "addq       $32, %[p2]\n\t"
++                "addq       $32, %[p3]\n\t"
++                "vpslld     $5, %[s10], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s20], %[s20]\n\t"
++                "vpslld     $5, %[s11], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s21], %[s21]\n\t"
++                "vpslld     $5, %[s12], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s22], %[s22]\n\t"
++                "vpslld     $5, %[s13], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s23], %[s23]\n\t"
++                "vpsadbw    %[zer], %%ymm0, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s10], %[s10]\n\t"
++                "vpsadbw    %[zer], %%ymm1, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s11], %[s11]\n\t"
++                "vpsadbw    %[zer], %%ymm2, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s12], %[s12]\n\t"
++                "vpsadbw    %[zer], %%ymm3, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s13], %[s13]\n\t"
++                "vpmaddubsw %[tap], %%ymm0, %%ymm0\n\t"
++                "vpmaddubsw %[tap], %%ymm1, %%ymm1\n\t"
++                "vpmaddubsw %[tap], %%ymm2, %%ymm2\n\t"
++                "vpmaddubsw %[tap], %%ymm3, %%ymm3\n\t"
++                "vpmaddwd   %[one], %%ymm0, %%ymm0\n\t"
++                "vpmaddwd   %[one], %%ymm1, %%ymm1\n\t"
++                "vpmaddwd   %[one], %%ymm2, %%ymm2\n\t"
++                "vpmaddwd   %[one], %%ymm3, %%ymm3\n\t"
++                "vpaddd     %%ymm0, %[s20], %[s20]\n\t"
++                "vpaddd     %%ymm1, %[s21], %[s21]\n\t"
++                "vpaddd     %%ymm2, %[s22], %[s22]\n\t"
++                "vpaddd     %%ymm3, %[s23], %[s23]\n\t"
++                /* second 32 bytes of the 64-byte unroll */
++                "vmovdqu    (%[p0]), %%ymm0\n\t"
++                "vmovdqu    (%[p1]), %%ymm1\n\t"
++                "vmovdqu    (%[p2]), %%ymm2\n\t"
++                "vmovdqu    (%[p3]), %%ymm3\n\t"
++                "addq       $32, %[p0]\n\t"
++                "addq       $32, %[p1]\n\t"
++                "addq       $32, %[p2]\n\t"
++                "addq       $32, %[p3]\n\t"
++                "vpslld     $5, %[s10], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s20], %[s20]\n\t"
++                "vpslld     $5, %[s11], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s21], %[s21]\n\t"
++                "vpslld     $5, %[s12], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s22], %[s22]\n\t"
++                "vpslld     $5, %[s13], %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s23], %[s23]\n\t"
++                "vpsadbw    %[zer], %%ymm0, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s10], %[s10]\n\t"
++                "vpsadbw    %[zer], %%ymm1, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s11], %[s11]\n\t"
++                "vpsadbw    %[zer], %%ymm2, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s12], %[s12]\n\t"
++                "vpsadbw    %[zer], %%ymm3, %%ymm15\n\t"
++                "vpaddd     %%ymm15, %[s13], %[s13]\n\t"
++                "vpmaddubsw %[tap], %%ymm0, %%ymm0\n\t"
++                "vpmaddubsw %[tap], %%ymm1, %%ymm1\n\t"
++                "vpmaddubsw %[tap], %%ymm2, %%ymm2\n\t"
++                "vpmaddubsw %[tap], %%ymm3, %%ymm3\n\t"
++                "vpmaddwd   %[one], %%ymm0, %%ymm0\n\t"
++                "vpmaddwd   %[one], %%ymm1, %%ymm1\n\t"
++                "vpmaddwd   %[one], %%ymm2, %%ymm2\n\t"
++                "vpmaddwd   %[one], %%ymm3, %%ymm3\n\t"
++                "vpaddd     %%ymm0, %[s20], %[s20]\n\t"
++                "vpaddd     %%ymm1, %[s21], %[s21]\n\t"
++                "vpaddd     %%ymm2, %[s22], %[s22]\n\t"
++                "vpaddd     %%ymm3, %[s23], %[s23]\n\t"
++                "cmp        %[e0], %[p0]\n\t"
++                "jb         1b\n\t"
++                : [p0]"+r"(q0), [p1]"+r"(q1), [p2]"+r"(q2), [p3]"+r"(q3),
++                  [s10]"+x"(r_s10), [s11]"+x"(r_s11),
++                  [s12]"+x"(r_s12), [s13]"+x"(r_s13),
++                  [s20]"+x"(r_s20), [s21]"+x"(r_s21),
++                  [s22]"+x"(r_s22), [s23]"+x"(r_s23)
++                : [e0]"r"(e0), [tap]"x"(r_tap), [one]"x"(r_one), [zer]"x"(r_zer)
++                : "ymm0", "ymm1", "ymm2", "ymm3", "ymm15", "memory", "cc"
++            );
++            vs1_0 = r_s10; vs1_1 = r_s11; vs1_2 = r_s12; vs1_3 = r_s13;
++            vs2_0 = r_s20; vs2_1 = r_s21; vs2_2 = r_s22; vs2_3 = r_s23;
++        }
++
++        s1_0 = adler32_hsum256(vs1_0); s2_0 = adler32_hsum256(vs2_0);
++        s1_1 = adler32_hsum256(vs1_1); s2_1 = adler32_hsum256(vs2_1);
++        s1_2 = adler32_hsum256(vs1_2); s2_2 = adler32_hsum256(vs2_2);
++        s1_3 = adler32_hsum256(vs1_3); s2_3 = adler32_hsum256(vs2_3);
++        MOD(s1_0); MOD(s2_0);
++        MOD(s1_1); MOD(s2_1);
++        MOD(s1_2); MOD(s2_2);
++        MOD(s1_3); MOD(s2_3);
++        off += k;
++    }
++
++    {
++        uLong a0 = (uLong)s1_0 | ((uLong)s2_0 << 16);
++        uLong a1 = (uLong)s1_1 | ((uLong)s2_1 << 16);
++        uLong a2 = (uLong)s1_2 | ((uLong)s2_2 << 16);
++        uLong a3 = (uLong)s1_3 | ((uLong)s2_3 << 16);
++        uLong a  = adler32_combine_(a0, a1, (z_off64_t)n);
++        a = adler32_combine_(a, a2, (z_off64_t)n);
++        a = adler32_combine_(a, a3, (z_off64_t)n);
++        *s1p = (uint32_t)(a & 0xffff);
++        *s2p = (uint32_t)((a >> 16) & 0xffff);
++    }
++}
++#endif /* __AVX2__ */
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
++#ifndef __AVX2__
+     unsigned n;
++#endif
+ 
+     /* split Adler-32 into component sums */
+     sum2 = (adler >> 16) & 0xffff;
+@@ -82,7 +391,7 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+         return 1L;
+ 
+     /* in case short lengths are provided, keep it somewhat fast */
+-    if (len < 16) {
++    if (len < 32) {
+         while (len--) {
+             adler += *buf++;
+             sum2 += adler;
+@@ -93,6 +402,50 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+         return adler | (sum2 << 16);
+     }
+ 
++#ifdef __AVX2__
++    {
++        uint32_t s1 = (uint32_t)adler;
++        uint32_t s2 = (uint32_t)sum2;
++
++        /* Align to 32 bytes so the 4-way kernel's loads do not split cache lines. */
++        {
++            unsigned mis = (unsigned)((size_t)buf & 31);
++            if (mis) {
++                unsigned a = 32 - mis;
++                if (a > (unsigned)len)
++                    a = (unsigned)len;
++                while (a--) {
++                    s1 += *buf++;
++                    s2 += s1;
++                    len--;
++                }
++                MOD(s1);
++                MOD(s2);
++            }
++        }
++
++        while (len >= ADLER_SPLIT_MIN) {
++            size_t tile = (size_t)len;
++            size_t blk;
++            /* Cap the quarter-split so each stream stays on one NUMA
++               domain / a modest number of DRAM pages, but keep it large
++               enough that hardware prefetchers see long sequential runs
++               (the STREAM-like 4-array pattern). */
++            if (tile > ADLER_TILE)
++                tile = ADLER_TILE;
++            blk = (tile / ADLER_STREAMS) & ~(size_t)63;
++            if (blk < 256)
++                break;
++            adler32_avx2_4way(&s1, &s2, buf, blk);
++            buf += ADLER_STREAMS * blk;
++            len -= ADLER_STREAMS * blk;
++        }
++        if (len) {
++            adler32_avx2(&s1, &s2, buf, (size_t)len);
++        }
++        return (uLong)s1 | ((uLong)s2 << 16);
++    }
++#else
+     /* do length NMAX blocks -- requires just one modulo operation */
+     while (len >= NMAX) {
+         len -= NMAX;
+@@ -122,6 +475,7 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+ 
+     /* return recombined sums */
+     return adler | (sum2 << 16);
++#endif
+ }
+ 
+ /* ========================================================================= */

@@ -1,0 +1,253 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..b498603 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -32,6 +32,8 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.MappedByteBuffer;
++import java.nio.channels.FileChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -44,6 +46,7 @@
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -201,6 +204,28 @@ public class FileUtils {
+      */
+     public static final File[] EMPTY_FILE_ARRAY = {};
+ 
++    /**
++     * Size, in bytes, of the chunks used when comparing file contents through streams. Files no
++     * larger than this are read into a single pair of buffers sized exactly to the file; larger
++     * files are compared in chunks of this size so that the buffers stay cache-friendly.
++     */
++    private static final int CONTENT_EQUALS_CHUNK_SIZE = 64 * 1024;
++
++    /**
++     * Minimum file size, in bytes, for which the contents are compared through memory-mapped
++     * buffers. Mapping avoids copying file data into a user-space buffer, which is a considerable
++     * win for large files. Smaller files are compared through streams to avoid the (per-file)
++     * cost of creating a mapping.
++     */
++    private static final int CONTENT_EQUALS_MMAP_MIN_SIZE = 64 * 1024;
++
++    /**
++     * Maximum size, in bytes, of a single mapped region. {@link MappedByteBuffer} is indexed by an
++     * {@code int}, so a region must fit in {@link Integer#MAX_VALUE}; larger files are compared in
++     * successive regions.
++     */
++    private static final long MAX_MAPPED_REGION = 1L << 30;
++
+     /**
+      * Returns a human-readable version of the file size, where the input represents a specific number of bytes.
+      * <p>
+@@ -384,7 +409,8 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+         requireFile(file1, "file1");
+         requireFile(file2, "file2");
+ 
+-        if (file1.length() != file2.length()) {
++        final long length = file1.length();
++        if (length != file2.length()) {
+             // lengths differ, cannot be equal
+             return false;
+         }
+@@ -394,8 +420,62 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return true;
+         }
+ 
++        if (length == 0) {
++            // two empty files are equal
++            return true;
++        }
++
++        // For larger files, compare memory-mapped regions directly. Mapping avoids copying the file
++        // data into a user-space buffer, and MappedByteBuffer.equals performs a vectorized compare;
++        // this is substantially faster than reading and comparing byte arrays. If mapping is not
++        // supported for a given file system, fall back to the stream comparison below.
++        if (length >= CONTENT_EQUALS_MMAP_MIN_SIZE) {
++            try {
++                return contentEqualsMapped(file1, file2);
++            } catch (final IOException e) {
++                // Mapping unavailable: fall through to the stream-based comparison.
++            }
++        }
++
++        // We already know both files have the same length: size the comparison buffers to the file
++        // itself for small inputs (so there is no oversized allocation and a single comparison), or
++        // to a cache-friendly chunk size for larger inputs. IOUtils.contentEquals then performs a
++        // vectorized, chunk-by-chunk comparison of the two streams.
++        final int bufferSize = (int) Math.min(length, CONTENT_EQUALS_CHUNK_SIZE);
+         try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
++            return IOUtils.contentEquals(input1, input2, bufferSize);
++        }
++    }
++
++    /**
++     * Compares two files by mapping their contents read-only and comparing the mapped regions.
++     * The caller has already verified that both are regular files of equal, non-zero length.
++     *
++     * @param file1 the first file.
++     * @param file2 the second file.
++     * @return true if the contents are equal, false otherwise.
++     * @throws IOException if the channels cannot be opened or a region cannot be mapped; the caller
++     *         treats this as "mapping unsupported" and falls back to a stream-based comparison.
++     */
++    private static boolean contentEqualsMapped(final File file1, final File file2) throws IOException {
++        try (FileChannel channel1 = FileChannel.open(file1.toPath(), StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(file2.toPath(), StandardOpenOption.READ)) {
++            long remaining = channel1.size();
++            if (remaining != channel2.size()) {
++                return false;
++            }
++            long position = 0;
++            while (remaining > 0) {
++                final long region = Math.min(remaining, MAX_MAPPED_REGION);
++                final MappedByteBuffer buffer1 = channel1.map(FileChannel.MapMode.READ_ONLY, position, region);
++                final MappedByteBuffer buffer2 = channel2.map(FileChannel.MapMode.READ_ONLY, position, region);
++                if (!buffer1.equals(buffer2)) {
++                    return false;
++                }
++                position += region;
++                remaining -= region;
++            }
++            return true;
+         }
+     }
+ 
+diff --git a/src/main/java/org/apache/commons/io/IOUtils.java b/src/main/java/org/apache/commons/io/IOUtils.java
+index 8c8a915..25da492 100644
+--- a/src/main/java/org/apache/commons/io/IOUtils.java
++++ b/src/main/java/org/apache/commons/io/IOUtils.java
+@@ -900,48 +900,95 @@ public static long consume(final Reader input) throws IOException {
+     public static boolean contentEquals(final InputStream input1, final InputStream input2) throws IOException {
+         // Before making any changes, please test with
+         // org.apache.commons.io.jmh.IOUtilsContentEqualsInputStreamsBenchmark
++        return contentEquals(input1, input2, DEFAULT_BUFFER_SIZE);
++    }
++
++    /**
++     * Compares the contents of two Streams to determine if they are equal or not, reading both
++     * streams in chunks of {@code bufferSize} bytes and comparing whole chunks at once.
++     * <p>
++     * Comparing complete byte arrays with {@link Arrays#equals(byte[], byte[])} lets the JVM use a
++     * vectorized comparison instead of a byte-by-byte loop, which is considerably faster for large
++     * inputs. Both streams are read with the same chunk size, so streams of different lengths are
++     * detected as soon as one produces fewer bytes than the other. Short reads are handled by
++     * filling each chunk as far as possible before comparing it.
++     * </p>
++     *
++     * @param input1 the first stream.
++     * @param input2 the second stream.
++     * @param bufferSize the number of bytes to read and compare at a time; values below 1 are
++     *        treated as 1 so that the comparison always makes progress.
++     * @return true if the content of the streams is equal, false otherwise.
++     * @throws IOException if an I/O error occurs.
++     */
++    static boolean contentEquals(final InputStream input1, final InputStream input2, final int bufferSize) throws IOException {
+         if (input1 == input2) {
+             return true;
+         }
+         if (input1 == null || input2 == null) {
+             return false;
+         }
+-
+-        // reuse one
+-        final byte[] array1 = getScratchByteArray();
+-        // allocate another
+-        final byte[] array2 = byteArray();
+-        int pos1;
+-        int pos2;
+-        int count1;
+-        int count2;
++        // A zero-sized buffer could never make progress; clamp so any caller compares correctly.
++        final int chunkSize = Math.max(1, bufferSize);
++        // Two buffers of equal length; full chunks are compared with a vectorized Arrays.equals.
++        final byte[] array1 = new byte[chunkSize];
++        final byte[] array2 = new byte[chunkSize];
+         while (true) {
+-            pos1 = 0;
+-            pos2 = 0;
+-            for (int index = 0; index < DEFAULT_BUFFER_SIZE; index++) {
+-                if (pos1 == index) {
+-                    do {
+-                        count1 = input1.read(array1, pos1, DEFAULT_BUFFER_SIZE - pos1);
+-                    } while (count1 == 0);
+-                    if (count1 == EOF) {
+-                        return pos2 == index && input2.read() == EOF;
+-                    }
+-                    pos1 += count1;
++            final int count1 = readChunk(input1, array1);
++            final int count2 = readChunk(input2, array2);
++            if (count1 != count2) {
++                // One stream ended (or produced fewer bytes) before the other.
++                return false;
++            }
++            if (count1 == 0) {
++                // Both streams reached EOF at the same point.
++                return true;
++            }
++            if (count1 == chunkSize) {
++                if (!Arrays.equals(array1, array2)) {
++                    return false;
+                 }
+-                if (pos2 == index) {
+-                    do {
+-                        count2 = input2.read(array2, pos2, DEFAULT_BUFFER_SIZE - pos2);
+-                    } while (count2 == 0);
+-                    if (count2 == EOF) {
+-                        return pos1 == index && input1.read() == EOF;
++            } else {
++                // A partial chunk means both streams reached EOF; compare only the bytes read.
++                for (int i = 0; i < count1; i++) {
++                    if (array1[i] != array2[i]) {
++                        return false;
+                     }
+-                    pos2 += count2;
+                 }
+-                if (array1[index] != array2[index]) {
+-                    return false;
++                return true;
++            }
++        }
++    }
++
++    /**
++     * Fills {@code buffer} from {@code input}, returning the number of bytes actually read (0 if
++     * the stream was already at EOF). Short reads are retried so that a full chunk is compared
++     * whenever possible.
++     *
++     * @param input the stream to read from.
++     * @param buffer the destination buffer.
++     * @return the number of bytes read, from 0 up to {@code buffer.length}.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static int readChunk(final InputStream input, final byte[] buffer) throws IOException {
++        int total = 0;
++        while (total < buffer.length) {
++            final int count = input.read(buffer, total, buffer.length - total);
++            if (count == EOF) {
++                break;
++            }
++            if (count == 0) {
++                // Guard against streams that make no progress on a bulk read.
++                final int next = input.read();
++                if (next == EOF) {
++                    break;
+                 }
++                buffer[total++] = (byte) next;
++            } else {
++                total += count;
+             }
+         }
++        return total;
+     }
+ 
+     // TODO Consider making public

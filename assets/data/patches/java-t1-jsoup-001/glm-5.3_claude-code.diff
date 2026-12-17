@@ -1,0 +1,562 @@
+diff --git a/src/main/java/org/jsoup/internal/StringUtil.java b/src/main/java/org/jsoup/internal/StringUtil.java
+index cb2ebec..746d40c 100644
+--- a/src/main/java/org/jsoup/internal/StringUtil.java
++++ b/src/main/java/org/jsoup/internal/StringUtil.java
+@@ -153,9 +153,11 @@ public final class StringUtil {
+         if (string == null || string.length() == 0)
+             return true;
+ 
+-        int l = string.length();
++        // per-char (vs codePointAt) as the whitespace codepoints are all in the BMP, so surrogates (and any other
++        // supplementary char) are correctly treated as non-blank, and this is a hot path for serialization
++        final int l = string.length();
+         for (int i = 0; i < l; i++) {
+-            if (!StringUtil.isWhitespace(string.codePointAt(i)))
++            if (!StringUtil.isWhitespace(string.charAt(i)))
+                 return false;
+         }
+         return true;
+@@ -338,6 +340,10 @@ public final class StringUtil {
+     }
+ 
+     private static final ThreadLocal<Stack<StringBuilder>> threadLocalBuilders = ThreadLocal.withInitial(Stack::new);
++    // holds one builder that grew beyond MaxCachedBuilderSize (e.g. when serializing a large document), so that
++    // repeat serializations don't need to regrow a builder from scratch each time. Just one is retained, to bound
++    // the retained memory.
++    private static final ThreadLocal<@Nullable StringBuilder> threadLocalBigBuilder = new ThreadLocal<>();
+ 
+     /**
+      * Maintains cached StringBuilders in a flyweight pattern, to minimize new StringBuilder GCs. The StringBuilder is
+@@ -347,6 +353,12 @@ public final class StringUtil {
+      * @return an empty StringBuilder
+      */
+     public static StringBuilder borrowBuilder() {
++        StringBuilder big = threadLocalBigBuilder.get();
++        if (big != null) { // prefer the big builder, so it doesn't need to regrow if the next job is large too
++            threadLocalBigBuilder.set(null);
++            big.setLength(0);
++            return big;
++        }
+         Stack<StringBuilder> builders = threadLocalBuilders.get();
+         return builders.empty() ?
+             new StringBuilder(MaxCachedBuilderSize) :
+@@ -363,12 +375,17 @@ public final class StringUtil {
+         Validate.notNull(sb);
+         String string = sb.toString();
+ 
+-        if (sb.length() > MaxCachedBuilderSize)
+-            sb = new StringBuilder(MaxCachedBuilderSize); // make sure it hasn't grown too big
+-        else
+-            sb.delete(0, sb.length()); // make sure it's emptied on release
+-
+-        Stack<StringBuilder> builders = threadLocalBuilders.get();
++        Stack<StringBuilder> builders;
++        if (sb.capacity() > MaxCachedBuilderSize) {
++            if (sb.capacity() <= MaxBigCachedBuilderSize) {
++                sb.setLength(0); // keep the grown capacity, ready for the next large job
++                threadLocalBigBuilder.set(sb); // replaces any prior (at most one is retained)
++                return string;
++            }
++            sb = new StringBuilder(MaxCachedBuilderSize); // too big to want to retain
++        } else
++            sb.setLength(0); // make sure it's emptied on release
++        builders = threadLocalBuilders.get();
+         builders.push(sb);
+ 
+         while (builders.size() > MaxIdleBuilders) {
+@@ -395,5 +412,7 @@ public final class StringUtil {
+     }
+ 
+     private static final int MaxCachedBuilderSize = 8 * 1024;
++    // one big builder is retained per thread (see borrowBuilder), so bounded to keep the retained memory modest
++    private static final int MaxBigCachedBuilderSize = 4 * 1024 * 1024;
+     private static final int MaxIdleBuilders = 8;
+ }
+diff --git a/src/main/java/org/jsoup/nodes/Attribute.java b/src/main/java/org/jsoup/nodes/Attribute.java
+index 3451b23..ffa0238 100644
+--- a/src/main/java/org/jsoup/nodes/Attribute.java
++++ b/src/main/java/org/jsoup/nodes/Attribute.java
+@@ -186,15 +186,88 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+      * @return the original key if it's valid; a key with invalid characters replaced with "_" otherwise; or null if a valid key could not be created.
+      */
+     @Nullable public static String getValidKey(String key, Syntax syntax) {
+-        if (syntax == Syntax.xml && !xmlKeyValid.matcher(key).matches()) {
+-            key = xmlKeyReplace.matcher(key).replaceAll("_");
+-            return xmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++        if (isValidKey(key, syntax))
++            return key;
++        if (key.isEmpty())
++            return null; // no characters to coerce from
++        // replaced with the (slower) regex coercion, as that's uncommon
++        key = (syntax == Syntax.xml ? xmlKeyReplace : htmlKeyReplace).matcher(key).replaceAll("_");
++        return isValidKey(key, syntax) ? key : null; // null if could not be coerced
++    }
++
++    /**
++     * Writes an attribute key and value directly to a StringBuilder, skipping the Appendable dispatch (a
++     * micro-optimization on the serialization hot path). The key must have been validated for HTML syntax.
++     */
++    static void htmlNoValidateSb(String key, @Nullable Object val, StringBuilder accum, Document.OutputSettings out) throws IOException {
++        // structured like this so that Attributes can check we can write first, so it can add whitespace correctly
++        accum.append(key);
++        final String value = val == null ? null : (String) val;
++        if (shouldCollapseAttributeHtml(key, value))
++            return; // html syntax, boolean attr (or value "" or equals the key) - written as just the key
++        accum.append("=\"");
++        Entities.escape(accum, value == null ? "" : value, out, Entities.ForAttribute); // preserves whitespace
++        accum.append('"');
++    }
++
++    /**
++     * Tests if the key is valid for the given syntax, without any regex allocation (as this is on the serialization
++     * hot path). Mirrors the {@link #xmlKeyValid} and {@link #htmlKeyValid} patterns.
++     */
++    static boolean isValidKey(String key, Syntax syntax) {
++        final int len = key.length();
++        if (len == 0) return false;
++        if (syntax == Syntax.xml) {
++            if (!isXmlNameStart(key.charAt(0))) return false;
++            for (int i = 1; i < len; i++) {
++                if (!isXmlNameChar(key.charAt(i))) return false;
++            }
++        } else {
++            for (int i = 0; i < len; i++) {
++                if (!isHtmlKeyChar(key.charAt(i))) return false;
++            }
+         }
+-        else if (syntax == Syntax.html && !htmlKeyValid.matcher(key).matches()) {
+-            key = htmlKeyReplace.matcher(key).replaceAll("_");
+-            return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
++        return true;
++    }
++
++    /**
++     Tests if the key is valid for HTML syntax, without any regex allocation (as this is on the serialization hot path).
++     Mirrors the {@link #htmlKeyValid} pattern.
++     */
++    static boolean isValidHtmlKey(String key) {
++        final int len = key.length();
++        for (int i = 0; i < len; i++) {
++            final char c = key.charAt(i);
++            // the invalid HTML key chars are all < 0x100 (controls, C1, space, quote, apostrophe, slash, equals);
++            // anything above that is valid, and the rest are precomputed in the table
++            if (c < 0x100 && !HtmlKeyCharTable[c]) return false;
+         }
+-        return key;
++        return len > 0;
++    }
++
++    // the HTML key char test for chars < 0x100, precomputed (as this is a hot path and the range checks are many)
++    private static final boolean[] HtmlKeyCharTable = buildHtmlKeyCharTable();
++
++    private static boolean[] buildHtmlKeyCharTable() {
++        final boolean[] table = new boolean[0x100];
++        for (int c = 0; c < 0x100; c++)
++            table[c] = isHtmlKeyChar((char) c);
++        return table;
++    }
++
++    // [a-zA-Z_:]
++    private static boolean isXmlNameStart(char c) {
++        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':';
++    }
++
++    // [-a-zA-Z0-9_:.]
++    private static boolean isXmlNameChar(char c) {
++        return isXmlNameStart(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
++    }
++
++    // anything but control chars, C1 controls, space, quote, apostrophe, slash, equals
++    private static boolean isHtmlKeyChar(char c) {
++        return !(c <= 0x1f || (c >= 0x7f && c <= 0x9f) || c == ' ' || c == '"' || c == '\'' || c == '/' || c == '=');
+     }
+ 
+     /**
+@@ -237,16 +310,26 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+ 
+     // collapse unknown foo=null, known checked=null, checked="", checked=checked; write out others
+     protected static boolean shouldCollapseAttribute(final String key, @Nullable final String val, final Document.OutputSettings out) {
+-        return (
+-            out.syntax() == Syntax.html &&
+-                (val == null || (val.isEmpty() || val.equalsIgnoreCase(key)) && Attribute.isBooleanAttribute(key)));
++        return out.syntax() == Syntax.html && shouldCollapseAttributeHtml(key, val);
++    }
++
++    // as above, for the already-known-html-syntax fast path in htmlNoValidateSb
++    static boolean shouldCollapseAttributeHtml(final String key, @Nullable final String val) {
++        return val == null || ((val.isEmpty() || val.equalsIgnoreCase(key)) && isBooleanAttribute(key));
+     }
+ 
+     /**
+      * Checks if this attribute name is defined as a boolean attribute in HTML5
+      */
+-    public static boolean isBooleanAttribute(final String key) {
+-        return Arrays.binarySearch(booleanAttributes, Normalizer.lowerCase(key)) >= 0;
++    public static boolean isBooleanAttribute(final @Nullable String key) {
++        if (key == null)
++            return false;
++        // check the key as-is first (keys are normalized to lowercase when parsed from HTML), so the common case
++        // doesn't allocate a lowercased copy
++        if (Arrays.binarySearch(booleanAttributes, key) >= 0)
++            return true;
++        final String lowerCase = Normalizer.lowerCase(key);
++        return lowerCase != key && Arrays.binarySearch(booleanAttributes, lowerCase) >= 0;
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/jsoup/nodes/Attributes.java b/src/main/java/org/jsoup/nodes/Attributes.java
+index 0de6a9b..f451bdd 100644
+--- a/src/main/java/org/jsoup/nodes/Attributes.java
++++ b/src/main/java/org/jsoup/nodes/Attributes.java
+@@ -467,12 +467,26 @@ public class Attributes implements Iterable<Attribute>, Cloneable {
+ 
+     final void html(final Appendable accum, final Document.OutputSettings out) throws IOException {
+         final int sz = size;
+-        for (int i = 0; i < sz; i++) {
+-            if (isInternalKey(keys[i]))
+-                continue;
+-            final String key = Attribute.getValidKey(keys[i], out.syntax());
+-            if (key != null)
+-                Attribute.htmlNoValidate(key, (String) vals[i], accum.append(' '), out);
++        if (accum instanceof StringBuilder && out.syntax() == Document.OutputSettings.Syntax.html) {
++            // fast path: direct writes into a StringBuilder, skipping the Appendable dispatch
++            final StringBuilder sb = (StringBuilder) accum;
++            for (int i = 0; i < sz; i++) {
++                final String key = keys[i];
++                if (isInternalKey(key))
++                    continue;
++                if (!Attribute.isValidHtmlKey(key))
++                    Attribute.html(key, (String) vals[i], sb.append(' '), out); // coerces the key (slow path)
++                else
++                    Attribute.htmlNoValidateSb(key, vals[i], sb.append(' '), out);
++            }
++        } else {
++            for (int i = 0; i < sz; i++) {
++                if (isInternalKey(keys[i]))
++                    continue;
++                final String key = Attribute.getValidKey(keys[i], out.syntax());
++                if (key != null)
++                    Attribute.htmlNoValidate(key, (String) vals[i], accum.append(' '), out);
++            }
+         }
+     }
+ 
+diff --git a/src/main/java/org/jsoup/nodes/Document.java b/src/main/java/org/jsoup/nodes/Document.java
+index a9a12f0..0e82dff 100644
+--- a/src/main/java/org/jsoup/nodes/Document.java
++++ b/src/main/java/org/jsoup/nodes/Document.java
+@@ -399,7 +399,7 @@ public class Document extends Element {
+         private Entities.EscapeMode escapeMode = Entities.EscapeMode.base;
+         private Charset charset;
+         Entities.CoreCharset coreCharset; // fast encoders for ascii and utf8
+-        private final ThreadLocal<CharsetEncoder> encoderThreadLocal = new ThreadLocal<>(); // initialized by start of OuterHtmlVisitor
++        private final ThreadLocal<CharsetEncoder> encoderThreadLocal = new ThreadLocal<>(); // initialized lazily by Entities.escape
+ 
+         private boolean prettyPrint = true;
+         private boolean outline = false;
+@@ -468,7 +468,8 @@ public class Document extends Element {
+         }
+ 
+         CharsetEncoder prepareEncoder() {
+-            // created at start of OuterHtmlVisitor so each pass has own encoder, so OutputSettings can be shared among threads
++            // created lazily (in Entities.escape, only when the charset requires it) so each pass has own encoder, so
++            // OutputSettings can be shared among threads
+             CharsetEncoder encoder = charset.newEncoder();
+             encoderThreadLocal.set(encoder);
+             return encoder;
+diff --git a/src/main/java/org/jsoup/nodes/Element.java b/src/main/java/org/jsoup/nodes/Element.java
+index d923bb1..c7d11d9 100644
+--- a/src/main/java/org/jsoup/nodes/Element.java
++++ b/src/main/java/org/jsoup/nodes/Element.java
+@@ -151,6 +151,11 @@ public class Element extends Node {
+         return childNodes.size();
+     }
+ 
++    @Override
++    List<Node> childNodesForRead() {
++        return childNodes; // direct field access, so an empty element doesn't allocate the list
++    }
++
+     @Override
+     public String nodeName() {
+         return tag.getName();
+@@ -1806,8 +1811,12 @@ public class Element extends Node {
+     @Override
+     public <T extends Appendable> T html(T appendable) {
+         final int size = childNodes.size();
++        if (size == 0)
++            return appendable;
++        // serialize each child subtree directly (no per-node visitor allocation)
++        final Document.OutputSettings out = NodeUtils.outputSettings(this);
+         for (int i = 0; i < size; i++)
+-            childNodes.get(i).outerHtml(appendable);
++            Node.serialize(appendable, childNodes.get(i), out);
+ 
+         return appendable;
+     }
+diff --git a/src/main/java/org/jsoup/nodes/Entities.java b/src/main/java/org/jsoup/nodes/Entities.java
+index 36720ab..dc348fd 100644
+--- a/src/main/java/org/jsoup/nodes/Entities.java
++++ b/src/main/java/org/jsoup/nodes/Entities.java
+@@ -169,31 +169,125 @@ public class Entities {
+     }
+     private static @Nullable OutputSettings DefaultOutput; // lazy-init, to break circular dependency with OutputSettings
+ 
++    /**
++     * A bitmask of the ASCII chars (all &lt; 64) that require per-char handling in {@link #escape}; every other char can
++     * be copied to the output in bulk runs. Indexed by {@code (options << 2) | (xhtml escape mode ? 2 : 0) | (xml
++     * syntax ? 1 : 0)}, so precomputable for every combination.
++     */
++    private static final long[] AttentionMasks = buildAttentionMasks();
++
++    private static long[] buildAttentionMasks() {
++        final long[] masks = new long[32 * 4];
++        for (int options = 0; options < 32; options++) {
++            for (int flags = 0; flags < 4; flags++) {
++                long attention = 0;
++                for (int c = 0; c < 0x20; c++) // escaped ascii control <x20 (other than tab, line-feed, carriage return)
++                    if (c != 0x9 && c != 0xA && c != 0xD) attention |= 1L << c;
++                attention |= 1L << '&';
++                // escape when in character data or when in a xml attribute val or XML syntax; not needed in html attr val
++                if ((options & ForText) != 0 || (flags & 2) != 0 || (flags & 1) != 0) attention |= 1L << '<';
++                if ((options & ForText) != 0) attention |= 1L << '>';
++                if ((options & ForAttribute) != 0) attention |= 1L << '"';
++                // special case for the Entities.escape(string) method when we are maximally escaping
++                if ((options & (ForText | ForAttribute)) == (ForText | ForAttribute)) attention |= 1L << '\'';
++                if ((options & Normalise) != 0) // whitespace is normalized, so can't be copied in bulk
++                    attention |= (1L << ' ') | (1L << 0x9) | (1L << 0xA) | (1L << 0xC) | (1L << 0xD);
++                masks[(options << 2) | flags] = attention;
++            }
++        }
++        return masks;
++    }
++
+     static void escape(Appendable accum, String string, OutputSettings out, int options) throws IOException {
+         final EscapeMode escapeMode = out.escapeMode();
+-        final CharsetEncoder encoder = out.encoder();
+         final CoreCharset coreCharset = out.coreCharset; // init in out.prepareEncoder()
++        // the encoder is only consulted when the charset is neither ASCII nor UTF (see canEncode), so only fetch it then
++        final CharsetEncoder encoder = coreCharset == CoreCharset.fallback ? out.encoder() : null;
+         final int length = string.length();
++        final boolean normalise = (options & Normalise) != 0;
++        final long attention = AttentionMasks[(options << 2)
++            | (escapeMode == EscapeMode.xhtml ? 2 : 0)
++            | (out.syntax() == Syntax.xml ? 1 : 0)];
+ 
+-        int codePoint;
+         boolean lastWasWhite = false;
+         boolean reachedNonWhite = false;
+         boolean skipped = false;
+-        for (int offset = 0; offset < length; offset += Character.charCount(codePoint)) {
+-            codePoint = string.codePointAt(offset);
+-
+-            if ((options & Normalise) != 0) {
+-                if (StringUtil.isWhitespace(codePoint)) {
+-                    if ((options & TrimLeading) != 0 && !reachedNonWhite) continue;
+-                    if (lastWasWhite) continue;
+-                    if ((options & TrimTrailing) != 0) {
+-                        skipped = true;
+-                        continue;
++        // when the accum is a StringBuilder (the common case for html()), runs can be appended without the
++        // Appendable dispatch
++        final StringBuilder sb = accum instanceof StringBuilder ? (StringBuilder) accum : null;
++        int runStart = 0; // the start of the current run of chars that can be copied as-is
++        int offset = 0;
++        while (offset < length) {
++            // when normalising, a single space between two run chars is emitted as-is, so can be merged into the run
++            // (multiple spaces collapse to one, so a run can't cross those)
++            final boolean mergeSpace = normalise && !lastWasWhite && !skipped
++                && ((options & TrimLeading) == 0 || reachedNonWhite);
++            // consume a run of chars that can be copied straight to the output
++            while (offset < length) {
++                final char c = string.charAt(offset);
++                if (c < 0x80) {
++                    if (c < 64 && (attention & (1L << c)) != 0) {
++                        if (mergeSpace && c == ' ' && offset + 1 < length && isRunChar(string.charAt(offset + 1), attention, coreCharset)) {
++                            offset += 2; // the space and the following char are both copied as-is
++                            continue;
++                        }
++                        break;
+                     }
+-                    accum.append(' ');
+-                    lastWasWhite = true;
++                } else if (coreCharset == CoreCharset.utf && c != 0xA0) {
++                    if (c < 0xD800 || c > 0xDFFF) {
++                        // in utf, any other char can be encoded, so can be copied in bulk
++                    } else if (c < 0xDC00 && offset + 1 < length) {
++                        // a complete surrogate pair is encodable (and so copyable) when the codepoint's low 16 bits
++                        // aren't a surrogate value - mirroring canEncode, which is passed the codepoint's low char
++                        final char lo = string.charAt(offset + 1);
++                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
++                            final int codePoint = ((c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
++                            if ((codePoint & 0xFFFF) < 0xD800) {
++                                offset += 2;
++                                continue;
++                            }
++                        }
++                    }
++                    break; // &nbsp;, unpaired or special surrogate - handled per-char
++                } else break; // per-char, as whether it can be encoded depends on the charset
++                offset++;
++            }
++            if (offset > runStart) {
++                if (normalise && skipped) {
++                    accum.append(' '); // wasn't the end, so need to place a normalized space
++                    skipped = false;
++                }
++                if (sb != null)
++                    sb.append(string, runStart, offset);
++                else
++                    accum.append(string, runStart, offset);
++                if (normalise) {
++                    lastWasWhite = false;
++                    reachedNonWhite = true;
++                }
++            }
++            if (offset == length) break;
++
++            final int codePoint = string.codePointAt(offset);
++            final int charCount = Character.charCount(codePoint);
++            if (normalise && StringUtil.isWhitespace(codePoint)) {
++                if ((options & TrimLeading) != 0 && !reachedNonWhite) {
++                    runStart = offset += charCount;
+                     continue;
+-                } else {
++                }
++                if (lastWasWhite) {
++                    runStart = offset += charCount;
++                    continue;
++                }
++                if ((options & TrimTrailing) != 0) {
++                    skipped = true;
++                    runStart = offset += charCount;
++                    continue;
++                }
++                accum.append(' ');
++                lastWasWhite = true;
++            } else {
++                if (normalise) {
+                     lastWasWhite = false;
+                     reachedNonWhite = true;
+                     if (skipped) {
+@@ -201,8 +295,10 @@ public class Entities {
+                         skipped = false;
+                     }
+                 }
++                appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
+             }
+-            appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
++            offset += charCount;
++            runStart = offset;
+         }
+     }
+ 
+@@ -254,6 +350,13 @@ public class Entities {
+         }
+     }
+ 
++    // can this char be copied to the output as part of a bulk run?
++    private static boolean isRunChar(char c, long attention, CoreCharset coreCharset) {
++        if (c < 0x80)
++            return !(c < 64 && (attention & (1L << c)) != 0);
++        return coreCharset == CoreCharset.utf && c != 0xA0 && (c < 0xD800 || c > 0xDFFF);
++    }
++
+     private static void appendNbsp(Appendable accum, EscapeMode escapeMode) throws IOException {
+         if (escapeMode != EscapeMode.xhtml) accum.append("&nbsp;");
+         else accum.append("&#xa0;");
+diff --git a/src/main/java/org/jsoup/nodes/Node.java b/src/main/java/org/jsoup/nodes/Node.java
+index b167286..a1e9dc2 100644
+--- a/src/main/java/org/jsoup/nodes/Node.java
++++ b/src/main/java/org/jsoup/nodes/Node.java
+@@ -766,7 +766,55 @@ public abstract class Node implements Cloneable {
+     }
+ 
+     protected void outerHtml(Appendable accum) {
+-        NodeTraversor.traverse(new OuterHtmlVisitor(accum, NodeUtils.outputSettings(this)), this);
++        serialize(accum, this, NodeUtils.outputSettings(this));
++    }
++
++    /**
++     Serializes the root node and its descendants to the accumulator, without the structural-change support of
++     {@link NodeTraversor#traverse} (which serialization doesn't need, as it never modifies the tree). Mirrors the
++     traversal order and depths of the traversor, so the output is unchanged.
++     */
++    static void serialize(Appendable accum, Node root, Document.OutputSettings out) {
++        try {
++            Node node = root;
++            int depth = 0;
++            while (true) {
++                node.outerHtmlHead(accum, depth, out);
++                final List<Node> children = node.childNodesForRead();
++                final int childCount = children.size();
++                if (childCount > 0) { // descend
++                    node = children.get(0);
++                    depth++;
++                    continue;
++                }
++                Node parent = node.parentNode;
++                while (node.siblingIndex + 1 >= parentChildCount(parent) && depth > 0) { // no more siblings, ascend
++                    if (!node.nodeName().equals("#text")) node.outerHtmlTail(accum, depth, out); // saves a void hit
++                    node = parent;
++                    parent = node.parentNode;
++                    depth--;
++                }
++                if (!node.nodeName().equals("#text")) node.outerHtmlTail(accum, depth, out);
++                if (node == root)
++                    break;
++                node = parent.childNodesForRead().get(node.siblingIndex + 1);
++            }
++        } catch (IOException exception) {
++            throw new SerializationException(exception);
++        }
++    }
++
++    // the child count of the supplied parent, or MAX_VALUE if there's no parent (as a sibling will never exist then)
++    private static int parentChildCount(@Nullable Node parent) {
++        return parent != null ? parent.childNodesForRead().size() : Integer.MAX_VALUE;
++    }
++
++    /**
++     The child list of this node, for read-only access (serialization). Unlike {@link #ensureChildNodes()}, does not
++     create the list if it doesn't exist yet.
++     */
++    List<Node> childNodesForRead() {
++        return ensureChildNodes(); // subclasses with a lazily-created list override to avoid the allocation
+     }
+ 
+     /**
+@@ -934,33 +982,4 @@ public abstract class Node implements Cloneable {
+ 
+         return clone;
+     }
+-
+-    private static class OuterHtmlVisitor implements NodeVisitor {
+-        private final Appendable accum;
+-        private final Document.OutputSettings out;
+-
+-        OuterHtmlVisitor(Appendable accum, Document.OutputSettings out) {
+-            this.accum = accum;
+-            this.out = out;
+-            out.prepareEncoder();
+-        }
+-
+-        public void head(Node node, int depth) {
+-            try {
+-				node.outerHtmlHead(accum, depth, out);
+-			} catch (IOException exception) {
+-				throw new SerializationException(exception);
+-			}
+-        }
+-
+-        public void tail(Node node, int depth) {
+-            if (!node.nodeName().equals("#text")) { // saves a void hit.
+-				try {
+-					node.outerHtmlTail(accum, depth, out);
+-				} catch (IOException exception) {
+-					throw new SerializationException(exception);
+-				}
+-            }
+-        }
+-    }
+ }

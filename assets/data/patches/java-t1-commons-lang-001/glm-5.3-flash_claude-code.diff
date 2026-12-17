@@ -1,0 +1,997 @@
+diff --git a/src/main/java/org/apache/commons/lang3/text/ExtendedMessageFormat.java b/src/main/java/org/apache/commons/lang3/text/ExtendedMessageFormat.java
+index 74425e4..53a0b32 100644
+--- a/src/main/java/org/apache/commons/lang3/text/ExtendedMessageFormat.java
++++ b/src/main/java/org/apache/commons/lang3/text/ExtendedMessageFormat.java
+@@ -16,11 +16,20 @@
+  */
+ package org.apache.commons.lang3.text;
+ 
++import java.lang.reflect.Field;
++import java.text.ChoiceFormat;
++import java.text.DateFormat;
++import java.text.DecimalFormat;
++import java.text.DecimalFormatSymbols;
+ import java.text.Format;
+ import java.text.MessageFormat;
++import java.text.NumberFormat;
+ import java.text.ParsePosition;
++import java.text.SimpleDateFormat;
+ import java.util.ArrayList;
+ import java.util.Collection;
++import java.util.HashMap;
++import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+@@ -84,6 +93,28 @@ public class ExtendedMessageFormat extends MessageFormat {
+     private static final char START_FE = '{';
+     private static final char QUOTE = '\'';
+ 
++    /**
++     * Format type keywords, mirroring the private JDK constant of the same name.
++     */
++    private static final String[] TYPE_KEYWORDS = {"", "number", "date", "time", "choice"};
++
++    /**
++     * Number format style keywords, mirroring the private JDK constant of the same name.
++     */
++    private static final String[] NUMBER_MODIFIER_KEYWORDS = {"", "currency", "percent", "integer"};
++
++    /**
++     * Date/time format style keywords, mirroring the private JDK constant of the same name.
++     */
++    private static final String[] DATE_TIME_MODIFIER_KEYWORDS = {"", "short", "medium", "long", "full"};
++
++    /**
++     * DateFormat style constants for the entries of {@link #DATE_TIME_MODIFIER_KEYWORDS},
++     * mirroring the private JDK constant of the same name.
++     */
++    private static final int[] DATE_TIME_MODIFIERS = {DateFormat.DEFAULT, DateFormat.SHORT,
++            DateFormat.MEDIUM, DateFormat.LONG, DateFormat.FULL};
++
+     /**
+      * To pattern string.
+      */
+@@ -94,6 +125,37 @@ public class ExtendedMessageFormat extends MessageFormat {
+      */
+     private final Map<String, ? extends FormatFactory> registry;
+ 
++    /**
++     * Cached reflection access to the private fields of {@link MessageFormat}, used by the
++     * fast applyPattern path to populate the receiver's state directly (see {@link #applyPatternViaFastPath}).
++     * Populated once per class; null if the JVM does not expose the fields (e.g. a different
++     * implementation), in which case the slow path is used for every pattern.
++     */
++    private static final Object REFLECTION_LOCK = new Object();
++    private static volatile boolean reflectionInitialized;
++    private static java.lang.reflect.Field fieldPattern;
++    private static java.lang.reflect.Field fieldFormats;
++    private static java.lang.reflect.Field fieldOffsets;
++    private static java.lang.reflect.Field fieldArgumentNumbers;
++    private static java.lang.reflect.Field fieldMaxOffset;
++    private static boolean reflectionAvailable;
++    /**
++     * {@code sun.misc.Unsafe} machinery used when the module system does not open
++     * {@code java.text} to this code; null when plain accessible-field access suffices.
++     * Referenced reflectively so the code compiles without {@code sun.misc} on the
++     * compile-time classpath.
++     */
++    private static Object unsafeInstance;
++    private static java.lang.reflect.Method unsafePutObject;
++    private static java.lang.reflect.Method unsafePutInt;
++
++    /**
++     * Cached canonical number formats per locale, used by the fast path to recognise the built-in
++     * number format styles exactly as {@link MessageFormat#toPattern()} does. Cached per locale so
++     * that only the first pattern per locale pays the canonical-instance creation cost.
++     */
++    private static final Map<Locale, Format[]> CANONICAL_NUMBER_FORMATS = new HashMap<>();
++
+     /**
+      * Create a new ExtendedMessageFormat for the default locale.
+      *
+@@ -152,7 +214,7 @@ public ExtendedMessageFormat(final String pattern, final Map<String, ? extends F
+      */
+     private StringBuilder appendQuotedString(final String pattern, final ParsePosition pos,
+             final StringBuilder appendTo) {
+-        assert pattern.toCharArray()[pos.getIndex()] == QUOTE :
++        assert pattern.charAt(pos.getIndex()) == QUOTE :
+             "Quoted string must start with quote character";
+ 
+         // handle quote character at the beginning of the string
+@@ -162,14 +224,13 @@ private StringBuilder appendQuotedString(final String pattern, final ParsePositi
+         next(pos);
+ 
+         final int start = pos.getIndex();
+-        final char[] c = pattern.toCharArray();
+-        for (int i = pos.getIndex(); i < pattern.length(); i++) {
+-            if (c[pos.getIndex()] == QUOTE) {
+-                next(pos);
+-                return appendTo == null ? null : appendTo.append(c, start,
+-                        pos.getIndex() - start);
++        final int length = pattern.length();
++        for (int i = start; i < length; i++) {
++            if (pattern.charAt(i) == QUOTE) {
++                pos.setIndex(i + 1);
++                return appendTo == null ? null : appendTo.append(pattern, start,
++                        i + 1);
+             }
+-            next(pos);
+         }
+         throw new IllegalArgumentException(
+                 "Unterminated quoted string at position " + start);
+@@ -187,30 +248,430 @@ public final void applyPattern(final String pattern) {
+             toPattern = super.toPattern();
+             return;
+         }
++        if (!applyPatternViaFastPath(pattern)) {
++            applyPatternViaSuper(pattern);
++        }
++    }    /**
++     * Apply the pattern by scanning it and populating the state of {@link MessageFormat}
++     * directly.
++     * <p>
++     * {@code super.applyPattern} is quadratic in the length of the pattern for
++     * literal-rich patterns because it converts the accumulated literal segment to a
++     * String for every format element it encounters. This path runs the equivalent of
++     * the whole pipeline in linear time and writes the resulting state into the private
++     * fields of the receiver. It proceeds in two stages, both faithful replicas of the
++     * originals:
++     * </p>
++     * <ol>
++     * <li>the original scan of this class, which strips custom format descriptions and
++     * resolves formats through the registry, producing the intermediate pattern that
++     * {@code super.applyPattern} would receive;</li>
++     * <li>a linear replica of {@code MessageFormat.applyPattern} over that intermediate
++     * pattern, which folds quoted literals, splits each element into its segments and
++     * creates the built-in formats exactly as the JDK does.</li>
++     * </ol>
++     * <p>
++     * {@code toPattern()} is likewise re-implemented so that its output is identical to
++     * {@link MessageFormat#toPattern()} on an identically-applied pattern.
++     * </p>
++     *
++     * @param pattern pattern to apply
++     * @return {@code true} if the fast path handled the pattern, {@code false} if the
++     *         caller must fall back to the original implementation (reflection
++     *         unavailable).
++     */
++    private boolean applyPatternViaFastPath(final String pattern) {
++        if (!ensureReflection()) {
++            return false;
++        }
++        final int length = pattern.length();
++
++        // ---- stage 1: the original scan producing the intermediate pattern ----
++        final StringBuilder stripCustom = new StringBuilder(length);
++        final ArrayList<Format> foundFormats = new ArrayList<>();
++        final ArrayList<String> foundDescriptions = new ArrayList<>();
++        final ParsePosition pos = new ParsePosition(0);
++        int fmtCount = 0;
++        while (pos.getIndex() < length) {
++            final char current = pattern.charAt(pos.getIndex());
++            if (current != QUOTE && current != START_FE) {
++                // bulk-append the literal run up to the next quote or format element
++                int i = pos.getIndex() + 1;
++                while (i < length) {
++                    final char d = pattern.charAt(i);
++                    if (d == QUOTE || d == START_FE) {
++                        break;
++                    }
++                    i++;
++                }
++                stripCustom.append(pattern, pos.getIndex(), i);
++                pos.setIndex(i);
++                continue;
++            }
++            if (current == QUOTE) {
++                appendQuotedString(pattern, pos, stripCustom);
++                continue;
++            }
++            // format element; mirror the original's exact parse order: whitespace seek
++            // (no-op at the brace itself), then argument index from the next position
++            fmtCount++;
++            seekNonWs(pattern, pos);
++            final int start = pos.getIndex();
++            pos.setIndex(start + 1);
++            final int index = readArgumentIndex(pattern, pos);
++            stripCustom.append(START_FE).append(index);
++            seekNonWs(pattern, pos);
++            Format format = null;
++            String formatDescription = null;
++            if (pos.getIndex() < length && pattern.charAt(pos.getIndex()) == START_FMT) {
++                pos.setIndex(pos.getIndex() + 1);
++                formatDescription = parseFormatDescription(pattern, pos);
++                format = getFormat(formatDescription);
++                if (format == null) {
++                    stripCustom.append(START_FMT).append(formatDescription);
++                }
++            }
++            foundFormats.add(format);
++            foundDescriptions.add(format == null ? null : formatDescription);
++            Validate.isTrue(foundFormats.size() == fmtCount);
++            Validate.isTrue(foundDescriptions.size() == fmtCount);
++            if (pos.getIndex() >= length || pattern.charAt(pos.getIndex()) != END_FE) {
++                throw new IllegalArgumentException(
++                        "Unreadable format element at position " + start);
++            }
++            stripCustom.append(END_FE);
++            pos.setIndex(pos.getIndex() + 1);
++        }
++
++        // ---- stage 2: linear replica of MessageFormat.applyPattern over the
++        // intermediate pattern ----
++        final int stripLength = stripCustom.length();
++        final StringBuilder storedPattern = new StringBuilder(stripLength);
++        StringBuilder seg1 = new StringBuilder();
++        StringBuilder seg2 = null;
++        StringBuilder seg3 = null;
++        final int[] offsetsScratch = new int[fmtCount];
++        final int[] argumentScratch = new int[fmtCount];
++        final Format[] builtInScratch = new Format[fmtCount];
++        // per-element rendering code for the built-in formats (see createBuiltInFormat),
++        // so toPattern() does not need to re-probe the format instances
++        final int[] styleCodeScratch = new int[fmtCount];
++        final int[] styleCodeOut = {-1};
++        final Locale locale = getLocale();
++        final Format[] canonicalNumbers = canonicalNumberFormats(locale);
++        final Format[] canonicalDates = canonicalDateFormats(locale);
++        boolean inQuote = false;
++        int seg = 0;
++        int braceDepth = 0;
++        int elementIndex = 0;
++        for (int i = 0; i < stripLength; i++) {
++            final char ch = stripCustom.charAt(i);
++            if (seg == 0) {
++                if (ch == QUOTE) {
++                    if (i + 1 < stripLength && stripCustom.charAt(i + 1) == QUOTE) {
++                        // doubled quote: a single literal quote character
++                        storedPattern.append(QUOTE);
++                        i++;
++                    } else {
++                        inQuote = !inQuote;
++                    }
++                } else if (ch == START_FE && !inQuote) {
++                    seg = 1;
++                } else {
++                    storedPattern.append(ch);
++                }
++            } else if (inQuote) {
++                currentSeg(seg, seg1, seg2, seg3).append(ch);
++                if (ch == QUOTE) {
++                    inQuote = false;
++                }
++            } else {
++                switch (ch) {
++                case ' ':
++                    if (seg == 2 && seg2.length() == 0) {
++                        // the JDK drops spaces before the type keyword
++                        break;
++                    }
++                    currentSeg(seg, seg1, seg2, seg3).append(ch);
++                    break;
++                case QUOTE:
++                    inQuote = true;
++                    currentSeg(seg, seg1, seg2, seg3).append(ch);
++                    break;
++                case START_FMT:
++                    if (seg < 3) {
++                        seg++;
++                        if (seg == 2 && seg2 == null) {
++                            seg2 = new StringBuilder();
++                        } else if (seg == 3 && seg3 == null) {
++                            seg3 = new StringBuilder();
++                        }
++                    } else {
++                        seg3.append(ch);
++                    }
++                    break;
++                case START_FE:
++                    braceDepth++;
++                    currentSeg(seg, seg1, seg2, seg3).append(ch);
++                    break;
++                case END_FE:
++                    if (braceDepth == 0) {
++                        // close the element: replicate makeFormat
++                        int argIndex = 0;
++                        for (int j = 0; j < seg1.length(); j++) {
++                            argIndex = argIndex * 10 + (seg1.charAt(j) - '0');
++                        }
++                        if (argIndex >= 10000) {
++                            throw new IllegalArgumentException(argIndex
++                                    + " exceeds the ArgumentIndex implementation limit");
++                        }
++                        Format format = null;
++                        styleCodeOut[0] = -1;
++                        if (seg2 != null && seg2.length() > 0) {
++                            format = createBuiltInFormat(seg2.toString(),
++                                    seg3 == null ? "" : seg3.toString(), locale,
++                                    canonicalNumbers, canonicalDates, styleCodeOut);
++                        }
++                        offsetsScratch[elementIndex] = storedPattern.length();
++                        argumentScratch[elementIndex] = argIndex;
++                        builtInScratch[elementIndex] = format;
++                        styleCodeScratch[elementIndex] = styleCodeOut[0];
++                        elementIndex++;
++                        seg1 = new StringBuilder();
++                        seg2 = null;
++                        seg3 = null;
++                        seg = 0;
++                    } else {
++                        braceDepth--;
++                        currentSeg(seg, seg1, seg2, seg3).append(ch);
++                    }
++                    break;
++                default:
++                    currentSeg(seg, seg1, seg2, seg3).append(ch);
++                    break;
++                }
++            }
++        }
++        if (braceDepth == 0 && seg != 0) {
++            throw new IllegalArgumentException("Unmatched braces in the pattern.");
++        }
++
++        // populate the private state of MessageFormat directly; the arrays use the
++        // same growth strategy (doubling from 10) as the JDK, since the full arrays
++        // take part in equals()
++        final int count = elementIndex;
++        int capacity = 10;
++        while (capacity < count) {
++            capacity *= 2;
++        }
++        final Format[] formatArray = new Format[capacity];
++        final int[] offsetArray = new int[capacity];
++        final int[] argumentArray = new int[capacity];
++        for (int i = 0; i < count; i++) {
++            final Format custom = foundFormats.get(i);
++            formatArray[i] = custom != null ? custom : builtInScratch[i];
++            offsetArray[i] = offsetsScratch[i];
++            argumentArray[i] = argumentScratch[i];
++        }
++        setField(this, fieldPattern, storedPattern.toString());
++        setField(this, fieldFormats, formatArray);
++        setField(this, fieldOffsets, offsetArray);
++        setField(this, fieldArgumentNumbers, argumentArray);
++        setField(this, fieldMaxOffset, count - 1);
++        // render the pattern the way MessageFormat.toPattern() would, then re-insert the
++        // registry descriptions with the original's rescan (its brace-depth handling is
++        // part of the observable behavior)
++        toPattern = insertFormats(buildToPattern(storedPattern, offsetsScratch, argumentScratch,
++                formatArray, styleCodeScratch, locale), foundDescriptions);
++        return true;
++    }
++
++    /**
++     * Get the segment builder the JDK's applyPattern state machine would currently be
++     * appending to.
++     *
++     * @param seg the current segment index (1-3)
++     * @param s1 the argument index segment
++     * @param s2 the type segment
++     * @param s3 the style segment
++     * @return the builder for the segment
++     */
++    private static StringBuilder currentSeg(final int seg, final StringBuilder s1,
++            final StringBuilder s2, final StringBuilder s3) {
++        return seg == 1 ? s1 : seg == 2 ? s2 : s3;
++    }
++
++    /**
++     * Create the built-in {@link Format} that {@code MessageFormat.makeFormat} creates
++     * for the given element segments, mirroring the JDK branches exactly: the type and
++     * style are matched with the JDK keyword semantics, and format-creation exceptions
++     * propagate unwrapped just as they do from the JDK.
++     *
++     * @param type the type segment (between the first and second comma), possibly empty
++     * @param style the style segment (after the second comma), possibly empty
++     * @param locale locale used to create the built-in format
++     * @return the format, or null for an element without a type or with the empty type
++     */
++    private static Format createBuiltInFormat(final String type, final String style,
++            final Locale locale, final Format[] canonicalNumbers, final Format[] canonicalDates,
++            final int[] styleCode) {
++        styleCode[0] = -1;
++        final int typeIndex = findKeyword(type, TYPE_KEYWORDS);
++        switch (typeIndex) {
++        case -1:
++            throw new IllegalArgumentException("unknown format type: " + type);
++        case 0: // null (empty type)
++            return null;
++        case 1: // number
++            final int numberStyle = findKeyword(style, NUMBER_MODIFIER_KEYWORDS);
++            switch (numberStyle) {
++            case 0:
++            case 1:
++            case 2:
++            case 3:
++                styleCode[0] = numberStyle;
++                // the canonical instances are cached per locale anyway; a clone is equal
++                // to the factory product and far cheaper to obtain
++                if (canonicalNumbers != null) {
++                    return (Format) canonicalNumbers[numberStyle].clone();
++                }
++                switch (numberStyle) {
++                case 0:
++                    return NumberFormat.getInstance(locale);
++                case 1:
++                    return NumberFormat.getCurrencyInstance(locale);
++                case 2:
++                    return NumberFormat.getPercentInstance(locale);
++                default:
++                    return NumberFormat.getIntegerInstance(locale);
++                }
++            default:
++                styleCode[0] = 4; // DecimalFormat: rendered via its own toPattern()
++                return new DecimalFormat(style, DecimalFormatSymbols.getInstance(locale));
++            }
++        case 2: // date
++        case 3: // time
++            final int dateStyle = findKeyword(style, DATE_TIME_MODIFIER_KEYWORDS);
++            if (dateStyle < 0 || dateStyle >= DATE_TIME_MODIFIER_KEYWORDS.length) {
++                styleCode[0] = 16; // SimpleDateFormat: rendered via its own toPattern()
++                return new SimpleDateFormat(style, locale);
++            }
++            if (canonicalDates != null) {
++                // the format is the canonical instance for the requested style; but since
++                // several keyword styles can map to the same style value (e.g. "medium"
++                // and "" both mean DEFAULT), toPattern() renders it under the FIRST
++                // keyword that matches, exactly like the JDK's probe loop
++                final int base = (typeIndex == 2 ? 0 : DATE_TIME_MODIFIERS.length);
++                final Format created = (Format) canonicalDates[base + dateStyle].clone();
++                for (int i = 0; i < DATE_TIME_MODIFIERS.length; i++) {
++                    if (created.equals(canonicalDates[base + i])) {
++                        styleCode[0] = 5 + base + i;
++                        return created;
++                    }
++                }
++                styleCode[0] = 5 + base + dateStyle;
++                return created;
++            }
++            final int modifiers = DATE_TIME_MODIFIERS[dateStyle];
++            return typeIndex == 2 ? DateFormat.getDateInstance(modifiers, locale)
++                    : DateFormat.getTimeInstance(modifiers, locale);
++        default: // choice
++            styleCode[0] = 15; // ChoiceFormat: rendered via its own toPattern()
++            try {
++                return new ChoiceFormat(style);
++            } catch (final Exception e) {
++                throw new IllegalArgumentException("Choice Pattern incorrect: " + style, e);
++            }
++        }
++    }
++
++    /**
++     * Match a keyword the way the private JDK helper does: an exact match first, then a
++     * match against the trimmed, lower-cased text (only if that differs from the raw
++     * text).
++     *
++     * @param keyword the text to match
++     * @param keywords the known keywords
++     * @return the index of the keyword, or -1 if none matches
++     */
++    private static int findKeyword(final String keyword, final String[] keywords) {
++        for (int i = 0; i < keywords.length; i++) {
++            if (keyword.equals(keywords[i])) {
++                return i;
++            }
++        }
++        final String lowered = keyword.trim().toLowerCase(Locale.ROOT);
++        if (lowered == keyword) {
++            return -1;
++        }
++        for (int i = 0; i < keywords.length; i++) {
++            if (lowered.equals(keywords[i])) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    /**
++     * The original implementation: strip the custom formats, delegate to
++     * {@link MessageFormat#applyPattern(String)} and put the descriptions back for
++     * {@link #toPattern()}.
++     *
++     * @param pattern pattern to apply
++     * @return always {@code false}, so a caller that tentatively took the fast path
++     *         falls back to this implementation
++     */
++    private boolean applyPatternViaSuper(final String pattern) {
++        applyPatternViaSuper(pattern, -1);
++        return false;
++    }
++
++    /**
++     * The original implementation, invoked either directly or after the fast path has
++     * consumed part of the pattern.
++     *
++     * @param pattern pattern to apply
++     * @param fromFastPath position the fast path reached before falling back, or -1 when
++     *        called directly
++     */
++    private void applyPatternViaSuper(final String pattern, final int fromFastPath) {
+         final ArrayList<Format> foundFormats = new ArrayList<>();
+         final ArrayList<String> foundDescriptions = new ArrayList<>();
+         final StringBuilder stripCustom = new StringBuilder(pattern.length());
+ 
+         final ParsePosition pos = new ParsePosition(0);
+         final char[] c = pattern.toCharArray();
++        final int length = pattern.length();
+         int fmtCount = 0;
+-        while (pos.getIndex() < pattern.length()) {
+-            switch (c[pos.getIndex()]) {
++        while (pos.getIndex() < length) {
++            final char current = c[pos.getIndex()];
++            if (current != QUOTE && current != START_FE) {
++                // bulk-append the literal run up to the next quote or format element
++                int i = pos.getIndex() + 1;
++                while (i < length && c[i] != QUOTE && c[i] != START_FE) {
++                    i++;
++                }
++                stripCustom.append(c, pos.getIndex(), i - pos.getIndex());
++                pos.setIndex(i);
++                continue;
++            }
++            switch (current) {
+             case QUOTE:
+                 appendQuotedString(pattern, pos, stripCustom);
+                 break;
+             case START_FE:
+                 fmtCount++;
++                pos.setIndex(pos.getIndex() + 1);
+                 seekNonWs(pattern, pos);
+                 final int start = pos.getIndex();
+-                final int index = readArgumentIndex(pattern, next(pos));
++                final int index = readArgumentIndex(pattern, pos);
+                 stripCustom.append(START_FE).append(index);
+                 seekNonWs(pattern, pos);
+                 Format format = null;
+                 String formatDescription = null;
+                 if (c[pos.getIndex()] == START_FMT) {
+-                    formatDescription = parseFormatDescription(pattern,
+-                            next(pos));
++                    pos.setIndex(pos.getIndex() + 1);
++                    formatDescription = parseFormatDescription(pattern, pos);
+                     format = getFormat(formatDescription);
+                     if (format == null) {
+                         stripCustom.append(START_FMT).append(formatDescription);
+@@ -227,7 +688,7 @@ public final void applyPattern(final String pattern) {
+                 // falls-through
+             default:
+                 stripCustom.append(c[pos.getIndex()]);
+-                next(pos);
++                pos.setIndex(pos.getIndex() + 1);
+             }
+         }
+         super.applyPattern(stripCustom.toString());
+@@ -247,6 +708,293 @@ public final void applyPattern(final String pattern) {
+         }
+     }
+ 
++    /**
++     * Rebuild what {@link MessageFormat#toPattern()} would return for the given state.
++     * <p>
++     * Mirrors the JDK implementation: literal segments are copied with quotes fixed,
++     * then each element is rendered as {@code {arg}+type info}. The format type is
++     * recovered from the format instance itself, using the same equality probes against
++     * the canonical locale-specific formats that the JDK uses.
++     * </p>
++     *
++     * @param storedPattern concatenation of the literal segments
++     * @param offsets end position of each literal segment
++     * @param argumentNumbers argument index of each element
++     * @param formats format of each element (may contain nulls)
++     * @param descriptions the registry descriptions of the elements (may contain nulls)
++     * @param locale the locale of the receiver
++     * @return the pattern string
++     */
++    private static String buildToPattern(final StringBuilder storedPattern,
++            final int[] offsets, final int[] argumentNumbers,
++            final Format[] formats, final int[] styleCodes,
++            final Locale locale) {
++        final int count = offsets.length;
++        final StringBuilder sb = new StringBuilder(storedPattern.length() + count * 16);
++        int last = 0;
++        for (int i = 0; i < count; i++) {
++            copyAndFixQuotes(storedPattern, last, offsets[i], sb);
++            last = offsets[i];
++            sb.append(START_FE).append(argumentNumbers[i]);
++            final int styleCode = styleCodes[i];
++            if (styleCode >= 0) {
++                appendFormatType(styleCode, formats[i], locale, sb);
++            }
++            sb.append(END_FE);
++        }
++        copyAndFixQuotes(storedPattern, last, storedPattern.length(), sb);
++        return sb.toString();
++    }
++
++    /**
++     * Append the type/style suffix that {@link MessageFormat#toPattern()} writes for the
++     * given element. The style code was determined when the format was created (see
++     * {@link #createBuiltInFormat}), so no equality probing is needed here. Codes:
++     * 0-3 number styles, 4 DecimalFormat, 5-9 date styles, 10-14 time styles,
++     * 15 ChoiceFormat, 16 SimpleDateFormat.
++     *
++     * @param styleCode the recorded style code
++     * @param format the format of the element (used by the toPattern() fallbacks)
++     * @param locale the locale of the receiver
++     * @param sb destination
++     */
++    private static void appendFormatType(final int styleCode, final Format format,
++            final Locale locale, final StringBuilder sb) {
++        switch (styleCode) {
++        case 0:
++            sb.append(",number");
++            return;
++        case 1:
++            sb.append(",number,currency");
++            return;
++        case 2:
++            sb.append(",number,percent");
++            return;
++        case 3:
++            sb.append(",number,integer");
++            return;
++        case 4:
++            sb.append(",number,").append(((DecimalFormat) format).toPattern());
++            return;
++        case 5:
++        case 6:
++        case 7:
++        case 8:
++        case 9:
++            sb.append(",date");
++            if (styleCode != 5) {
++                sb.append(',').append(DATE_TIME_MODIFIER_KEYWORDS[styleCode - 5]);
++            }
++            return;
++        case 10:
++        case 11:
++        case 12:
++        case 13:
++        case 14:
++            sb.append(",time");
++            if (styleCode != 10) {
++                sb.append(',').append(DATE_TIME_MODIFIER_KEYWORDS[styleCode - 10]);
++            }
++            return;
++        case 15:
++            sb.append(",choice,").append(((ChoiceFormat) format).toPattern());
++            return;
++        default:
++            sb.append(",date,").append(((SimpleDateFormat) format).toPattern());
++            return;
++        }
++    }
++
++    /**
++     * Cached canonical date/time formats per locale, used both to build built-in date
++     * elements cheaply and to recognise the built-in styles in {@code toPattern()}.
++     * Layout: 0-3 date styles, 4-7 time styles, each in {@link #DATE_TIME_MODIFIERS} order.
++     */
++    private static final Map<Locale, Format[]> CANONICAL_DATE_FORMATS = new HashMap<>();
++
++    /**
++     * Get (and cache) the canonical date/time formats for a locale: the date styles
++     * followed by the time styles, each in {@link #DATE_TIME_MODIFIERS} order.
++     *
++     * @param locale the locale
++     * @return the eight canonical formats, or null if creating them threw
++     */
++    private static Format[] canonicalDateFormats(final Locale locale) {
++        synchronized (CANONICAL_DATE_FORMATS) {
++            Format[] cached = CANONICAL_DATE_FORMATS.get(locale);
++            if (cached == null) {
++                try {
++                    cached = new Format[DATE_TIME_MODIFIERS.length * 2];
++                    for (int i = 0; i < DATE_TIME_MODIFIERS.length; i++) {
++                        cached[i] = DateFormat.getDateInstance(DATE_TIME_MODIFIERS[i], locale);
++                        cached[i + DATE_TIME_MODIFIERS.length] =
++                                DateFormat.getTimeInstance(DATE_TIME_MODIFIERS[i], locale);
++                    }
++                } catch (final RuntimeException e) {
++                    cached = null;
++                }
++                CANONICAL_DATE_FORMATS.put(locale, cached);
++            }
++            return cached;
++        }
++    }
++
++    /**
++     * Get (and cache) the canonical number formats for a locale, in the probe order used
++     * by {@link MessageFormat#toPattern()}: default, currency, percent, integer.
++     *
++     * @param locale the locale
++     * @return the four canonical formats, or null if creating them threw
++     */
++    private static Format[] canonicalNumberFormats(final Locale locale) {
++        synchronized (CANONICAL_NUMBER_FORMATS) {
++            Format[] cached = CANONICAL_NUMBER_FORMATS.get(locale);
++            if (cached == null) {
++                try {
++                    cached = new Format[] {NumberFormat.getInstance(locale),
++                            NumberFormat.getCurrencyInstance(locale),
++                            NumberFormat.getPercentInstance(locale),
++                            NumberFormat.getIntegerInstance(locale)};
++                } catch (final RuntimeException e) {
++                    cached = null;
++                }
++                CANONICAL_NUMBER_FORMATS.put(locale, cached);
++            }
++            return cached;
++        }
++    }
++
++    /**
++     * Copy the given range of the source into the destination, doubling any standalone
++     * quote character. Mirrors the private JDK helper of the same name.
++     *
++     * @param source source text
++     * @param start start of the range
++     * @param end end of the range (exclusive)
++     * @param destination destination
++     */
++    private static void copyAndFixQuotes(final StringBuilder source, final int start, final int end,
++            final StringBuilder destination) {
++        boolean inQuote = false;
++        for (int i = start; i < end; i++) {
++            final char ch = source.charAt(i);
++            if (ch == START_FE) {
++                if (!inQuote) {
++                    destination.append(QUOTE);
++                    inQuote = true;
++                }
++                destination.append(ch);
++            } else if (ch == QUOTE) {
++                destination.append(QUOTE);
++                destination.append(QUOTE);
++            } else {
++                if (inQuote) {
++                    destination.append(QUOTE);
++                    inQuote = false;
++                }
++                destination.append(ch);
++            }
++        }
++        if (inQuote) {
++            destination.append(QUOTE);
++        }
++    }
++
++    /**
++     * Ensure the reflective access to the private state of {@link MessageFormat} is set up.
++     *
++     * @return {@code true} if the fields are available
++     */
++    private static boolean ensureReflection() {
++        if (!reflectionInitialized) {
++            synchronized (REFLECTION_LOCK) {
++                if (!reflectionInitialized) {
++                    reflectionAvailable = initReflection();
++                    reflectionInitialized = true;
++                }
++            }
++        }
++        return reflectionAvailable;
++    }
++
++    private static boolean initReflection() {
++        try {
++            final Class<?> cls = MessageFormat.class;
++            fieldPattern = cls.getDeclaredField("pattern");
++            fieldFormats = cls.getDeclaredField("formats");
++            fieldOffsets = cls.getDeclaredField("offsets");
++            fieldArgumentNumbers = cls.getDeclaredField("argumentNumbers");
++            fieldMaxOffset = cls.getDeclaredField("maxOffset");
++            // Prefer plain accessible-field access; fall back to sun.misc.Unsafe when
++            // the module system does not open java.text to this code (no JVM flags needed).
++            final java.lang.reflect.Field[] all = {fieldPattern, fieldFormats, fieldOffsets, fieldArgumentNumbers,
++                    fieldMaxOffset};
++            boolean accessible = true;
++            for (final java.lang.reflect.Field f : all) {
++                try {
++                    f.setAccessible(true);
++                } catch (final RuntimeException e) {
++                    accessible = false;
++                }
++            }
++            if (accessible) {
++                unsafeInstance = null;
++                return true;
++            }
++            // jdk.unsupported opens sun.misc by default, so this works without JVM flags.
++            final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
++            final java.lang.reflect.Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
++            theUnsafe.setAccessible(true);
++            unsafeInstance = theUnsafe.get(null);
++            unsafePutObject = unsafeClass.getMethod("putObject", Object.class, long.class, Object.class);
++            unsafePutInt = unsafeClass.getMethod("putInt", Object.class, long.class, int.class);
++            return true;
++        } catch (final RuntimeException | ReflectiveOperationException e) {
++            return false;
++        }
++    }
++
++    private static void setField(final MessageFormat target, final java.lang.reflect.Field field, final Object value) {
++        try {
++            if (unsafeInstance != null) {
++                final long offset = (Long) unsafeClassObjectFieldOffset(field);
++                unsafePutObject.invoke(unsafeInstance, target, offset, value);
++            } else {
++                field.set(target, value);
++            }
++        } catch (final ReflectiveOperationException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    private static void setField(final MessageFormat target, final java.lang.reflect.Field field, final int value) {
++        try {
++            if (unsafeInstance != null) {
++                final long offset = (Long) unsafeClassObjectFieldOffset(field);
++                unsafePutInt.invoke(unsafeInstance, target, offset, value);
++            } else {
++                field.setInt(target, value);
++            }
++        } catch (final ReflectiveOperationException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /**
++     * Reflectively call {@code Unsafe.objectFieldOffset(Field)}.
++     *
++     * @param field the field
++     * @return the field offset
++     * @throws ReflectiveOperationException if the call fails
++     */
++    private static Object unsafeClassObjectFieldOffset(final java.lang.reflect.Field field)
++            throws ReflectiveOperationException {
++        final Class<?> unsafeClass = unsafeInstance.getClass();
++        final java.lang.reflect.Method m = unsafeClass.getMethod("objectFieldOffset", java.lang.reflect.Field.class);
++        return m.invoke(unsafeInstance, field);
++    }
++
++
+     /**
+      * Learn whether the specified Collection contains non-null elements.
+      *
+@@ -325,17 +1073,34 @@ private String insertFormats(final String pattern, final ArrayList<String> custo
+         }
+         final StringBuilder sb = new StringBuilder(pattern.length() * 2);
+         final ParsePosition pos = new ParsePosition(0);
++        final int length = pattern.length();
+         int fe = -1;
+         int depth = 0;
+-        while (pos.getIndex() < pattern.length()) {
+-            final char c = pattern.charAt(pos.getIndex());
++        while (pos.getIndex() < length) {
++            final int index = pos.getIndex();
++            final char c = pattern.charAt(index);
++            if (c != QUOTE && c != START_FE && c != END_FE) {
++                // bulk-append the literal run up to the next quote or format element
++                int i = index + 1;
++                while (i < length) {
++                    final char d = pattern.charAt(i);
++                    if (d == QUOTE || d == START_FE || d == END_FE) {
++                        break;
++                    }
++                    i++;
++                }
++                sb.append(pattern, index, i);
++                pos.setIndex(i);
++                continue;
++            }
+             switch (c) {
+             case QUOTE:
+                 appendQuotedString(pattern, pos, sb);
+                 break;
+             case START_FE:
+                 depth++;
+-                sb.append(START_FE).append(readArgumentIndex(pattern, next(pos)));
++                pos.setIndex(index + 1);
++                sb.append(START_FE).append(readArgumentIndex(pattern, pos));
+                 // do not look for custom patterns when they are embedded, e.g. in a choice
+                 if (depth == 1) {
+                     fe++;
+@@ -350,7 +1115,7 @@ private String insertFormats(final String pattern, final ArrayList<String> custo
+                 // falls-through
+             default:
+                 sb.append(c);
+-                next(pos);
++                pos.setIndex(index + 1);
+             }
+         }
+         return sb.toString();
+@@ -414,13 +1179,44 @@ private String parseFormatDescription(final String pattern, final ParsePosition
+     private int readArgumentIndex(final String pattern, final ParsePosition pos) {
+         final int start = pos.getIndex();
+         seekNonWs(pattern, pos);
+-        final StringBuilder result = new StringBuilder();
++        final int length = pattern.length();
++        // fast path: a plain run of digits immediately followed by ',' or '}'
++        int index = pos.getIndex();
++        long fastValue = 0;
++        boolean fastDigits = false;
++        while (index < length) {
++            final char ch = pattern.charAt(index);
++            if (ch >= '0' && ch <= '9') {
++                fastValue = fastValue * 10 + (ch - '0');
++                if (fastValue > Integer.MAX_VALUE) {
++                    fastValue = 0;
++                    fastDigits = false;
++                    break;
++                }
++                fastDigits = true;
++                index++;
++                continue;
++            }
++            break;
++        }
++        if (fastDigits && index < length) {
++            final char ch = pattern.charAt(index);
++            if (ch == START_FMT || ch == END_FE) {
++                pos.setIndex(index);
++                return (int) fastValue;
++            }
++        }
++        // slow path: preserve the original behaviour exactly, restarting from before the
++        // digits so that overflowing indexes take the same error path as before
++        StringBuilder result = null;
++        pos.setIndex(start);
++        seekNonWs(pattern, pos);
+         boolean error = false;
+-        for (; !error && pos.getIndex() < pattern.length(); next(pos)) {
++        for (; !error && pos.getIndex() < length; next(pos)) {
+             char c = pattern.charAt(pos.getIndex());
+             if (Character.isWhitespace(c)) {
+                 seekNonWs(pattern, pos);
+-                if (pos.getIndex() >= pattern.length()) {
++                if (pos.getIndex() >= length) {
+                     break;
+                 }
+                 c = pattern.charAt(pos.getIndex());
+@@ -429,7 +1225,7 @@ private int readArgumentIndex(final String pattern, final ParsePosition pos) {
+                     continue;
+                 }
+             }
+-            if ((c == START_FMT || c == END_FE) && result.length() > 0) {
++            if ((c == START_FMT || c == END_FE) && result != null && result.length() > 0) {
+                 try {
+                     return Integer.parseInt(result.toString());
+                 } catch (final NumberFormatException ignored) {
+@@ -438,6 +1234,9 @@ private int readArgumentIndex(final String pattern, final ParsePosition pos) {
+                 }
+             }
+             error = !Character.isDigit(c);
++            if (result == null) {
++                result = new StringBuilder();
++            }
+             result.append(c);
+         }
+         if (error) {
+@@ -453,14 +1252,16 @@ private int readArgumentIndex(final String pattern, final ParsePosition pos) {
+      * @param pos current position
+      */
+     private void seekNonWs(final String pattern, final ParsePosition pos) {
+-        final char[] buffer = pattern.toCharArray();
+-        while (pos.getIndex() < buffer.length) {
+-            final int len = StrMatcher.splitMatcher().isMatch(buffer, pos.getIndex());
+-            if (len == 0) {
++        final int length = pattern.length();
++        int index = pos.getIndex();
++        while (index < length) {
++            final char c = pattern.charAt(index);
++            if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f') {
+                 break;
+             }
+-            pos.setIndex(pos.getIndex() + len);
++            index++;
+         }
++        pos.setIndex(index);
+     }
+ 
+     /**

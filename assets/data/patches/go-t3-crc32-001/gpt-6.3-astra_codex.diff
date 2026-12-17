@@ -1,0 +1,403 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..267e3d2 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -169,7 +169,11 @@ func Update(crc uint32, tab *Table, p []byte) uint32 {
+ }
+ 
+ func (d *digest) Write(p []byte) (n int, err error) {
+-	d.crc = Update(d.crc, d.tab, p)
++	if d.tab == castagnoliTable {
++		d.crc = updateCastagnoli(d.crc, p)
++	} else {
++		d.crc = Update(d.crc, d.tab, p)
++	}
+ 	return len(p), nil
+ }
+ 
+@@ -182,7 +186,12 @@ func (d *digest) Sum(in []byte) []byte {
+ 
+ // Checksum returns the CRC-32 checksum of data
+ // using the polynomial represented by the Table.
+-func Checksum(data []byte, tab *Table) uint32 { return Update(0, tab, data) }
++func Checksum(data []byte, tab *Table) uint32 {
++	if tab == castagnoliTable {
++		return updateCastagnoli(0, data)
++	}
++	return Update(0, tab, data)
++}
+ 
+ // ChecksumIEEE returns the CRC-32 checksum of data
+ // using the IEEE polynomial.
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..b9f712f 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -12,24 +12,45 @@ package crc32
+ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
++func haveVPCLMUL() bool
+ 
+-// castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
+ //go:noescape
+-func castagnoliSSE42(crc uint32, p []byte) uint32
++func updateCastagnoli(crc uint32, p []byte) uint32
+ 
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
++var sse41 = haveSSE41()
+ var sse42 = haveSSE42()
+-var useFastIEEE = haveCLMUL() && haveSSE41()
++var clmul = haveCLMUL()
++var useFastIEEE = clmul && sse41
++var vpclmul = sse41 && sse42 && clmul && haveVPCLMUL()
+ 
+-func updateCastagnoli(crc uint32, p []byte) uint32 {
+-	if sse42 {
+-		return castagnoliSSE42(crc, p)
++const castagnoliShiftCount = 1024
++
++var castagnoliShifts [castagnoliShiftCount + 1]uint32
++var castagnoliFolds [6][4]uint64
++
++func init() {
++	if !sse42 || !clmul {
++		return
++	}
++	var zeros [32]byte
++	beforeLastWord := updateCastagnoli(^uint32(1), zeros[:24])
++	for index := 1; index < len(castagnoliShifts); index++ {
++		castagnoliShifts[index] = ^beforeLastWord
++		beforeLastWord = updateCastagnoli(beforeLastWord, zeros[:])
+ 	}
++	for index := 1; index < len(castagnoliFolds); index++ {
++		high := uint64(castagnoliShifts[index])
++		low := uint64(^updateCastagnoli(^castagnoliShifts[index], zeros[:8]))
++		castagnoliFolds[index] = [4]uint64{low, high, low, high}
++	}
++}
++
++func updateCastagnoliGeneric(crc uint32, p []byte) uint32 {
+ 	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+ 		return updateSlicingBy8(crc, castagnoliTable8, p)
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..4a196a0 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -3,67 +3,111 @@
+ // license that can be found in the LICENSE file.
+ 
+ #include "textflag.h"
++#include "go_asm.h"
+ 
+-// func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
+-	MOVL crc+0(FP), AX  // CRC value
+-	MOVQ p+8(FP), SI  // data pointer
+-	MOVQ p_len+16(FP), CX  // len(p)
+-
+-	NOTL AX
+-
+-	// If there are fewer than 8 bytes to process, skip alignment.
+-	CMPQ CX, $8
+-	JL less_than_8
+-
+-	MOVQ SI, BX
+-	ANDQ $7, BX
+-	JZ aligned
+-
+-	// Process the first few bytes to 8-byte align the input.
++#define MAX_TRIPLES (const_castagnoliShiftCount / 2)
++#define MAX_FOLDS (const_castagnoliShiftCount / 8)
+ 
+-	// BX = 8 - BX. We need to process this many bytes to align.
+-	SUBQ $1, BX
+-	XORQ $7, BX
++#define VPCLMUL_Y0(imm, src, dst) \
++	BYTE $0xc4; BYTE $(0xe3 ^ ((dst & 8) << 4)); BYTE $(0x7d ^ (src << 3)); \
++	BYTE $0x44; BYTE $(0xc0 | ((dst & 7) << 3)); BYTE $imm
+ 
+-	BTQ $0, BX
+-	JNC align_2
+-
+-	CRC32B (SI), AX
+-	DECQ CX
+-	INCQ SI
+-
+-align_2:
+-	BTQ $1, BX
+-	JNC align_4
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $2, CX
+-	ADDQ $2, SI
++#define FOLD(src, tmp) \
++	VPCLMUL_Y0(0x11, src, tmp); \
++	VPCLMUL_Y0(0, src, src)
+ 
+-align_4:
+-	BTQ $2, BX
+-	JNC aligned
++#define CRC3(off) \
++	CRC32Q off(SI), AX; \
++	CRC32Q off(R8), BX; \
++	CRC32Q off(R9), DX
+ 
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++TEXT ·updateCastagnoli(SB),NOSPLIT,$0-36
++	CMPB ·sse42(SB), $0
++	JE generic
++	MOVL crc+0(FP), AX  // CRC value
++	MOVQ p+8(FP), SI  // data pointer
++	MOVQ p_len+16(FP), CX  // len(p)
+ 
+-	SUBQ $4, CX
+-	ADDQ $4, SI
++	NOTL AX
+ 
+-aligned:
+-	// The input is now 8-byte aligned and we can process 8-byte chunks.
++	CMPQ CX, $192
++	JB serial
++	CMPB ·clmul(SB), $0
++	JE serial
++	CMPQ CX, $512
++	JB split
++	CMPB ·vpclmul(SB), $0
++	JNE hybrid
++
++split:
++	MOVL $MAX_TRIPLES, DI
++	CMPQ CX, $(MAX_TRIPLES*96)
++	JAE parallel
++	MOVL $(((1<<22)+95)/96), DI
++	IMULL CX, DI
++	SHRL $22, DI
++parallel:
++	LEAQ ·castagnoliShifts(SB), R8
++	MOVL (R8)(DI*8), X0
++	MOVL (R8)(DI*4), X3
++	SHLQ $5, DI
++	LEAQ (SI)(DI*1), R8
++	LEAQ (SI)(DI*2), R9
++	LEAQ (DI)(DI*2), R10
++	SUBQ R10, CX
++	XORL BX, BX
++	XORL DX, DX
++triples:
++	CRC3(0)
++	CRC3(8)
++	CRC3(16)
++	CRC3(24)
++	ADDQ $32, SI
++	ADDQ $32, R8
++	ADDQ $32, R9
++	SUBQ $32, DI
++	JNZ triples
++	MOVQ AX, X1
++	MOVQ BX, X2
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0, X3, X2
++	PXOR X2, X1
++	MOVQ X1, BX
++	XORL AX, AX
++	CRC32Q BX, AX
++	XORL DX, AX
++	MOVQ R9, SI
++	CMPQ CX, $192
++	JAE split
++
++serial:
+ 	CMPQ CX, $8
+-	JL less_than_8
+-
++	JB less_than_8
++words:
+ 	CRC32Q (SI), AX
+ 	ADDQ $8, SI
+ 	SUBQ $8, CX
+-	JMP aligned
++	CMPQ CX, $8
++	JAE words
++	TESTL CX, CX
++	JZ done
++partialWord:
++	MOVQ -8(SI)(CX*1), BX
++	SHLL $3, CX
++	MOVL AX, DX
++	SHRQ CX, AX
++	NEGL CX
++	SHRQ CX, BX
++	XORQ DX, BX
++	SHLQ CX, BX
++	XORL DX, DX
++	CRC32Q BX, DX
++	XORL DX, AX
++	JMP done
+ 
+ less_than_8:
++	TESTL CX, CX
++	JZ done
+ 	// We may have some bytes left over; process 4 bytes, then 2, then 1.
+ 	BTQ $2, CX
+ 	JNC less_than_4
+@@ -91,6 +135,150 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++generic:
++	JMP ·updateCastagnoliGeneric(SB)
++
++hybrid:
++	MOVQ CX, DI
++	SHRQ $8, DI
++	MOVL $MAX_FOLDS, R11
++	CMPQ DI, R11
++	CMOVQHI R11, DI
++	MOVQ DI, R11
++	SHLQ $5, R11
++	LEAQ (SI)(R11*1), R8
++	LEAQ (SI)(R11*2), R9
++	LEAQ (R9)(R11*1), R10
++	SHLQ $3, R11
++	SUBQ R11, CX
++	LEAQ (DI)(DI*4), R11
++	LEAQ ·castagnoliShifts(SB), R12
++	MOVL (R12)(R11*4), X8
++	ADDQ DI, R11
++	MOVL (R12)(R11*4), X7
++	ADDQ DI, R11
++	MOVL (R12)(R11*4), X6
++	XORL BX, BX
++	XORL DX, DX
++	VMOVDQU ·castagnoliFolds+160(SB), Y0
++	VMOVDQU (R10), Y1
++	VMOVDQU 32(R10), Y2
++	VMOVDQU 64(R10), Y3
++	VMOVDQU 96(R10), Y4
++	VMOVDQU 128(R10), Y5
++	CRC3(0)
++	CRC3(8)
++	CRC3(16)
++	CRC3(24)
++	JMP advance
++fold256:
++	FOLD(1, 9)
++	CRC3(0)
++	VPXOR (R10), Y9, Y9
++	VPXOR Y9, Y1, Y1
++	FOLD(2, 10)
++	CRC3(8)
++	VPXOR 32(R10), Y10, Y10
++	VPXOR Y10, Y2, Y2
++	FOLD(3, 11)
++	CRC3(16)
++	VPXOR 64(R10), Y11, Y11
++	VPXOR Y11, Y3, Y3
++	FOLD(4, 12)
++	CRC3(24)
++	VPXOR 96(R10), Y12, Y12
++	VPXOR Y12, Y4, Y4
++	FOLD(5, 13)
++	VPXOR 128(R10), Y13, Y13
++	VPXOR Y13, Y5, Y5
++advance:
++	ADDQ $32, SI
++	ADDQ $32, R8
++	ADDQ $32, R9
++	ADDQ $160, R10
++	DECQ DI
++	JNZ fold256
++
++reduceVectors:
++	VMOVDQU ·castagnoliFolds+128(SB), Y0
++	FOLD(1, 9)
++	VMOVDQU ·castagnoliFolds+96(SB), Y0
++	FOLD(2, 10)
++	VMOVDQU ·castagnoliFolds+64(SB), Y0
++	FOLD(3, 11)
++	VMOVDQU ·castagnoliFolds+32(SB), Y0
++	FOLD(4, 12)
++	VPXOR Y9, Y1, Y1
++	VPXOR Y10, Y2, Y2
++	VPXOR Y11, Y3, Y3
++	VPXOR Y12, Y4, Y4
++	VPXOR Y2, Y1, Y1
++	VPXOR Y4, Y3, Y3
++	VPXOR Y5, Y1, Y1
++	VPXOR Y3, Y1, Y1
++	VPERM2I128 $1, Y1, Y1, Y2
++	VZEROUPPER
++
++mergeStreams:
++	MOVQ AX, X3
++	MOVQ BX, X4
++	MOVQ DX, X5
++	PCLMULQDQ $0, X6, X3
++	PCLMULQDQ $0, X7, X4
++	PCLMULQDQ $0, X8, X5
++	PXOR X4, X3
++	PXOR X5, X3
++	MOVQ X1, BX
++	PEXTRQ $1, X1, DX
++	MOVQ X2, DI
++	PEXTRQ $1, X2, R8
++	MOVQ X3, R9
++	XORQ R9, R8
++	XORL AX, AX
++	CRC32Q BX, AX
++	CRC32Q DX, AX
++	CRC32Q DI, AX
++	CRC32Q R8, AX
++	MOVQ R10, SI
++	CMPQ CX, $256
++	JAE hybrid
++	CMPQ CX, $192
++	JAE split
++	JMP serial
++
++#define AVX_OSXSAVE ((1<<28) | (1<<27))
++#define XCR0_XMM_YMM ((1<<1) | (1<<2))
++#define AVX2 (1<<5)
++#define VPCLMULQDQ (1<<10)
++
++TEXT ·haveVPCLMUL(SB),NOSPLIT,$0-1
++	XORL AX, AX
++	CPUID
++	CMPL AX, $7
++	JB noAVX
++	MOVL $1, AX
++	CPUID
++	ANDL $AVX_OSXSAVE, CX
++	CMPL CX, $AVX_OSXSAVE
++	JNE noAVX
++	XORL CX, CX
++	XGETBV
++	ANDL $XCR0_XMM_YMM, AX
++	CMPL AX, $XCR0_XMM_YMM
++	JNE noAVX
++	MOVL $7, AX
++	XORL CX, CX
++	CPUID
++	TESTL $AVX2, BX
++	JZ noAVX
++	TESTL $VPCLMULQDQ, CX
++	JZ noAVX
++	MOVB $1, ret+0(FP)
++	RET
++noAVX:
++	MOVB $0, ret+0(FP)
++	RET
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX

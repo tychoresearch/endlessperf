@@ -1,0 +1,672 @@
+diff --git a/cJSON.c b/cJSON.c
+index bc95cde..44cb3b5 100644
+--- a/cJSON.c
++++ b/cJSON.c
+@@ -56,6 +56,7 @@
+ #endif
+ 
+ #include "cJSON.h"
++#include "cJSON_internal.h"
+ 
+ /* define our own boolean type */
+ #ifdef true
+@@ -177,8 +178,424 @@ static unsigned char* cJSON_strdup(const unsigned char* string, const internal_h
+     return copy;
+ }
+ 
++/* Keep tail pointers outside cJSON: the public links (including head->prev ==
++ * NULL), numeric fields and structure size must not change. Entries are keyed
++ * by list heads, so reference containers can share the same cached tail.
++ * Short lists need no allocation. Cache allocation failure only loses the
++ * optimization, never an item. */
++#if defined(__clang__) || (defined(__GNUC__) && ((__GNUC__ * 100 + __GNUC_MINOR__) >= 407))
++#define CJSON_TAIL_CACHE 1
++static int tail_cache_lock = 0;
++static int tail_cache_present = 0;
++static void lock_tail_cache(void)
++{
++    while (__atomic_exchange_n(&tail_cache_lock, 1, __ATOMIC_ACQUIRE))
++    {
++        while (__atomic_load_n(&tail_cache_lock, __ATOMIC_RELAXED)) { }
++    }
++}
++static void unlock_tail_cache(void)
++{
++    __atomic_store_n(&tail_cache_lock, 0, __ATOMIC_RELEASE);
++}
++static cJSON_bool tail_cache_empty(void)
++{
++    return !__atomic_load_n(&tail_cache_present, __ATOMIC_RELAXED);
++}
++static void mark_tail_cache(cJSON_bool present)
++{
++    __atomic_store_n(&tail_cache_present, present, __ATOMIC_RELAXED);
++}
++#elif defined(_MSC_VER)
++#define CJSON_TAIL_CACHE 1
++#include <intrin.h>
++static volatile long tail_cache_lock = 0;
++static volatile long tail_cache_present = 0;
++static void lock_tail_cache(void)
++{
++    while (_InterlockedExchange(&tail_cache_lock, 1)) { }
++}
++static void unlock_tail_cache(void)
++{
++    _InterlockedExchange(&tail_cache_lock, 0);
++}
++static cJSON_bool tail_cache_empty(void)
++{
++    return !_InterlockedCompareExchange(&tail_cache_present, 0, 0);
++}
++static void mark_tail_cache(cJSON_bool present)
++{
++    _InterlockedExchange(&tail_cache_present, present);
++}
++#else
++#define CJSON_TAIL_CACHE 0
++#endif
++
++#if CJSON_TAIL_CACHE
++struct tail_cache_list;
++typedef struct tail_cache_entry
++{
++    const cJSON *head;
++    struct tail_cache_list *list;
++    struct tail_cache_entry *hash_next;
++    struct tail_cache_entry *list_next;
++    struct tail_cache_entry *list_prev;
++} tail_cache_entry;
++
++/* Heads that refer to the same chain (including suffix references) share a
++ * tail record. Appending updates all of them in constant time. */
++typedef struct tail_cache_list
++{
++    cJSON *tail;
++    tail_cache_entry *heads;
++    struct tail_cache_list *hash_next;
++} tail_cache_list;
++
++typedef struct
++{
++    tail_cache_entry *heads;
++    tail_cache_list *tails;
++} tail_cache_bucket;
++
++static tail_cache_bucket initial_tail_cache[64];
++static tail_cache_bucket *tail_cache = initial_tail_cache;
++static size_t tail_cache_capacity = 64;
++static size_t tail_cache_count = 0;
++
++/* Allocator hooks may themselves call cJSON on other trees. Never invoke
++ * them while holding the metadata lock. Callers recheck shared state after
++ * allocation and finish unlinking metadata before deallocation. */
++static void *allocate_tail_cache(size_t size)
++{
++    void *allocation = NULL;
++    unlock_tail_cache();
++    allocation = global_hooks.allocate(size);
++    lock_tail_cache();
++    return allocation;
++}
++
++static void free_tail_cache(void *allocation)
++{
++    unlock_tail_cache();
++    global_hooks.deallocate(allocation);
++    lock_tail_cache();
++}
++
++static size_t tail_cache_hash(const void *pointer)
++{
++    size_t value = (size_t)pointer;
++    /* Allocations are aligned; mix the address before selecting a bucket. */
++    value ^= value >> 7;
++    value ^= value >> 17;
++    return value & (tail_cache_capacity - 1);
++}
++
++static tail_cache_entry **find_cached_head(const cJSON *head)
++{
++    tail_cache_entry **entry = &tail_cache[tail_cache_hash(head)].heads;
++    while ((*entry != NULL) && ((*entry)->head != head))
++    {
++        entry = &(*entry)->hash_next;
++    }
++    return entry;
++}
++
++static tail_cache_list **find_cached_tail(const cJSON *tail)
++{
++    tail_cache_list **list = &tail_cache[tail_cache_hash(tail)].tails;
++    while ((*list != NULL) && ((*list)->tail != tail))
++    {
++        list = &(*list)->hash_next;
++    }
++    return list;
++}
++
++static void remove_cached_head(const cJSON *head)
++{
++    tail_cache_entry **slot = find_cached_head(head);
++    tail_cache_entry *entry = *slot;
++    tail_cache_list *list = NULL;
++    tail_cache_list *unused_list = NULL;
++    tail_cache_bucket *unused_table = NULL;
++    if (entry == NULL)
++    {
++        return;
++    }
++    list = entry->list;
++    *slot = entry->hash_next;
++    if (entry->list_prev != NULL)
++    {
++        entry->list_prev->list_next = entry->list_next;
++    }
++    else
++    {
++        list->heads = entry->list_next;
++    }
++    if (entry->list_next != NULL)
++    {
++        entry->list_next->list_prev = entry->list_prev;
++    }
++    if (list->heads == NULL)
++    {
++        *find_cached_tail(list->tail) = list->hash_next;
++        unused_list = list;
++    }
++    tail_cache_count--;
++    if (tail_cache_count == 0)
++    {
++        if (tail_cache != initial_tail_cache)
++        {
++            unused_table = tail_cache;
++            tail_cache = initial_tail_cache;
++            tail_cache_capacity = sizeof(initial_tail_cache) / sizeof(initial_tail_cache[0]);
++            memset(initial_tail_cache, 0, sizeof(initial_tail_cache));
++        }
++        mark_tail_cache(false);
++    }
++    free_tail_cache(entry);
++    if (unused_list != NULL)
++    {
++        free_tail_cache(unused_list);
++    }
++    if (unused_table != NULL)
++    {
++        free_tail_cache(unused_table);
++    }
++}
++
++static void rekey_cached_head(const cJSON *head, const cJSON *replacement)
++{
++    tail_cache_entry **slot = find_cached_head(head);
++    tail_cache_entry *entry = *slot;
++    if (entry == NULL)
++    {
++        return;
++    }
++    if ((replacement == NULL) || (*find_cached_head(replacement) != NULL))
++    {
++        remove_cached_head(head);
++        return;
++    }
++    *slot = entry->hash_next;
++    entry->head = replacement;
++    slot = find_cached_head(replacement);
++    entry->hash_next = *slot;
++    *slot = entry;
++}
++
++static void move_cached_tail(cJSON *tail, cJSON *replacement)
++{
++    tail_cache_list **slot = find_cached_tail(tail);
++    tail_cache_list *list = *slot;
++    tail_cache_list *other = NULL;
++    tail_cache_entry *entry = NULL;
++    if ((list == NULL) || (tail == replacement))
++    {
++        return;
++    }
++    *slot = list->hash_next;
++    slot = find_cached_tail(replacement);
++    other = *slot;
++    if (other != NULL)
++    {
++        /* Joining chains also joins any references to their suffixes. */
++        while (list->heads != NULL)
++        {
++            entry = list->heads;
++            list->heads = entry->list_next;
++            entry->list = other;
++            entry->list_prev = NULL;
++            entry->list_next = other->heads;
++            other->heads->list_prev = entry;
++            other->heads = entry;
++        }
++        free_tail_cache(list);
++        return;
++    }
++    list->tail = replacement;
++    list->hash_next = *slot;
++    *slot = list;
++}
++
++static void grow_tail_cache(void)
++{
++    size_t i = 0;
++    size_t old_capacity = tail_cache_capacity;
++    tail_cache_bucket *old_table = tail_cache;
++    tail_cache_bucket *new_table = NULL;
++    if ((tail_cache_count < tail_cache_capacity) ||
++        (tail_cache_capacity > ((size_t)-1) / (2 * sizeof(tail_cache_bucket))))
++    {
++        return;
++    }
++    new_table = (tail_cache_bucket*)allocate_tail_cache(2 * tail_cache_capacity * sizeof(tail_cache_bucket));
++    if (new_table == NULL)
++    {
++        return;
++    }
++    if (tail_cache_capacity != old_capacity)
++    {
++        free_tail_cache(new_table);
++        return;
++    }
++    old_table = tail_cache;
++    tail_cache_capacity *= 2;
++    memset(new_table, 0, tail_cache_capacity * sizeof(tail_cache_bucket));
++    tail_cache = new_table;
++    for (i = 0; i < old_capacity; i++)
++    {
++        while (old_table[i].heads != NULL)
++        {
++            tail_cache_entry *entry = old_table[i].heads;
++            old_table[i].heads = entry->hash_next;
++            entry->hash_next = tail_cache[tail_cache_hash(entry->head)].heads;
++            tail_cache[tail_cache_hash(entry->head)].heads = entry;
++        }
++        while (old_table[i].tails != NULL)
++        {
++            tail_cache_list *list = old_table[i].tails;
++            old_table[i].tails = list->hash_next;
++            list->hash_next = tail_cache[tail_cache_hash(list->tail)].tails;
++            tail_cache[tail_cache_hash(list->tail)].tails = list;
++        }
++    }
++    if (old_table != initial_tail_cache)
++    {
++        free_tail_cache(old_table);
++    }
++}
++
++static void cache_list_tail(const cJSON *head, cJSON *tail)
++{
++    tail_cache_entry *entry = NULL;
++    tail_cache_list *list = NULL;
++    if (*find_cached_head(head) != NULL)
++    {
++        return;
++    }
++    entry = (tail_cache_entry*)allocate_tail_cache(sizeof(tail_cache_entry));
++    if (entry == NULL)
++    {
++        return;
++    }
++    if (*find_cached_head(head) != NULL)
++    {
++        free_tail_cache(entry);
++        return;
++    }
++    list = *find_cached_tail(tail);
++    if (list == NULL)
++    {
++        list = (tail_cache_list*)allocate_tail_cache(sizeof(tail_cache_list));
++        if (list == NULL)
++        {
++            free_tail_cache(entry);
++            return;
++        }
++        if (*find_cached_head(head) != NULL)
++        {
++            free_tail_cache(list);
++            free_tail_cache(entry);
++            return;
++        }
++        if (*find_cached_tail(tail) != NULL)
++        {
++            free_tail_cache(list);
++            list = *find_cached_tail(tail);
++            if (list == NULL)
++            {
++                free_tail_cache(entry);
++                return;
++            }
++        }
++        else
++        {
++            list->tail = tail;
++            list->heads = NULL;
++            list->hash_next = tail_cache[tail_cache_hash(tail)].tails;
++            tail_cache[tail_cache_hash(tail)].tails = list;
++        }
++    }
++    entry->head = head;
++    entry->list = list;
++    entry->list_prev = NULL;
++    entry->list_next = list->heads;
++    if (list->heads != NULL)
++    {
++        list->heads->list_prev = entry;
++    }
++    list->heads = entry;
++    entry->hash_next = tail_cache[tail_cache_hash(head)].heads;
++    tail_cache[tail_cache_hash(head)].heads = entry;
++    tail_cache_count++;
++    mark_tail_cache(true);
++    grow_tail_cache();
++}
++
++static void forget_cached_node(const void *node)
++{
++    if (!tail_cache_empty())
++    {
++        lock_tail_cache();
++        remove_cached_head((const cJSON*)node);
++        unlock_tail_cache();
++    }
++}
++
++static void clear_tail_cache(void)
++{
++    size_t i = 0;
++    lock_tail_cache();
++    /* Free hooks can reenter cJSON and resize the table. */
++    while (tail_cache_count != 0)
++    {
++        if (i >= tail_cache_capacity)
++        {
++            i = 0;
++        }
++        if (tail_cache[i].heads != NULL)
++        {
++            remove_cached_head(tail_cache[i].heads->head);
++        }
++        else
++        {
++            i++;
++        }
++    }
++    unlock_tail_cache();
++}
++#endif
++
++/* Reordering a suffix can change the tail seen by every reference to the
++ * containing list. Invalidate their shared metadata without touching links. */
++CJSON_PUBLIC(void) cJSON_internal_invalidate_list(const cJSON *head)
++{
++#if CJSON_TAIL_CACHE
++    tail_cache_list *list = NULL;
++    if ((head == NULL) || tail_cache_empty())
++    {
++        return;
++    }
++    while (head->next != NULL)
++    {
++        head = head->next;
++    }
++    lock_tail_cache();
++    while ((list = *find_cached_tail(head)) != NULL)
++    {
++        remove_cached_head(list->heads->head);
++    }
++    unlock_tail_cache();
++#else
++    (void)head;
++#endif
++}
++
+ CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
+ {
++#if CJSON_TAIL_CACHE
++    clear_tail_cache();
++#endif
+     if (hooks == NULL)
+     {
+         /* Reset hooks */
+@@ -227,6 +644,9 @@ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
+     while (item != NULL)
+     {
+         next = item->next;
++#if CJSON_TAIL_CACHE
++        forget_cached_node(item);
++#endif
+         if (!(item->type & cJSON_IsReference) && (item->child != NULL))
+         {
+             cJSON_Delete(item->child);
+@@ -1879,12 +2299,55 @@ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+     }
+     else
+     {
+-        /* append to the end */
+-        while (child->next)
++        /* Avoid allocating metadata for short lists. */
++#if CJSON_TAIL_CACHE
++        size_t length = 1;
++        cJSON *head = child;
++        cJSON *tail = item;
++        tail_cache_entry *cached = NULL;
++        if (tail_cache_empty())
++        {
++            while ((length < 8) && (child->next != NULL))
++            {
++                child = child->next;
++                length++;
++            }
++            if (length < 8)
++            {
++                suffix_object(child, item);
++                return true;
++            }
++        }
++        lock_tail_cache();
++        cached = *find_cached_head(head);
++        if (cached != NULL)
++        {
++            child = cached->list->tail;
++        }
++#endif
++        while (child->next != NULL)
+         {
+             child = child->next;
++#if CJSON_TAIL_CACHE
++            if (length < 8)
++            {
++                length++;
++            }
++#endif
+         }
+         suffix_object(child, item);
++#if CJSON_TAIL_CACHE
++        while (tail->next != NULL)
++        {
++            tail = tail->next;
++        }
++        move_cached_tail(child, tail);
++        if ((cached == NULL) && (length >= 8))
++        {
++            cache_list_tail(head, tail);
++        }
++        unlock_tail_cache();
++#endif
+     }
+ 
+     return true;
+@@ -2095,6 +2558,23 @@ CJSON_PUBLIC(cJSON *) cJSON_DetachItemViaPointer(cJSON *parent, cJSON * const it
+         return NULL;
+     }
+ 
++#if CJSON_TAIL_CACHE
++    if (!tail_cache_empty())
++    {
++        lock_tail_cache();
++        if (item == parent->child)
++        {
++            rekey_cached_head(item, item->next);
++        }
++        else
++        {
++            remove_cached_head(item);
++        }
++        move_cached_tail(item, item->prev);
++        unlock_tail_cache();
++    }
++#endif
++
+     if (item->prev != NULL)
+     {
+         /* not the first element */
+@@ -2174,6 +2654,19 @@ CJSON_PUBLIC(void) cJSON_InsertItemInArray(cJSON *array, int which, cJSON *newit
+         return;
+     }
+ 
++#if CJSON_TAIL_CACHE
++    if (!tail_cache_empty())
++    {
++        lock_tail_cache();
++        remove_cached_head(newitem);
++        if (after_inserted == array->child)
++        {
++            rekey_cached_head(after_inserted, newitem);
++        }
++        unlock_tail_cache();
++    }
++#endif
++
+     newitem->next = after_inserted;
+     newitem->prev = after_inserted->prev;
+     after_inserted->prev = newitem;
+@@ -2199,6 +2692,17 @@ CJSON_PUBLIC(cJSON_bool) cJSON_ReplaceItemViaPointer(cJSON * const parent, cJSON
+         return true;
+     }
+ 
++#if CJSON_TAIL_CACHE
++    if (!tail_cache_empty())
++    {
++        lock_tail_cache();
++        remove_cached_head(replacement);
++        rekey_cached_head(item, replacement);
++        move_cached_tail(item, replacement);
++        unlock_tail_cache();
++    }
++#endif
++
+     replacement->next = item->next;
+     replacement->prev = item->prev;
+ 
+@@ -2975,5 +3479,8 @@ CJSON_PUBLIC(void *) cJSON_malloc(size_t size)
+ 
+ CJSON_PUBLIC(void) cJSON_free(void *object)
+ {
++#if CJSON_TAIL_CACHE
++    forget_cached_node(object);
++#endif
+     global_hooks.deallocate(object);
+ }
+diff --git a/cJSON_Utils.c b/cJSON_Utils.c
+index 3a535b1..ca97ca1 100644
+--- a/cJSON_Utils.c
++++ b/cJSON_Utils.c
+@@ -49,6 +49,7 @@
+ #endif
+ 
+ #include "cJSON_Utils.h"
++#include "cJSON_internal.h"
+ 
+ /* define our own boolean type */
+ #ifdef true
+@@ -395,28 +396,7 @@ static cJSON *detach_item_from_array(cJSON *array, size_t which)
+         c = c->next;
+         which--;
+     }
+-    if (!c)
+-    {
+-        /* item doesn't exist */
+-        return NULL;
+-    }
+-    if (c->prev)
+-    {
+-        /* not the first element */
+-        c->prev->next = c->next;
+-    }
+-    if (c->next)
+-    {
+-        c->next->prev = c->prev;
+-    }
+-    if (c==array->child)
+-    {
+-        array->child = c->next;
+-    }
+-    /* make sure the detached item doesn't point anywhere anymore */
+-    c->prev = c->next = NULL;
+-
+-    return c;
++    return cJSON_DetachItemViaPointer(array, c);
+ }
+ 
+ /* detach an item at the given path */
+@@ -591,6 +571,7 @@ static void sort_object(cJSON * const object, const cJSON_bool case_sensitive)
+     {
+         return;
+     }
++    cJSON_internal_invalidate_list(object->child);
+     object->child = sort_list(object->child, case_sensitive);
+ }
+ 
+@@ -702,6 +683,12 @@ static cJSON_bool insert_item_in_array(cJSON *array, size_t which, cJSON *newite
+         return 1;
+     }
+ 
++    if (child == array->child)
++    {
++        cJSON_InsertItemInArray(array, 0, newitem);
++        return 1;
++    }
++
+     /* insert into the linked list */
+     newitem->next = child;
+     newitem->prev = child->prev;
+@@ -781,6 +768,7 @@ static void overwrite_item(cJSON * const root, const cJSON replacement)
+         return;
+     }
+ 
++    cJSON_internal_invalidate_list(root);
+     if (root->string != NULL)
+     {
+         cJSON_free(root->string);
+diff --git a/cJSON_internal.h b/cJSON_internal.h
+new file mode 100644
+index 0000000..9f07950
+--- /dev/null
++++ b/cJSON_internal.h
+@@ -0,0 +1,19 @@
++/* Private interface shared by cJSON and cJSON_Utils. Not part of the public API. */
++#ifndef CJSON_INTERNAL_H
++#define CJSON_INTERNAL_H
++
++#include "cJSON.h"
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++/* Discard tail metadata before a utility rewrites list links directly. */
++CJSON_PUBLIC(void) cJSON_internal_invalidate_list(const cJSON *head);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

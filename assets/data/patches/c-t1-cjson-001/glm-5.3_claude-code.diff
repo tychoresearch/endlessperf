@@ -1,0 +1,287 @@
+diff --git a/cJSON.c b/cJSON.c
+index bc95cde..17e1de9 100644
+--- a/cJSON.c
++++ b/cJSON.c
+@@ -43,6 +43,7 @@
+ #include <stdlib.h>
+ #include <limits.h>
+ #include <ctype.h>
++#include <stdint.h>
+ 
+ #ifdef ENABLE_LOCALES
+ #include <locale.h>
+@@ -507,6 +508,49 @@ static cJSON_bool print_number(const cJSON * const item, printbuffer * const out
+     {
+         length = sprintf((char*)number_buffer, "null");
+     }
++    else if ((d > -1e15) && (d < 1e15) && (d == (double)(int64_t)d))
++    {
++        /* Fast path for integer values: the rounding behaviour and the
++         * shortest representation of %1.15g and %1.17g for such values
++         * are plain decimal digits (no exponent, no decimal point), so the
++         * digits can be written directly without going through sprintf,
++         * sscanf and the round trip check. 1e15 is chosen so that the
++         * result fits into int64_t and always has at most 17 digits. */
++        int64_t integer = (int64_t)d;
++        unsigned char *p = number_buffer;
++
++        if ((d < 0) || ((d == 0) && (1.0 / d < 0)))
++        {
++            /* d can be -0.0, which has no sign in the cast to int64_t but
++             * is printed with a minus sign. */
++            *p++ = '-';
++        }
++        if (integer < 0)
++        {
++            integer = -integer;
++        }
++        if (integer == 0)
++        {
++            *p++ = '0';
++        }
++        else
++        {
++            unsigned char digits[20];
++            int n = 0;
++
++            do
++            {
++                digits[n++] = (unsigned char)('0' + (integer % 10));
++                integer /= 10;
++            } while (integer != 0);
++            while (n > 0)
++            {
++                *p++ = digits[--n];
++            }
++        }
++        *p = '\0';
++        length = (int)(p - number_buffer);
++    }
+     else
+     {
+         /* Try 15 decimal places of precision to avoid nonsignificant nonzero digits */
+@@ -1839,6 +1883,100 @@ static void suffix_object(cJSON *prev, cJSON *item)
+     item->prev = prev;
+ }
+ 
++/* The child list of an array or object is singly linked in practice: only
++ * append operations need the end of the list and walking to it makes adding
++ * items O(n) per item, O(n^2) overall. To make appending O(1) the last item
++ * of the list is cached in the container's valuedouble field, which is
++ * unused for arrays and objects (it holds the value of numbers). The prev
++ * and next pointers of the children are maintained exactly as before, so
++ * the doubly linked list behaves unchanged for every caller.
++ *
++ * The valueint field of the container marks that the valuedouble field
++ * holds a tail cache: valueint is unused for arrays and objects as well
++ * and is never freed, so the two fields form a private cache that doesn't
++ * affect the observable behaviour of the item. The magic value is needed
++ * to distinguish a cache from a value that user code wrote into the fields
++ * of a self-made container. */
++#define CJSON_LIST_TAIL_CACHE_MAGIC ((int)0x1C50B50C)
++
++/* Arrays and objects hold a list of children. */
++static cJSON_bool is_container(const cJSON * const item)
++{
++    const int type = item->type & 0xFF;
++
++    return (type == cJSON_Array) || (type == cJSON_Object);
++}
++
++/* Get the cached tail of the child list of a container, or NULL if there
++ * is none or if the cache can't be trusted. */
++static cJSON *list_tail_is_cached(const cJSON * const container)
++{
++    cJSON *tail = NULL;
++
++    if (!is_container(container)
++        || (container->child == NULL)
++        || (container->valueint != CJSON_LIST_TAIL_CACHE_MAGIC)
++        || (container->valuedouble == 0.0))
++    {
++        /* Only arrays and objects cache their tail and only if they have
++         * children. The magic marks that valuedouble holds a cache and a
++         * zero valuedouble is never a valid pointer. */
++        return NULL;
++    }
++
++    tail = (cJSON *)(uintptr_t)container->valuedouble;
++    if (tail->next != NULL)
++    {
++        /* The cached item is not the last one of the list anymore: the list
++         * was relinked behind the cache's back, so the cache is stale. */
++        return NULL;
++    }
++
++    return tail;
++}
++
++/* Get the last item of the child list of a container. */
++static cJSON *get_list_tail(cJSON * const container)
++{
++    cJSON *tail = list_tail_is_cached(container);
++
++    if (tail != NULL)
++    {
++        return tail;
++    }
++    if (container->child == NULL)
++    {
++        return NULL;
++    }
++
++    tail = container->child;
++    while (tail->next != NULL)
++    {
++        tail = tail->next;
++    }
++
++    return tail;
++}
++
++/* Cache the tail of the child list of a container. */
++static void set_list_tail_cache(cJSON * const container, cJSON * const tail)
++{
++    container->valueint = CJSON_LIST_TAIL_CACHE_MAGIC;
++    container->valuedouble = (double)(uintptr_t)tail;
++}
++
++/* Drop the cached tail pointer of a container, if it has one. Has to be
++ * called whenever the child list of a container is modified without going
++ * through add_item_to_array (items are removed or replaced). */
++static void invalidate_list_tail_cache(cJSON * const container)
++{
++    if (list_tail_is_cached(container) != NULL)
++    {
++        container->valueint = 0;
++        container->valuedouble = 0.0;
++    }
++}
++
+ /* Utility for handling references. */
+ static cJSON *create_reference(const cJSON *item, const internal_hooks * const hooks)
+ {
+@@ -1858,6 +1996,13 @@ static cJSON *create_reference(const cJSON *item, const internal_hooks * const h
+     reference->string = NULL;
+     reference->type |= cJSON_IsReference;
+     reference->next = reference->prev = NULL;
++    if (is_container(item) && (list_tail_is_cached(item) != NULL))
++    {
++        /* The cache of the referenced container doesn't apply to the
++         * reference. */
++        reference->valueint = 0;
++        reference->valuedouble = 0.0;
++    }
+     return reference;
+ }
+ 
+@@ -1876,15 +2021,15 @@ static cJSON_bool add_item_to_array(cJSON *array, cJSON *item)
+     {
+         /* list is empty, start new one */
+         array->child = item;
++        return true;
+     }
+-    else
++
++    /* append to the end */
++    suffix_object(get_list_tail(array), item);
++    /* Cache the new tail if the item is a container that can hold a cache. */
++    if (is_container(array))
+     {
+-        /* append to the end */
+-        while (child->next)
+-        {
+-            child = child->next;
+-        }
+-        suffix_object(child, item);
++        set_list_tail_cache(array, item);
+     }
+ 
+     return true;
+@@ -2095,6 +2240,12 @@ CJSON_PUBLIC(cJSON *) cJSON_DetachItemViaPointer(cJSON *parent, cJSON * const it
+         return NULL;
+     }
+ 
++    if (list_tail_is_cached(parent) == item)
++    {
++        /* the cached tail is about to be detached */
++        invalidate_list_tail_cache(parent);
++    }
++
+     if (item->prev != NULL)
+     {
+         /* not the first element */
+@@ -2199,6 +2350,12 @@ CJSON_PUBLIC(cJSON_bool) cJSON_ReplaceItemViaPointer(cJSON * const parent, cJSON
+         return true;
+     }
+ 
++    if (list_tail_is_cached(parent) == item)
++    {
++        /* the cached tail is about to be replaced and deleted */
++        invalidate_list_tail_cache(parent);
++    }
++
+     replacement->next = item->next;
+     replacement->prev = item->prev;
+ 
+@@ -2587,8 +2744,19 @@ CJSON_PUBLIC(cJSON *) cJSON_Duplicate(const cJSON *item, cJSON_bool recurse)
+     }
+     /* Copy over all vars */
+     newitem->type = item->type & (~cJSON_IsReference);
+-    newitem->valueint = item->valueint;
+-    newitem->valuedouble = item->valuedouble;
++    /* valueint and valuedouble of an array or object cache the last item of
++     * its child list, which doesn't apply to the copy, so they are not
++     * copied. For every other type they hold the value of the item. */
++    if (is_container(item) && (list_tail_is_cached(item) != NULL))
++    {
++        newitem->valueint = 0;
++        newitem->valuedouble = 0.0;
++    }
++    else
++    {
++        newitem->valueint = item->valueint;
++        newitem->valuedouble = item->valuedouble;
++    }
+     if (item->valuestring)
+     {
+         newitem->valuestring = (char*)cJSON_strdup((unsigned char*)item->valuestring, &global_hooks);
+diff --git a/cJSON_Utils.c b/cJSON_Utils.c
+index 3a535b1..17e90e7 100644
+--- a/cJSON_Utils.c
++++ b/cJSON_Utils.c
+@@ -389,6 +389,9 @@ static void decode_pointer_inplace(unsigned char *string)
+ /* non-broken cJSON_DetachItemFromArray */
+ static cJSON *detach_item_from_array(cJSON *array, size_t which)
+ {
++    /* Identical to the previous hand rolled version, but routed through
++     * cJSON_DetachItemViaPointer, which also maintains the tail cache of
++     * the array (see cJSON.c). */
+     cJSON *c = array->child;
+     while (c && (which > 0))
+     {
+@@ -400,23 +403,8 @@ static cJSON *detach_item_from_array(cJSON *array, size_t which)
+         /* item doesn't exist */
+         return NULL;
+     }
+-    if (c->prev)
+-    {
+-        /* not the first element */
+-        c->prev->next = c->next;
+-    }
+-    if (c->next)
+-    {
+-        c->next->prev = c->prev;
+-    }
+-    if (c==array->child)
+-    {
+-        array->child = c->next;
+-    }
+-    /* make sure the detached item doesn't point anywhere anymore */
+-    c->prev = c->next = NULL;
+ 
+-    return c;
++    return cJSON_DetachItemViaPointer(array, c);
+ }
+ 
+ /* detach an item at the given path */

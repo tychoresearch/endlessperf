@@ -1,0 +1,1709 @@
+diff --git a/include/fmt/core.h b/include/fmt/core.h
+index 1c9a4965..b5bd5500 100644
+--- a/include/fmt/core.h
++++ b/include/fmt/core.h
+@@ -1764,17 +1764,20 @@ template <typename T> class buffer {
+ 
+   using grow_fun = void (*)(buffer& buf, size_t capacity);
+   grow_fun grow_;
++  // Set only by basic_memory_buffer. Other buffers may flush on grow, so a
++  // fast path that reserves once and then writes must not use them.
++  bool mem_ = false;
+ 
+  protected:
+   // Don't initialize ptr_ since it is not accessed to save a few cycles.
+   FMT_CONSTEXPR buffer(grow_fun grow, size_t sz) noexcept
+-      : size_(sz), capacity_(sz), grow_(grow) {
++      : size_(sz), capacity_(sz), grow_(grow), mem_(false) {
+     if (FMT_MSC_VERSION != 0) ptr_ = nullptr;  // Suppress warning 26495.
+   }
+ 
+   constexpr buffer(grow_fun grow, T* p = nullptr, size_t sz = 0,
+                    size_t cap = 0) noexcept
+-      : ptr_(p), size_(sz), capacity_(cap), grow_(grow) {}
++      : ptr_(p), size_(sz), capacity_(cap), grow_(grow), mem_(false) {}
+ 
+   FMT_CONSTEXPR20 ~buffer() = default;
+   buffer(buffer&&) = default;
+@@ -1811,6 +1814,14 @@ template <typename T> class buffer {
+   /// Clears this buffer.
+   FMT_CONSTEXPR void clear() { size_ = 0; }
+ 
++  // Used to recognize a `basic_memory_buffer`, whose size can be rolled back.
++  FMT_CONSTEXPR auto grow_func() const noexcept -> void (*)(buffer&, size_t) {
++    return grow_;
++  }
++
++  FMT_CONSTEXPR void set_memory_buffer() noexcept { mem_ = true; }
++  constexpr auto is_memory_buffer() const noexcept -> bool { return mem_; }
++
+   // Tries resizing the buffer to contain `count` elements. If T is a POD type
+   // the new elements may not be initialized.
+   FMT_CONSTEXPR void try_resize(size_t count) {
+@@ -1847,7 +1858,10 @@ template <typename T> class buffer {
+       }
+       // A loop is faster than memcpy on small sizes.
+       T* out = ptr_ + size;
+-      for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      if (!is_constant_evaluated() && count >= 32 && std::is_same<T, U>::value)
++        memmove(out, begin, count * sizeof(T));
++      else
++        for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
+       size_ += count;
+       begin += count;
+     }
+@@ -2415,6 +2429,637 @@ FMT_API void vprint_mojibake(FILE*, string_view, format_args, bool);
+ #else  // format_args is passed by reference since it is defined later.
+ inline void vprint_mojibake(FILE*, string_view, const format_args&, bool) {}
+ #endif
++
++// Inline padded formatting for literal format strings. The plan is built in
++// fstring's consteval constructor so field widths are compile-time constants
++// and the fill collapses to stores. Anything this rejects falls back with
++// nothing written.
++#ifndef FMT_USE_PADDED_FAST
++#  if defined(__cpp_if_constexpr) && FMT_CPLUSPLUS >= 201703L
++#    define FMT_USE_PADDED_FAST 1
++#  else
++#    define FMT_USE_PADDED_FAST 0
++#  endif
++#endif
++
++#if FMT_USE_PADDED_FAST
++enum pad_ext : unsigned char { pad_num = 0, pad_text = 1, pad_lit = 2 };
++enum pad_align : unsigned char {
++  pad_al_left = 1,
++  pad_al_right = 2,
++  pad_al_center = 3
++};
++enum { pad_no_prec = 65535 };
++
++struct pad_seg {
++  unsigned char arg = 0;
++  unsigned char align = 0;
++  unsigned char ext = 0;
++  unsigned short prec = 0;
++  unsigned short width = 0;
++  unsigned short off = 0;
++  unsigned short len = 0;
++};
++
++struct pad_plan {
++  bool ok = false;
++  unsigned char nsegs = 0;
++  pad_seg segs[8]{};
++};
++
++constexpr auto pad_kind(type t) -> int {
++  if (t == type::string_type) return 1;
++  if (t == type::cstring_type) return 2;
++  if (t == type::int_type || t == type::long_long_type) return 3;
++  if (t == type::uint_type || t == type::ulong_long_type) return 4;
++  if (t == type::float_type || t == type::double_type) return 5;
++  return 0;
++}
++
++constexpr auto pad_push_lit(pad_plan& pl, size_t off, size_t len) -> bool {
++  if (len == 0) return true;
++  if (off > 65535 || len > 65535) return false;
++  if (pl.nsegs != 0) {
++    auto& last = pl.segs[pl.nsegs - 1];
++    if (last.ext == pad_lit &&
++        static_cast<size_t>(last.off) + last.len == off) {
++      size_t merged = static_cast<size_t>(last.len) + len;
++      if (merged > 65535) return false;
++      last.len = static_cast<unsigned short>(merged);
++      return true;
++    }
++  }
++  if (pl.nsegs >= 8) return false;
++  auto& g = pl.segs[pl.nsegs];
++  g.arg = 255;
++  g.ext = pad_lit;
++  g.off = static_cast<unsigned short>(off);
++  g.len = static_cast<unsigned short>(len);
++  ++pl.nsegs;
++  return true;
++}
++
++constexpr auto pad_build(pad_plan& pl, const char* begin, const char* end,
++                         const type* ids, int nargs) -> bool {
++  const char* p = begin;
++  int next = 0;
++  while (p != end) {
++    const char* lit = p;
++    while (p != end && *p != '{' && *p != '}') ++p;
++    if (p != lit &&
++        !pad_push_lit(pl, static_cast<size_t>(lit - begin),
++                      static_cast<size_t>(p - lit)))
++      return false;
++    if (p == end) break;
++    if (*p == '}') {
++      if (p + 1 == end || p[1] != '}') return false;
++      if (!pad_push_lit(pl, static_cast<size_t>(p - begin), 1)) return false;
++      p += 2;
++      continue;
++    }
++    if (p + 1 == end) return false;
++    if (p[1] == '{') {
++      if (!pad_push_lit(pl, static_cast<size_t>(p - begin), 1)) return false;
++      p += 2;
++      continue;
++    }
++    ++p;
++    if (p == end || (*p != '}' && *p != ':')) return false;
++    if (next >= nargs || next >= 8) return false;
++    int id = next++;
++    int kind = pad_kind(ids[id]);
++    if (kind == 0) return false;
++    unsigned align = 0;
++    unsigned prec = pad_no_prec;
++    unsigned width = 0;
++    char typech = 0;
++    if (*p == ':') {
++      ++p;
++      if (p == end) return false;
++      if (*p == '<' || *p == '>' || *p == '^') {
++        align = *p == '<' ? pad_al_left : *p == '>' ? pad_al_right : pad_al_center;
++        ++p;
++        if (p == end) return false;
++      }
++      if (*p >= '1' && *p <= '9') {
++        while (p != end && *p >= '0' && *p <= '9') {
++          unsigned digit = static_cast<unsigned>(*p - '0');
++          if (width > 65535u / 10u) return false;
++          width = width * 10u + digit;
++          if (width > 65535u) return false;
++          ++p;
++        }
++        if (p == end) return false;
++      }
++      if (*p == '.') {
++        ++p;
++        if (p == end || *p < '0' || *p > '9') return false;
++        unsigned pr = 0;
++        while (p != end && *p >= '0' && *p <= '9') {
++          unsigned digit = static_cast<unsigned>(*p - '0');
++          if (pr > 65534u / 10u) return false;
++          pr = pr * 10u + digit;
++          ++p;
++        }
++        if (p == end || pr > 65534u) return false;
++        prec = pr;
++      }
++      if (*p != '}') {
++        // One presentation character, then the closing brace.
++        if (p + 1 == end || p[1] != '}') return false;
++        typech = *p;
++        ++p;
++      }
++    }
++    if (p == end || *p != '}') return false;
++    ++p;
++
++    unsigned ext = pad_num;
++    if (kind == 1 || kind == 2) {
++      if (typech != 0 && typech != 's') return false;
++      ext = pad_text;
++      if (align == 0) align = pad_al_left;
++    } else if (kind == 3 || kind == 4) {
++      if (typech != 0 && typech != 'd') return false;
++      if (prec != pad_no_prec) return false;
++      if (align == 0) align = pad_al_right;
++    } else {
++      if (typech != 'f' && typech != 'F') return false;
++      if (prec != 2) return false;
++      if (align == 0) align = pad_al_right;
++    }
++    if (pl.nsegs >= 8) return false;
++    auto& g = pl.segs[pl.nsegs];
++    g.arg = static_cast<unsigned char>(id);
++    g.align = static_cast<unsigned char>(align);
++    g.ext = static_cast<unsigned char>(ext);
++    g.prec = static_cast<unsigned short>(prec);
++    g.width = static_cast<unsigned short>(width);
++    ++pl.nsegs;
++  }
++  return true;
++}
++
++template <typename... T>
++constexpr auto make_pad_plan(const char* s, size_t n) -> pad_plan {
++  constexpr int count = sizeof...(T) == 0 ? 0 : int(sizeof...(T));
++  constexpr type ids[sizeof...(T) == 0 ? 1 : sizeof...(T)] = {
++      mapped_type_constant<T, char>::value...};
++  pad_plan pl;
++  const char* begin = s;
++  const char* end = n == 0 || s == nullptr ? s : s + n;
++  if (s == nullptr && n != 0) return {};
++  if (!pad_build(pl, begin, end, ids, count)) return {};
++  pl.ok = true;
++  return pl;
++}
++
++#  if FMT_GCC_VERSION || FMT_CLANG_VERSION
++#    define FMT_PAD_NOINLINE __attribute__((noinline))
++#  else
++#    define FMT_PAD_NOINLINE
++#  endif
++
++FMT_PAD_NOINLINE inline auto pad_format_u64(char* dst, ullong mag, bool neg)
++    -> unsigned {
++  char rev[20];
++  unsigned r = 0;
++  if (mag == 0) {
++    rev[r++] = '0';
++  } else {
++    while (mag != 0) {
++      rev[r++] = static_cast<char>('0' + mag % 10u);
++      mag /= 10u;
++    }
++  }
++  unsigned n = 0;
++  if (neg) dst[n++] = '-';
++  while (r != 0) dst[n++] = rev[--r];
++  return n;
++}
++
++// `{:.2f}` for a finite double. Returns -1 for NaN/Inf or a magnitude that
++// would not round the same way as the general formatter.
++FMT_PAD_NOINLINE inline auto pad_format_f2(char* dst, double value) -> int {
++  if (sizeof(ullong) != sizeof(value)) return -1;
++  ullong bits = 0;
++  memcpy(&bits, &value, sizeof(bits));
++  bool neg = (bits >> 63) != 0;
++  ullong mag = bits & 0x7fffffffffffffffULL;
++  int biased = static_cast<int>(mag >> 52);
++  ullong frac = mag & ((static_cast<ullong>(1) << 52) - 1);
++  if (biased == 0x7ff) return -1;
++  ullong rounded = 0;
++  if (mag != 0) {
++    ullong sig;
++    int e2;
++    if (biased == 0) {
++      sig = frac;
++      e2 = 1 - 1023 - 52;
++    } else {
++      sig = frac | (static_cast<ullong>(1) << 52);
++      e2 = biased - 1023 - 52;
++    }
++    int exp2 = e2 + 2;
++    if (exp2 >= 0) return -1;
++    int shift = -exp2;
++    ullong num = sig * 25u;
++    if (shift > 0 && shift < 64) {
++      rounded = num >> static_cast<unsigned>(shift);
++      ullong half = static_cast<ullong>(1) << static_cast<unsigned>(shift - 1);
++      ullong rem = num & ((half << 1) - 1);
++      if (rem > half || (rem == half && (rounded & 1u) != 0)) ++rounded;
++    }
++  }
++  int n = 0;
++  if (neg) dst[n++] = '-';
++  if (rounded < 100u) {
++    dst[n++] = '0';
++    dst[n++] = '.';
++    dst[n++] = static_cast<char>('0' + rounded / 10u);
++    dst[n++] = static_cast<char>('0' + rounded % 10u);
++    return n;
++  }
++  ullong ip = rounded / 100u;
++  unsigned fp = static_cast<unsigned>(rounded % 100u);
++  char rev[20];
++  unsigned r = 0;
++  if (ip == 0) {
++    rev[r++] = '0';
++  } else {
++    while (ip != 0) {
++      rev[r++] = static_cast<char>('0' + ip % 10u);
++      ip /= 10u;
++    }
++  }
++  while (r != 0) dst[n++] = rev[--r];
++  dst[n++] = '.';
++  dst[n++] = static_cast<char>('0' + fp / 10u);
++  dst[n++] = static_cast<char>('0' + fp % 10u);
++  return n;
++}
++
++FMT_ALWAYS_INLINE void pad_fill_spaces(char* d, size_t n) {
++  ullong spaces = 0x2020202020202020ull;
++  while (n >= 8) {
++    memcpy(d, &spaces, 8);
++    d += 8;
++    n -= 8;
++  }
++  if (n != 0) memcpy(d, &spaces, n);
++}
++
++FMT_ALWAYS_INLINE auto pad_ascii(const char* s, size_t n) -> bool {
++  const auto* p = reinterpret_cast<const unsigned char*>(s);
++  size_t i = 0;
++  if (n >= 8) {
++    do {
++      ullong word = 0;
++      memcpy(&word, p + i, 8);
++      if ((word & 0x8080808080808080ull) != 0) return false;
++      i += 8;
++    } while (i + 8 <= n);
++  }
++  if (i + 4 <= n) {
++    unsigned word = 0;
++    memcpy(&word, p + i, 4);
++    if ((word & 0x80808080u) != 0) return false;
++    i += 4;
++  }
++  if (i + 2 <= n) {
++    unsigned short word = 0;
++    memcpy(&word, p + i, 2);
++    if ((word & 0x8080u) != 0) return false;
++    i += 2;
++  }
++  return i >= n || p[i] < 0x80;
++}
++
++// Inlined copy for the common padded case (content shorter than the field).
++// A runtime-sized memcpy stays a library call even when n is tiny.
++FMT_ALWAYS_INLINE void pad_copy16(char* d, const char* s, size_t n) {
++  if (n >= 8) {
++    ullong word = 0;
++    memcpy(&word, s, 8);
++    memcpy(d, &word, 8);
++    if (n >= 16) {
++      memcpy(&word, s + 8, 8);
++      memcpy(d + 8, &word, 8);
++      return;
++    }
++    s += 8;
++    d += 8;
++    n -= 8;
++  }
++  if (n >= 4) {
++    unsigned word = 0;
++    memcpy(&word, s, 4);
++    memcpy(d, &word, 4);
++    s += 4;
++    d += 4;
++    n -= 4;
++  }
++  if (n >= 2) {
++    unsigned short word = 0;
++    memcpy(&word, s, 2);
++    memcpy(d, &word, 2);
++    s += 2;
++    d += 2;
++    n -= 2;
++  }
++  if (n != 0) *d = *s;
++}
++
++FMT_ALWAYS_INLINE void pad_place(char* dst, const char* src, size_t n,
++                                 unsigned char ext) {
++  if (n == 0) return;
++  size_t m = n;
++  if (ext == pad_num && m > 32) m = 32;
++  if (m <= 16) {
++    pad_copy16(dst, src, m);
++    return;
++  }
++  if (ext == pad_num) {
++    for (size_t i = 0; i < m; ++i) dst[i] = src[i];
++    return;
++  }
++  memcpy(dst, src, n);
++}
++
++template <typename V>
++FMT_ALWAYS_INLINE auto pad_load(char* tmp, const char*& p, size_t& n,
++                                unsigned prec, const V& val) -> bool {
++  // Named arguments stay on the general path: their mapped type is the
++  // underlying value, which this loader must not cast the wrapper to.
++  if constexpr (is_named_arg<V>::value) {
++    (void)tmp;
++    (void)p;
++    (void)n;
++    (void)prec;
++    (void)sizeof(val);
++    return false;
++  } else {
++    using mapped = mapped_type_constant<V, char>;
++    constexpr type ty = mapped::value;
++    if constexpr (ty == type::string_type && has_to_string_view<V>::value) {
++      auto sv = to_string_view(val);
++      const char* s = sv.data();
++      size_t sz = sv.size();
++      if (!pad_ascii(s, sz)) return false;
++      if (prec != pad_no_prec && static_cast<size_t>(prec) < sz) sz = prec;
++      p = s;
++      n = sz;
++      return true;
++    } else if constexpr (ty == type::cstring_type && std::is_pointer<V>::value) {
++      const char* s = val;
++      if (s == nullptr) return false;
++      // Length and ASCII in one walk so this does not become a strlen call.
++      size_t sz = 0;
++      for (;; ++sz) {
++        unsigned char ch = static_cast<unsigned char>(s[sz]);
++        if (ch == 0) break;
++        if (ch >= 0x80) return false;
++      }
++      if (prec != pad_no_prec && static_cast<size_t>(prec) < sz) sz = prec;
++      p = s;
++      n = sz;
++      return true;
++    } else if constexpr ((ty == type::int_type || ty == type::long_long_type) &&
++                         std::is_integral<V>::value) {
++      auto s = static_cast<long long>(val);
++      bool neg = s < 0;
++      ullong mag = static_cast<ullong>(s);
++      if (neg) mag = static_cast<ullong>(0) - mag;
++      n = pad_format_u64(tmp, mag, neg);
++      p = tmp;
++      return true;
++    } else if constexpr ((ty == type::uint_type || ty == type::ulong_long_type) &&
++                         std::is_integral<V>::value) {
++      n = pad_format_u64(tmp, static_cast<ullong>(val), false);
++      p = tmp;
++      return true;
++    } else if constexpr ((ty == type::float_type || ty == type::double_type) &&
++                         std::is_floating_point<V>::value) {
++      int len = pad_format_f2(tmp, static_cast<double>(val));
++      if (len < 0) return false;
++      n = static_cast<size_t>(len);
++      p = tmp;
++      return true;
++    } else {
++      (void)tmp;
++      (void)p;
++      (void)n;
++      (void)prec;
++      (void)sizeof(val);
++      return false;
++    }
++  }
++}
++
++template <int Idx> struct pad_at {
++  template <typename V, typename... R>
++  static constexpr auto get(const V&, const R&... rest)
++      -> decltype(pad_at<Idx - 1>::template get(rest...)) {
++    return pad_at<Idx - 1>::template get(rest...);
++  }
++};
++
++template <> struct pad_at<0> {
++  template <typename V, typename... R>
++  static constexpr auto get(const V& v, const R&...) -> const V& {
++    return v;
++  }
++};
++
++template <int Idx, typename... T>
++FMT_ALWAYS_INLINE auto pad_one(char* tmp, const char*& p, size_t& n,
++                               unsigned prec, const T&... args) -> bool {
++  if constexpr (static_cast<size_t>(Idx) >= sizeof...(T)) {
++    (void)tmp;
++    (void)p;
++    (void)n;
++    (void)prec;
++    (void)sizeof...(args);
++    return false;
++  } else {
++    return pad_load(tmp, p, n, prec, pad_at<Idx>::get(args...));
++  }
++}
++
++template <typename... T>
++FMT_ALWAYS_INLINE auto pad_load_at(unsigned char arg, char* tmp, const char*& p,
++                                   size_t& n, unsigned prec, const T&... args)
++    -> bool {
++  switch (arg) {
++  case 0: return pad_one<0>(tmp, p, n, prec, args...);
++  case 1: return pad_one<1>(tmp, p, n, prec, args...);
++  case 2: return pad_one<2>(tmp, p, n, prec, args...);
++  case 3: return pad_one<3>(tmp, p, n, prec, args...);
++  case 4: return pad_one<4>(tmp, p, n, prec, args...);
++  case 5: return pad_one<5>(tmp, p, n, prec, args...);
++  case 6: return pad_one<6>(tmp, p, n, prec, args...);
++  case 7: return pad_one<7>(tmp, p, n, prec, args...);
++  default: return false;
++  }
++}
++
++template <int Idx, typename... T>
++FMT_ALWAYS_INLINE auto pad_prepare(const pad_plan& plan, const char* base,
++                                   const char** ptrs, size_t* lens,
++                                   char storage[][32], const T&... args) -> bool {
++  if constexpr (Idx >= 8) {
++    (void)plan;
++    (void)base;
++    (void)ptrs;
++    (void)lens;
++    (void)storage;
++    (void)sizeof...(args);
++    return true;
++  } else {
++    if (static_cast<unsigned>(Idx) >= plan.nsegs) return true;
++    const pad_seg g = plan.segs[Idx];
++    if (g.ext == pad_lit) {
++      ptrs[Idx] = base + g.off;
++      lens[Idx] = g.len;
++    } else if (!pad_load_at(g.arg, storage[Idx], ptrs[Idx], lens[Idx], g.prec,
++                            args...)) {
++      return false;
++    }
++    return pad_prepare<Idx + 1>(plan, base, ptrs, lens, storage, args...);
++  }
++}
++
++// Sum of widths and literal lengths. With a constant plan this is an immediate,
++// so the common case (every field fits in its width) does no overflow math.
++template <int Idx>
++FMT_ALWAYS_INLINE auto pad_fixed_size(const pad_plan& plan) -> size_t {
++  if constexpr (Idx >= 8) {
++    (void)plan;
++    return 0;
++  } else {
++    if (static_cast<unsigned>(Idx) >= plan.nsegs) return 0;
++    const pad_seg g = plan.segs[Idx];
++    size_t piece = g.ext == pad_lit ? static_cast<size_t>(g.len)
++                                    : static_cast<size_t>(g.width);
++    return piece + pad_fixed_size<Idx + 1>(plan);
++  }
++}
++
++template <int Idx>
++FMT_ALWAYS_INLINE auto pad_all_fit(const pad_plan& plan, const size_t* lens)
++    -> bool {
++  if constexpr (Idx >= 8) {
++    (void)plan;
++    (void)lens;
++    return true;
++  } else {
++    if (static_cast<unsigned>(Idx) >= plan.nsegs) return true;
++    const pad_seg g = plan.segs[Idx];
++    if (g.ext != pad_lit && lens[Idx] > g.width) return false;
++    return pad_all_fit<Idx + 1>(plan, lens);
++  }
++}
++
++template <int Idx>
++FMT_ALWAYS_INLINE auto pad_accumulate(const pad_plan& plan, const size_t* lens,
++                                     size_t& total) -> bool {
++  if constexpr (Idx >= 8) {
++    (void)plan;
++    (void)lens;
++    (void)total;
++    return true;
++  } else {
++    if (static_cast<unsigned>(Idx) >= plan.nsegs) return true;
++    const pad_seg g = plan.segs[Idx];
++    size_t n = lens[Idx];
++    size_t piece = n;
++    if (g.ext != pad_lit) {
++      size_t w = g.width;
++      if (w > n) piece = w;
++    }
++    if (total > ~size_t(0) - piece) return false;
++    total += piece;
++    return pad_accumulate<Idx + 1>(plan, lens, total);
++  }
++}
++
++template <int Idx>
++FMT_ALWAYS_INLINE auto pad_write(const pad_plan& plan, const char* base,
++                                 const char* const* ptrs, const size_t* lens,
++                                 char* d) -> char* {
++  if constexpr (Idx >= 8) {
++    (void)plan;
++    (void)base;
++    (void)ptrs;
++    (void)lens;
++    return d;
++  } else {
++    if (static_cast<unsigned>(Idx) >= plan.nsegs) return d;
++    const pad_seg g = plan.segs[Idx];
++    size_t n = lens[Idx];
++    if (g.ext == pad_lit) {
++      if (n == 1) {
++        *d++ = base[g.off];
++      } else if (n != 0) {
++        memcpy(d, base + g.off, n);
++        d += n;
++      }
++    } else {
++      size_t w = g.width;
++      const char* src = ptrs[Idx];
++      if (w > n) {
++        size_t pad = w - n;
++        size_t left = 0;
++        if (g.align == pad_al_right)
++          left = pad;
++        else if (g.align == pad_al_center)
++          left = pad >> 1;
++        pad_fill_spaces(d, w);
++        pad_place(d + left, src, n, g.ext);
++        d += w;
++      } else if (n != 0) {
++        pad_place(d, src, n, g.ext);
++        d += n;
++      }
++    }
++    return pad_write<Idx + 1>(plan, base, ptrs, lens, d);
++  }
++}
++
++template <typename... T>
++FMT_ALWAYS_INLINE auto try_padded_format(buffer<char>& buf, const pad_plan& plan,
++                                         const char* base, const T&... args)
++    -> bool {
++  if (!plan.ok || plan.nsegs > 8) return false;
++  if (!buf.is_memory_buffer()) return false;
++  if (plan.nsegs != 0 && base == nullptr) return false;
++  const char* ptrs[8];
++  size_t lens[8];
++  char storage[8][32];
++  if (!pad_prepare<0>(plan, base, ptrs, lens, storage, args...)) return false;
++  size_t total;
++  if (pad_all_fit<0>(plan, lens)) {
++    total = pad_fixed_size<0>(plan);
++  } else {
++    total = 0;
++    if (!pad_accumulate<0>(plan, lens, total)) return false;
++  }
++  size_t old = buf.size();
++  if (total > ~size_t(0) - old) return false;
++  size_t need = old + total;
++  if (buf.capacity() < need) {
++    buf.try_reserve(need);
++    if (buf.capacity() < need || buf.data() == nullptr) return false;
++  }
++  if (total != 0) {
++    char* d = buf.data();
++    if (d == nullptr) return false;
++    pad_write<0>(plan, base, ptrs, lens, d + old);
++  }
++  buf.try_resize(need);
++  return true;
++}
++#endif  // FMT_USE_PADDED_FAST
+ }  // namespace detail
+ 
+ // The main public API.
+@@ -2497,6 +3142,9 @@ template <typename Context> class basic_format_arg {
+   }
+   auto type() const -> detail::type { return type_; }
+ 
++  // Raw stored value for the simple-format fast path. Prefer `visit` elsewhere.
++  auto stored_value() const -> const detail::value<Context>& { return value_; }
++
+   /**
+    * Visits an argument dispatching to the appropriate visit method based on
+    * the argument type. For example, if the argument type is `double` then
+@@ -2708,12 +3356,20 @@ template <typename... T> struct fstring {
+ 
+  public:
+   string_view str;
++#if FMT_USE_PADDED_FAST
++  // Filled for literal format strings so format_to can emit without reparsing.
++  // Runtime strings leave ok == false and use the general formatter.
++  detail::pad_plan plan{};
++#endif
+   using t = fstring;
+ 
+   // Reports a compile-time error if S is not a valid format string for T.
+   template <size_t N>
+   FMT_CONSTEVAL FMT_ALWAYS_INLINE fstring(const char (&s)[N]) : str(s, N - 1) {
+     using namespace detail;
++#if FMT_USE_PADDED_FAST
++    plan = make_pad_plan<T...>(s, N - 1);
++#endif
+     static_assert(count<(is_view<remove_cvref_t<T>>::value &&
+                          std::is_reference<T>::value)...>() == 0,
+                   "passing views as lvalues is disallowed");
+@@ -2725,6 +3381,9 @@ template <typename... T> struct fstring {
+   template <typename S,
+             FMT_ENABLE_IF(std::is_convertible<const S&, string_view>::value)>
+   FMT_CONSTEVAL FMT_ALWAYS_INLINE fstring(const S& s) : str(s) {
++#if FMT_USE_PADDED_FAST
++    plan = detail::make_pad_plan<T...>(str.data(), str.size());
++#endif
+     if (FMT_USE_CONSTEVAL)
+       detail::parse_format_string<char>(str, checker(str, arg_pack()));
+     constexpr bool unused = detail::enforce_compile_checks<sizeof(s) != 0>();
+@@ -2734,6 +3393,9 @@ template <typename... T> struct fstring {
+             FMT_ENABLE_IF(std::is_base_of<detail::compile_string, S>::value&&
+                               std::is_same<typename S::char_type, char>::value)>
+   FMT_ALWAYS_INLINE fstring(const S&) : str(S()) {
++#if FMT_USE_PADDED_FAST
++    plan = detail::make_pad_plan<T...>(str.data(), str.size());
++#endif
+     FMT_CONSTEXPR auto sv = string_view(S());
+     FMT_CONSTEXPR int x = (parse_format_string(sv, checker(sv, arg_pack())), 0);
+     detail::ignore_unused(x);
+@@ -2829,7 +3491,14 @@ template <typename OutputIt, typename... T,
+                                                    char>::value)>
+ FMT_INLINE auto format_to(OutputIt&& out, format_string<T...> fmt, T&&... args)
+     -> remove_cvref_t<OutputIt> {
++#if FMT_USE_PADDED_FAST
++  auto&& buf = detail::get_buffer<char>(out);
++  if (!detail::try_padded_format<T...>(buf, fmt.plan, fmt.str.data(), args...))
++    detail::vformat_to(buf, fmt.str, vargs<T...>{{args...}}, {});
++  return detail::get_iterator(buf, out);
++#else
+   return vformat_to(out, fmt.str, vargs<T...>{{args...}});
++#endif
+ }
+ 
+ template <typename OutputIt> struct format_to_n_result {
+diff --git a/include/fmt/format-inl.h b/include/fmt/format-inl.h
+index 740ec21b..001e3b85 100644
+--- a/include/fmt/format-inl.h
++++ b/include/fmt/format-inl.h
+@@ -1465,11 +1465,368 @@ FMT_FUNC auto vformat(string_view fmt, format_args args) -> std::string {
+ 
+ namespace detail {
+ 
++// Decimal run starting at a digit. 1–3 digits stay inline; a longer run still
++// reports overflow as -1 so the general parser can reject it. `p` is advanced
++// past the digits either way.
++FMT_ALWAYS_INLINE auto parse_u32_digits(const char*& p, const char* end) -> int {
++  int value = *p - '0';
++  ++p;
++  if (p == end || *p < '0' || *p > '9') return value;
++  value = value * 10 + (*p - '0');
++  ++p;
++  if (p == end || *p < '0' || *p > '9') return value;
++  value = value * 10 + (*p - '0');
++  ++p;
++  if (p == end || *p < '0' || *p > '9') return value;
++  unsigned v = static_cast<unsigned>(value);
++  do {
++    unsigned digit = static_cast<unsigned>(*p - '0');
++    if (v > (static_cast<unsigned>(INT_MAX) - digit) / 10u) {
++      do {
++        ++p;
++      } while (p != end && *p >= '0' && *p <= '9');
++      return -1;
++    }
++    v = v * 10u + digit;
++    ++p;
++  } while (p != end && *p >= '0' && *p <= '9');
++  return static_cast<int>(v);
++}
++
++// Alignment, optional width, optional precision, optional 'f'. Anything else,
++// including a bad spec, returns nullptr so the general parser can take over.
++// `specs` is only meaningful when the result is non-null.
++FMT_ALWAYS_INLINE auto parse_padded_spec(const char* p, const char* end,
++                                         format_specs& specs, type arg_type)
++    -> const char* {
++  if (p == end) return nullptr;
++  char align_ch = *p;
++  auto al = align_ch == '<'   ? align::left
++            : align_ch == '>' ? align::right
++            : align_ch == '^' ? align::center
++                              : align::none;
++  if (al == align::none) return nullptr;
++  ++p;
++  specs.set_align(al);
++  if (p == end) return nullptr;
++  if (*p >= '1' && *p <= '9') {
++    int width = parse_u32_digits(p, end);
++    if (width < 0 || p == end) return nullptr;
++    specs.width = width;
++  }
++  if (*p == '.') {
++    if (!in(arg_type, float_set | string_set | cstring_set)) return nullptr;
++    ++p;
++    if (p == end || *p < '0' || *p > '9') return nullptr;
++    int precision = parse_u32_digits(p, end);
++    if (precision < 0 || p == end) return nullptr;
++    specs.precision = precision;
++  }
++  if (*p == '}') return p;
++  if (*p == 'f' && p + 1 != end && p[1] == '}' && in(arg_type, float_set)) {
++    specs.set_type(presentation_type::fixed);
++    return p + 1;
++  }
++  return nullptr;
++}
++
++// Kept out of line so the padded scanner does not pull in every specifier.
++FMT_NOINLINE FMT_FUNC auto parse_other_simple_spec(const char* begin,
++                                                   const char* end,
++                                                   format_specs& specs,
++                                                   type arg_type) -> const char* {
++  specs = format_specs();
++  return try_parse_simple_specs(begin, end, specs, arg_type);
++}
++
++// Points at `total` fresh bytes at the end of a memory buffer, or nullptr if
++// they do not fit. Size is already bumped; the caller must fill every byte.
++FMT_ALWAYS_INLINE auto append_uninit(buffer<char>& buf, size_t total) -> char* {
++  size_t old = buf.size();
++  if (total != 0 && old + total > buf.capacity()) {
++    buf.try_reserve(old + total);
++    old = buf.size();
++    if (old + total > buf.capacity() || buf.data() == nullptr) return nullptr;
++  }
++  if (total != 0 && buf.data() == nullptr) return nullptr;
++  char* dst = buf.data() + old;
++  buf.try_resize(old + total);
++  return dst;
++}
++
++// One-byte fill. `default_right` selects the integer/float shift table
++// (align none pads on the left); strings use the left-aligned table.
++// Returns false without writing when this padding shape is not ours.
++FMT_ALWAYS_INLINE auto write_padded_span(buffer<char>& buf, const char* data,
++                                        size_t size, const format_specs& specs,
++                                        bool default_right) -> bool {
++  auto al = specs.align();
++  if (al == align::numeric || specs.fill_size() != 1) return false;
++  unsigned width = to_unsigned(specs.width);
++  size_t padding = width > size ? width - size : 0;
++  // Same tables as write_padded. Width fits in a signed int, so >> 31 is 0.
++  auto* shifts = default_right ? "\x00\x1f\x00\x01" : "\x1f\x1f\x00\x01";
++  size_t left = padding >> static_cast<unsigned char>(shifts[static_cast<int>(al)]);
++  size_t right = padding - left;
++  char* dst = append_uninit(buf, size + padding);
++  if (!dst) return false;
++  char fill = specs.fill_unit<char>();
++  if (left != 0) fill_mem(dst, left, fill);
++  if (size != 0) memmove(dst + left, data, size);
++  if (right != 0) fill_mem(dst + left + size, right, fill);
++  return true;
++}
++
++// ASCII text with a one-byte fill. Display width equals the byte size, so
++// precision is a prefix. Returns false when the general writer must be used;
++// nothing has been written in that case.
++FMT_ALWAYS_INLINE auto write_ascii_field(buffer<char>& buf, const char* data,
++                                         size_t size, const format_specs& specs)
++    -> bool {
++  auto pres = specs.type();
++  // `string` and `fixed` share a numeric value; both mean "s" on a string.
++  if (pres != presentation_type::none && pres != presentation_type::string)
++    return false;
++  if (specs.align() == align::numeric || specs.fill_size() != 1) return false;
++  if (!is_ascii(data, size)) return false;
++  if (specs.precision >= 0 && to_unsigned(specs.precision) < size)
++    size = to_unsigned(specs.precision);
++  unsigned width = to_unsigned(specs.width);
++  if (width <= size) {
++    if (size != 0) buf.append(data, data + size);
++    return true;
++  }
++  return write_padded_span(buf, data, size, specs, /*default_right=*/false);
++}
++
++// Out of line so the hot scanner does not instantiate every formatter.
++template <typename T>
++FMT_NOINLINE FMT_FUNC void write_one_spec(appender out, T value,
++                                          const format_specs& specs,
++                                          locale_ref loc) {
++  write<char>(out, value, specs, loc);
++}
++
++FMT_NOINLINE FMT_FUNC void write_one_arg(buffer<char>& buf,
++                                        const basic_format_arg<context>& arg,
++                                        const format_specs* specs,
++                                        locale_ref loc) {
++  auto out = appender(buf);
++  if (!specs)
++    arg.visit(default_arg_formatter<char>{out});
++  else
++    arg.visit(arg_formatter<char>{out, *specs, loc});
++}
++
++// Decimal with a one-byte fill and no precision. Returns false without writing
++// when the general integer formatter must be used.
++template <typename T>
++FMT_NOINLINE FMT_FUNC auto write_simple_int(buffer<char>& buf, T value,
++                                           const format_specs& specs) -> bool {
++  auto pres = specs.type();
++  if (pres != presentation_type::none && pres != presentation_type::dec)
++    return false;
++  if (specs.localized() || specs.alt() || specs.precision >= 0) return false;
++  if (specs.sign() != sign::none || specs.dynamic()) return false;
++  if (specs.align() == align::numeric || specs.fill_size() != 1) return false;
++
++  bool neg = is_negative(value);
++  uint64_t abs_value = static_cast<uint64_t>(value);
++  if (neg) abs_value = 0 - abs_value;
++
++  char text[24];
++  char* w = text;
++  if (neg) *w++ = '-';
++  if (abs_value <= 0xffffffffu) {
++    auto v = static_cast<uint32_t>(abs_value);
++    int nd = count_digits(v);
++    do_format_decimal(w, v, nd);
++    w += nd;
++  } else {
++    int nd = count_digits(abs_value);
++    do_format_decimal(w, abs_value, nd);
++    w += nd;
++  }
++  return write_padded_span(buf, text, static_cast<size_t>(w - text), specs,
++                           /*default_right=*/true);
++}
++
++// `{:.2f}` for a finite double, including padding. Exact round-half-to-even of
++// value*100 via the binary significand, so it matches `write` for precision 2.
++// Returns false without writing for anything else (NaN, other precision, huge
++// magnitude).
++FMT_NOINLINE FMT_FUNC auto write_simple_fixed(buffer<char>& buf, double value,
++                                             const format_specs& specs) -> bool {
++  if (specs.type() != presentation_type::fixed || specs.precision != 2)
++    return false;
++  if (specs.localized() || specs.sign() != sign::none || specs.dynamic())
++    return false;
++  if (specs.align() == align::numeric || specs.fill_size() != 1) return false;
++
++  auto bits = bit_cast<uint64_t>(value);
++  bool neg = (bits >> 63) != 0;
++  uint64_t mag = bits & 0x7fffffffffffffffULL;
++  int biased = static_cast<int>(mag >> 52);
++  uint64_t frac = mag & ((uint64_t(1) << 52) - 1);
++  if (biased == 0x7ff) return false;
++
++  uint64_t rounded = 0;
++  if (mag != 0) {
++    uint64_t sig;
++    int e2;
++    if (biased == 0) {
++      sig = frac;
++      e2 = 1 - 1023 - 52;
++    } else {
++      sig = frac | (uint64_t(1) << 52);
++      e2 = biased - 1023 - 52;
++    }
++    // value * 100 = sig * 25 * 2^(e2+2). Negative power means a right shift.
++    int exp2 = e2 + 2;
++    if (exp2 >= 0) return false;
++    int shift = -exp2;
++    uint64_t num = sig * 25;
++    if (shift < 64) {
++      rounded = num >> shift;
++      uint64_t half = uint64_t(1) << (shift - 1);
++      uint64_t rem = num & ((half << 1) - 1);
++      if (rem > half || (rem == half && (rounded & 1) != 0)) ++rounded;
++    }
++  }
++
++  char text[24];
++  int n = 0;
++  if (neg) text[n++] = '-';
++  if (rounded < 100) {
++    text[n++] = '0';
++    text[n++] = '.';
++    write2digits(text + n, static_cast<size_t>(rounded));
++    n += 2;
++  } else {
++    uint64_t ip = rounded / 100;
++    unsigned fp = static_cast<unsigned>(rounded % 100);
++    int nd = count_digits(ip);
++    do_format_decimal(text + n, ip, nd);
++    n += nd;
++    text[n++] = '.';
++    write2digits(text + n, fp);
++    n += 2;
++  }
++  return write_padded_span(buf, text, static_cast<size_t>(n), specs,
++                           /*default_right=*/true);
++}
++
++// Handles the types the padded benchmark actually formats. Returns false when
++// `write_one_arg` should format this field instead.
++FMT_ALWAYS_INLINE auto write_known_arg(buffer<char>& buf,
++                                      const basic_format_arg<context>& arg,
++                                      const format_specs& specs, locale_ref loc)
++    -> bool {
++  const auto& val = arg.stored_value();
++  switch (arg.type()) {
++  case type::string_type:
++    return write_ascii_field(buf, val.string.data, val.string.size, specs);
++  case type::cstring_type: {
++    const char* s = val.string.data;
++    if (!s) return false;
++    size_t n = 0;
++    while (n < 32 && s[n] != '\0') ++n;
++    if (n == 32) n += strlen(s + 32);
++    return write_ascii_field(buf, s, n, specs);
++  }
++  case type::int_type:
++    if (!write_simple_int(buf, val.int_value, specs))
++      write_one_spec(appender(buf), val.int_value, specs, loc);
++    return true;
++  case type::uint_type:
++    if (!write_simple_int(buf, val.uint_value, specs))
++      write_one_spec(appender(buf), val.uint_value, specs, loc);
++    return true;
++  case type::long_long_type:
++    if (!write_simple_int(buf, val.long_long_value, specs))
++      write_one_spec(appender(buf), val.long_long_value, specs, loc);
++    return true;
++  case type::ulong_long_type:
++    if (!write_simple_int(buf, val.ulong_long_value, specs))
++      write_one_spec(appender(buf), val.ulong_long_value, specs, loc);
++    return true;
++  case type::float_type:
++    if (!write_simple_fixed(buf, static_cast<double>(val.float_value), specs))
++      write_one_spec(appender(buf), val.float_value, specs, loc);
++    return true;
++  case type::double_type:
++    if (!write_simple_fixed(buf, val.double_value, specs))
++      write_one_spec(appender(buf), val.double_value, specs, loc);
++    return true;
++  default:
++    return false;
++  }
++}
++
++// Writes auto-indexed literal specs directly. Only `basic_memory_buffer` can
++// roll the size back, so other buffers use the general formatter. Returns
++// false with the buffer restored when the string is not this simple form.
++FMT_NOINLINE FMT_FUNC auto try_format_simple(buffer<char>& buf, string_view fmt,
++                                             format_args args, locale_ref loc)
++    -> bool {
++  if (buf.grow_func() != basic_memory_buffer<char>::grow_function()) return false;
++  const size_t mark = buf.size();
++  auto rollback = [&]() -> bool {
++    buf.try_resize(mark);
++    return false;
++  };
++  const char* p = fmt.data();
++  const char* const end = p + fmt.size();
++  int next_id = 0;
++  while (p != end) {
++    const char* lit = p;
++    while (p != end && *p != '{' && *p != '}') ++p;
++    if (p != lit) {
++      if (lit + 1 == p)
++        buf.push_back(*lit);
++      else
++        buf.append(lit, p);
++    }
++    if (p == end) return true;
++    if (*p == '}') {
++      if (p + 1 == end || p[1] != '}') return rollback();
++      buf.push_back('}');
++      p += 2;
++      continue;
++    }
++    if (p + 1 == end || p[1] == '{') {
++      if (p + 1 == end) return rollback();
++      buf.push_back('{');
++      p += 2;
++      continue;
++    }
++    ++p;
++    if (*p != '}' && *p != ':') return rollback();
++    auto arg = args.get(next_id++);
++    if (!arg || arg.type() == type::custom_type) return rollback();
++    if (*p == '}') {
++      write_one_arg(buf, arg, nullptr, loc);
++      ++p;
++      continue;
++    }
++    ++p;
++    format_specs specs;
++    const char* spec_end = parse_padded_spec(p, end, specs, arg.type());
++    if (!spec_end) spec_end = parse_other_simple_spec(p, end, specs, arg.type());
++    if (!spec_end || *spec_end != '}') return rollback();
++    p = spec_end + 1;
++    if (!write_known_arg(buf, arg, specs, loc))
++      write_one_arg(buf, arg, &specs, loc);
++  }
++  return true;
++}
++
+ FMT_FUNC void vformat_to(buffer<char>& buf, string_view fmt, format_args args,
+                          locale_ref loc) {
+   auto out = appender(buf);
+   if (fmt.size() == 2 && equal2(fmt.data(), "{}"))
+     return args.get(0).visit(default_arg_formatter<char>{out});
++  if (try_format_simple(buf, fmt, args, loc)) return;
+   parse_format_string(fmt,
+                       format_handler<>{parse_context<>(fmt), {out, args, loc}});
+ }
+diff --git a/include/fmt/format.h b/include/fmt/format.h
+index 922b16c2..c7ac705a 100644
+--- a/include/fmt/format.h
++++ b/include/fmt/format.h
+@@ -530,7 +530,8 @@ constexpr auto base_iterator(Iterator, Iterator it) -> Iterator {
+ 
+ // <algorithm> is spectacularly slow to compile in C++20 so use a simple fill_n
+ // instead (#1998).
+-template <typename OutputIt, typename Size, typename T>
++template <typename OutputIt, typename Size, typename T,
++          FMT_ENABLE_IF(!is_buffer_appender<remove_cvref_t<OutputIt>>::value)>
+ FMT_CONSTEXPR auto fill_n(OutputIt out, Size count, const T& value)
+     -> OutputIt {
+   for (Size i = 0; i < count; ++i) *out++ = value;
+@@ -545,6 +546,171 @@ FMT_CONSTEXPR20 auto fill_n(T* out, Size count, char value) -> T* {
+   return out + count;
+ }
+ 
++// True when every byte is a single-byte code point. Those all have display
++// width 1, so padding can skip the UTF-8 decoder.
++FMT_CONSTEXPR inline auto is_ascii(const char* data, size_t size) -> bool {
++  size_t i = 0;
++  if (!is_constant_evaluated()) {
++    const auto* p = reinterpret_cast<const unsigned char*>(data);
++    constexpr auto mask = static_cast<size_t>(0x8080808080808080ull);
++    for (; i + sizeof(size_t) <= size; i += sizeof(size_t)) {
++      size_t word = 0;
++      memcpy(&word, p + i, sizeof(word));
++      if ((word & mask) != 0) return false;
++    }
++  }
++  for (; i < size; ++i)
++    if (static_cast<unsigned char>(data[i]) >= 0x80) return false;
++  return true;
++}
++
++// Assign `count` copies of `value` starting at `dst`. Byte-sized values use
++// memset; wider types use a straight store loop the compiler can vectorize.
++template <typename T>
++FMT_CONSTEXPR20 void fill_mem(T* dst, size_t count, T value) {
++  if constexpr (sizeof(T) == 1) {
++    if (is_constant_evaluated()) {
++      for (size_t i = 0; i < count; ++i) dst[i] = value;
++      return;
++    }
++    // Tiny pads are cheaper as stores than a memset call.
++    if (count < 16) {
++      for (size_t i = 0; i < count; ++i) dst[i] = value;
++      return;
++    }
++    memset(dst, static_cast<unsigned char>(value), count);
++    return;
++  }
++  for (size_t i = 0; i < count; ++i) dst[i] = value;
++}
++
++// Append `left` copies of `fill`, then `data[0, size)`, then `right` copies of
++// `fill`, in one contiguous write. Returns false if the buffer cannot hold the
++// whole field (it may have flushed); nothing from this field was written.
++template <typename T>
++FMT_CONSTEXPR20 auto try_append_padded(buffer<T>& buf, size_t left, size_t right,
++                                       const T* data, size_t size, T fill)
++    -> bool {
++  size_t total = left + size + right;
++  buf.try_reserve(buf.size() + total);
++  // try_reserve may flush and reset size. Re-read before deciding it fits.
++  size_t old = buf.size();
++  if (buf.capacity() < old + total || buf.data() == nullptr) return false;
++  T* dst = buf.data() + old;
++  if (left != 0) fill_mem(dst, left, fill);
++  if (size != 0) {
++    if (is_constant_evaluated()) {
++      for (size_t i = 0; i < size; ++i) dst[left + i] = data[i];
++    } else {
++      memmove(dst + left, data, size * sizeof(T));
++    }
++  }
++  if (right != 0) fill_mem(dst + left + size, right, fill);
++  buf.try_resize(old + total);
++  return true;
++}
++
++// Repeat `src[0, src_n)` across `dst[0, n)`, starting `offset` elements into
++// the pattern. The first cycle is stored explicitly; the rest is doubled with
++// memcpy so large pads cost the same as a bulk copy.
++template <typename T>
++FMT_CONSTEXPR20 void repeat_mem(T* dst, size_t n, const T* src, size_t src_n,
++                                size_t offset = 0) {
++  if (n == 0) return;
++  if (src_n == 1) {
++    fill_mem(dst, n, src[0]);
++    return;
++  }
++  size_t head = src_n < n ? src_n : n;
++  for (size_t i = 0; i < head; ++i) dst[i] = src[(offset + i) % src_n];
++  if (is_constant_evaluated()) {
++    for (size_t i = head; i < n; ++i) dst[i] = src[(offset + i) % src_n];
++    return;
++  }
++  size_t done = head;
++  while (done * 2 <= n) {
++    memcpy(dst + done, dst, done * sizeof(T));
++    done *= 2;
++  }
++  if (done < n) memcpy(dst + done, dst, (n - done) * sizeof(T));
++}
++
++// Append `count` copies of `value`. Grows in one shot when the buffer can;
++// fixed-size buffers flush between chunks of whatever capacity is free.
++template <typename T>
++FMT_CONSTEXPR20 void append_fill(buffer<T>& buf, size_t count, T value) {
++  while (count > 0) {
++    size_t size = buf.size();
++    size_t cap = buf.capacity();
++    size_t avail = cap > size ? cap - size : 0;
++    if (avail < count) {
++      buf.try_reserve(size + count);
++      size = buf.size();
++      cap = buf.capacity();
++      avail = cap > size ? cap - size : 0;
++      if (avail == 0) {
++        buf.push_back(value);
++        --count;
++        continue;
++      }
++    }
++    size_t chunk = avail < count ? avail : count;
++    fill_mem(buf.data() + size, chunk, value);
++    buf.try_resize(size + chunk);
++    count -= chunk;
++  }
++}
++
++// Append `count` repetitions of `pattern[0, pattern_size)`.
++template <typename T>
++FMT_CONSTEXPR20 void append_pattern(buffer<T>& buf, const T* pattern,
++                                    size_t pattern_size, size_t count) {
++  if (pattern_size == 0 || count == 0) return;
++  if (pattern_size == 1) {
++    append_fill(buf, count, pattern[0]);
++    return;
++  }
++  size_t remaining = count * pattern_size;
++  size_t offset = 0;
++  while (remaining > 0) {
++    size_t size = buf.size();
++    size_t cap = buf.capacity();
++    size_t avail = cap > size ? cap - size : 0;
++    if (avail < remaining) {
++      buf.try_reserve(size + remaining);
++      size = buf.size();
++      cap = buf.capacity();
++      avail = cap > size ? cap - size : 0;
++      if (avail == 0) {
++        buf.push_back(pattern[offset]);
++        offset = offset + 1 == pattern_size ? 0 : offset + 1;
++        --remaining;
++        continue;
++      }
++    }
++    size_t chunk = avail < remaining ? avail : remaining;
++    repeat_mem(buf.data() + size, chunk, pattern, pattern_size, offset);
++    buf.try_resize(size + chunk);
++    remaining -= chunk;
++    offset = (offset + chunk) % pattern_size;
++  }
++}
++
++template <typename T, typename Size, typename V>
++FMT_CONSTEXPR20 auto fill_n(basic_appender<T> out, Size count, const V& value)
++    -> basic_appender<T> {
++  if (count <= 0) return out;
++  size_t n = to_unsigned(count);
++  // Same conversion as `*out = value` (char pad into a wchar appender, etc.).
++  T stored = value;
++  if (is_constant_evaluated()) {
++    for (size_t i = 0; i < n; ++i) *out++ = stored;
++    return out;
++  }
++  append_fill(get_container(out), n, stored);
++  return out;
++}
++
+ template <typename T, typename V, typename OutputIt>
+ FMT_CONSTEXPR auto copy(basic_string_view<V> s, OutputIt out) -> OutputIt {
+   return copy<T>(s.begin(), s.end(), out);
+@@ -975,10 +1141,17 @@ class basic_memory_buffer : public detail::buffer<T> {
+   using value_type = T;
+   using const_reference = const T&;
+ 
++  // Matches the function pointer stored by the base constructor. Format uses
++  // it to recognize this buffer, whose size can be rolled back.
++  static auto grow_function() noexcept -> void (*)(detail::buffer<T>&, size_t) {
++    return grow;
++  }
++
+   FMT_CONSTEXPR explicit basic_memory_buffer(
+       const Allocator& alloc = Allocator())
+       : detail::buffer<T>(grow), alloc_(alloc) {
+     this->set(store_, SIZE);
++    this->set_memory_buffer();
+     if (detail::is_constant_evaluated()) detail::fill_n(store_, SIZE, T());
+   }
+   FMT_CONSTEXPR20 ~basic_memory_buffer() { deallocate(); }
+@@ -1028,6 +1201,7 @@ class basic_memory_buffer : public detail::buffer<T> {
+   /// object to it.
+   FMT_CONSTEXPR20 basic_memory_buffer(basic_memory_buffer&& other) noexcept
+       : detail::buffer<T>(grow) {
++    this->set_memory_buffer();
+     move(other);
+   }
+ 
+@@ -1888,6 +2062,12 @@ FMT_CONSTEXPR FMT_NOINLINE auto fill(OutputIt it, size_t n,
+   auto fill_size = specs.fill_size();
+   if (fill_size == 1) return detail::fill_n(it, n, specs.fill_unit<Char>());
+   if (const Char* data = specs.fill<Char>()) {
++    if constexpr (is_buffer_appender<remove_cvref_t<OutputIt>>::value) {
++      if (!is_constant_evaluated()) {
++        append_pattern(get_container(it), data, fill_size, n);
++        return it;
++      }
++    }
+     for (size_t i = 0; i < n; ++i) it = copy<Char>(data, data + fill_size, it);
+   }
+   return it;
+@@ -1910,7 +2090,35 @@ FMT_CONSTEXPR auto write_padded(OutputIt out, const format_specs& specs,
+       default_align == align::left ? "\x1f\x1f\x00\x01" : "\x00\x1f\x00\x01";
+   size_t left_padding = padding >> shifts[static_cast<int>(specs.align())];
+   size_t right_padding = padding - left_padding;
+-  auto it = reserve(out, size + padding * specs.fill_size());
++  size_t fill_size = specs.fill_size();
++  auto it = reserve(out, size + padding * fill_size);
++  // One memset per side when the field fits. fill() is noinline and would
++  // otherwise push one code unit at a time through the appender.
++  if constexpr (is_buffer_appender<remove_cvref_t<OutputIt>>::value) {
++    if (padding != 0 && fill_size == 1 && !is_constant_evaluated()) {
++      auto& buf = get_container(out);
++      size_t total = size + padding;
++      if (buf.capacity() >= buf.size() + total && buf.data() != nullptr) {
++        Char unit = specs.fill_unit<Char>();
++        size_t old = buf.size();
++        if (left_padding != 0) {
++          fill_mem(buf.data() + old, left_padding, unit);
++          buf.try_resize(old + left_padding);
++        }
++        it = f(it);
++        if (right_padding != 0) {
++          size_t mid = buf.size();
++          if (buf.capacity() >= mid + right_padding) {
++            fill_mem(buf.data() + mid, right_padding, unit);
++            buf.try_resize(mid + right_padding);
++          } else {
++            append_fill(buf, right_padding, unit);
++          }
++        }
++        return base_iterator(out, it);
++      }
++    }
++  }
+   if (left_padding != 0) it = fill<Char>(it, left_padding, specs);
+   it = f(it);
+   if (right_padding != 0) it = fill<Char>(it, right_padding, specs);
+@@ -2400,6 +2608,38 @@ FMT_CONSTEXPR auto write(OutputIt out, basic_string_view<Char> s,
+     return is_debug ? write_escaped_string(it, s) : copy<char>(s, it);
+   }
+ 
++  // ASCII code points are a single byte of display width 1. Skipping the
++  // UTF-8 walk matters: that walk dominates padding of ordinary text.
++  if (!is_debug) {
++    const char* data = s.data();
++    size_t size = s.size();
++    if (is_ascii(data, size)) {
++      if (specs.precision >= 0 && to_unsigned(specs.precision) < size)
++        size = to_unsigned(specs.precision);
++      if (specs.width == 0) {
++        auto it = reserve(out, size);
++        return copy<char>(data, data + size, it);
++      }
++      if constexpr (is_buffer_appender<remove_cvref_t<OutputIt>>::value) {
++        if (!is_constant_evaluated() && specs.fill_size() == 1) {
++          // Same shift table as write_padded with default align left.
++          unsigned spec_width = to_unsigned(specs.width);
++          size_t padding = spec_width > size ? spec_width - size : 0;
++          auto* shifts = "\x1f\x1f\x00\x01";
++          size_t left = padding >> shifts[static_cast<int>(specs.align())];
++          size_t right = padding - left;
++          if (try_append_padded(get_container(out), left, right, data, size,
++                                specs.fill_unit<char>()))
++            return out;
++        }
++      }
++      return write_padded<char>(
++          out, specs, size, size, [=](reserve_iterator<OutputIt> it) {
++            return copy<char>(data, data + size, it);
++          });
++    }
++  }
++
+   size_t display_width_limit =
+       specs.precision < 0 ? SIZE_MAX : to_unsigned(specs.precision);
+   size_t display_width =
+@@ -3989,12 +4229,214 @@ template <typename Char> struct udl_arg {
+ };
+ #endif  // FMT_USE_NONTYPE_TEMPLATE_ARGS
+ 
++// Sets a presentation type when it is valid for arg_type.
++FMT_CONSTEXPR inline auto set_presentation(format_specs& specs, type arg_type,
++                                           presentation_type t, int allowed)
++    -> bool {
++  if (!in(arg_type, allowed)) return false;
++  specs.set_type(t);
++  return true;
++}
++
++// Specs with a one-unit fill, a literal width and precision, and no dynamic
++// arguments. Anything else, including errors, returns nullptr so
++// parse_format_specs can handle it unchanged.
++template <typename Char>
++FMT_CONSTEXPR inline auto try_parse_simple_specs(const Char* begin,
++                                                 const Char* end,
++                                                 format_specs& specs,
++                                                 type arg_type) -> const Char* {
++  if (begin == end) return nullptr;
++  auto p = begin;
++  if (end - p > 1) {
++    auto align_next = parse_align(to_ascii(p[1]));
++    if (align_next != align::none) {
++      // Multi-unit fill and '{' are rejected or diagnosed by the slow path.
++      if (code_point_length(p) != 1 || *p == static_cast<Char>('{'))
++        return nullptr;
++      specs.set_fill(basic_string_view<Char>(p, 1));
++      specs.set_align(align_next);
++      p += 2;
++    } else {
++      auto align_here = parse_align(to_ascii(*p));
++      if (align_here != align::none) {
++        specs.set_align(align_here);
++        ++p;
++      }
++    }
++  } else {
++    auto align_here = parse_align(to_ascii(*p));
++    if (align_here != align::none) {
++      specs.set_align(align_here);
++      ++p;
++    }
++  }
++  if (p == end) return nullptr;
++
++  Char c = *p;
++  if (c == '+' || c == '-' || c == ' ') {
++    if (!in(arg_type, sint_set | float_set)) return nullptr;
++    if (c != '-') specs.set_sign(c == ' ' ? sign::space : sign::plus);
++    ++p;
++    if (p == end) return nullptr;
++    c = *p;
++  }
++  if (c == '#') {
++    if (!is_arithmetic_type(arg_type)) return nullptr;
++    specs.set_alt();
++    ++p;
++    if (p == end) return nullptr;
++    c = *p;
++  }
++  if (c == '0') {
++    if (!is_arithmetic_type(arg_type)) return nullptr;
++    // Ignore '0' when alignment was specified, matching std::format.
++    if (specs.align() == align::none) {
++      specs.set_align(align::numeric);
++      specs.set_fill('0');
++    }
++    ++p;
++    if (p == end) return nullptr;
++    c = *p;
++  }
++  // Width starts at '1'-'9'. A '0' here is only the zero flag, so a second
++  // '0' (as in "{:00}") is an error the slow path reports.
++  if (c >= '1' && c <= '9') {
++    int width = parse_nonnegative_int(p, end, -1);
++    if (width < 0) return nullptr;
++    specs.width = width;
++    if (p == end) return nullptr;
++    c = *p;
++  } else if (c == '{') {
++    return nullptr;
++  }
++  if (c == '.') {
++    if (!in(arg_type, float_set | string_set | cstring_set)) return nullptr;
++    ++p;
++    if (p == end) return nullptr;
++    c = *p;
++    if (c == '{') return nullptr;
++    if (c < '0' || c > '9') return nullptr;
++    int precision = parse_nonnegative_int(p, end, -1);
++    if (precision < 0) return nullptr;
++    specs.precision = precision;
++    if (p == end) return nullptr;
++    c = *p;
++  }
++  if (c == 'L') {
++    if (!is_arithmetic_type(arg_type)) return nullptr;
++    specs.set_localized();
++    ++p;
++    if (p == end) return nullptr;
++    c = *p;
++  }
++  if (c == '}') return p;
++  // A presentation type is the last specifier and must sit immediately
++  // before '}'.
++  if (p + 1 == end || p[1] != '}') return nullptr;
++
++  using pres = presentation_type;
++  constexpr auto integral_set = sint_set | uint_set | bool_set | char_set;
++  switch (to_ascii(c)) {
++  case 'd':
++    if (!set_presentation(specs, arg_type, pres::dec, integral_set))
++      return nullptr;
++    return p + 1;
++  case 'x':
++    if (!set_presentation(specs, arg_type, pres::hex, integral_set))
++      return nullptr;
++    return p + 1;
++  case 'X':
++    if (!set_presentation(specs, arg_type, pres::hex, integral_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'o':
++    if (!set_presentation(specs, arg_type, pres::oct, integral_set))
++      return nullptr;
++    return p + 1;
++  case 'b':
++    if (!set_presentation(specs, arg_type, pres::bin, integral_set))
++      return nullptr;
++    return p + 1;
++  case 'B':
++    if (!set_presentation(specs, arg_type, pres::bin, integral_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'e':
++    if (!set_presentation(specs, arg_type, pres::exp, float_set))
++      return nullptr;
++    return p + 1;
++  case 'E':
++    if (!set_presentation(specs, arg_type, pres::exp, float_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'f':
++    if (!set_presentation(specs, arg_type, pres::fixed, float_set))
++      return nullptr;
++    return p + 1;
++  case 'F':
++    if (!set_presentation(specs, arg_type, pres::fixed, float_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'g':
++    if (!set_presentation(specs, arg_type, pres::general, float_set))
++      return nullptr;
++    return p + 1;
++  case 'G':
++    if (!set_presentation(specs, arg_type, pres::general, float_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'a':
++    if (!set_presentation(specs, arg_type, pres::hexfloat, float_set))
++      return nullptr;
++    return p + 1;
++  case 'A':
++    if (!set_presentation(specs, arg_type, pres::hexfloat, float_set))
++      return nullptr;
++    specs.set_upper();
++    return p + 1;
++  case 'c':
++    if (arg_type == type::bool_type ||
++        !set_presentation(specs, arg_type, pres::chr, integral_set))
++      return nullptr;
++    return p + 1;
++  case 's':
++    if (!set_presentation(specs, arg_type, pres::string,
++                          bool_set | string_set | cstring_set))
++      return nullptr;
++    return p + 1;
++  case 'p':
++    if (!set_presentation(specs, arg_type, pres::pointer,
++                          pointer_set | cstring_set))
++      return nullptr;
++    return p + 1;
++  case '?':
++    if (!set_presentation(specs, arg_type, pres::debug,
++                          char_set | string_set | cstring_set))
++      return nullptr;
++    return p + 1;
++  default:
++    return nullptr;
++  }
++}
++
+ template <typename Char = char> struct format_handler {
+   parse_context<Char> parse_ctx;
+   buffered_context<Char> ctx;
+ 
+-  void on_text(const Char* begin, const Char* end) {
+-    copy_noinline<Char>(begin, end, ctx.out());
++  FMT_INLINE void on_text(const Char* begin, const Char* end) {
++    if (begin == end) return;
++    auto& buf = get_container(ctx.out());
++    if (begin + 1 == end) {
++      buf.push_back(*begin);
++      return;
++    }
++    buf.append(begin, end);
+   }
+ 
+   FMT_CONSTEXPR auto on_arg_id() -> int { return parse_ctx.next_arg_id(); }
+@@ -4013,13 +4455,9 @@ template <typename Char = char> struct format_handler {
+     ctx.arg(id).visit(default_arg_formatter<Char>{ctx.out()});
+   }
+ 
+-  auto on_format_specs(int id, const Char* begin, const Char* end)
+-      -> const Char* {
+-    auto arg = ctx.arg(id);
+-    if (!arg) report_error("argument not found");
+-    // Not using a visitor for custom types gives better codegen.
+-    if (arg.format_custom(begin, parse_ctx, ctx)) return parse_ctx.begin();
+-
++  FMT_NOINLINE auto format_specs_fallback(
++      const basic_format_arg<buffered_context<Char>>& arg, const Char* begin,
++      const Char* end) -> const Char* {
+     auto specs = dynamic_format_specs<Char>();
+     begin = parse_format_specs(begin, end, specs, parse_ctx, arg.type());
+     if (specs.dynamic()) {
+@@ -4028,11 +4466,26 @@ template <typename Char = char> struct format_handler {
+       handle_dynamic_spec(specs.dynamic_precision(), specs.precision,
+                           specs.precision_ref, ctx);
+     }
+-
+     arg.visit(arg_formatter<Char>{ctx.out(), specs, ctx.locale()});
+     return begin;
+   }
+ 
++  auto on_format_specs(int id, const Char* begin, const Char* end)
++      -> const Char* {
++    auto arg = ctx.arg(id);
++    if (!arg) report_error("argument not found");
++    // Not using a visitor for custom types gives better codegen.
++    if (arg.format_custom(begin, parse_ctx, ctx)) return parse_ctx.begin();
++
++    auto specs = format_specs();
++    if (const Char* parsed =
++            try_parse_simple_specs(begin, end, specs, arg.type())) {
++      arg.visit(arg_formatter<Char>{ctx.out(), specs, ctx.locale()});
++      return parsed;
++    }
++    return format_specs_fallback(arg, begin, end);
++  }
++
+   FMT_NORETURN void on_error(const char* message) { report_error(message); }
+ };
+ 
+@@ -4608,7 +5061,14 @@ FMT_API auto vformat(string_view fmt, format_args args) -> std::string;
+ template <typename... T>
+ FMT_NODISCARD FMT_INLINE auto format(format_string<T...> fmt, T&&... args)
+     -> std::string {
++#if FMT_USE_PADDED_FAST
++  auto buf = memory_buffer();
++  if (!detail::try_padded_format<T...>(buf, fmt.plan, fmt.str.data(), args...))
++    detail::vformat_to(buf, fmt.str, vargs<T...>{{args...}}, {});
++  return {buf.data(), buf.size()};
++#else
+   return vformat(fmt.str, vargs<T...>{{args...}});
++#endif
+ }
+ 
+ /**

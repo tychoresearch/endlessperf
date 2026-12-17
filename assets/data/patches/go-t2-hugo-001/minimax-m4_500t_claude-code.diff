@@ -1,0 +1,1055 @@
+diff --git a/common/hreflect/helpers.go b/common/hreflect/helpers.go
+index b5a8bac..a2953f9 100644
+--- a/common/hreflect/helpers.go
++++ b/common/hreflect/helpers.go
+@@ -23,7 +23,6 @@ import (
+ 	"time"
+ 
+ 	"github.com/gohugoio/hugo/common/htime"
+-	"github.com/gohugoio/hugo/common/maps"
+ 	"github.com/gohugoio/hugo/common/types"
+ )
+ 
+@@ -119,17 +118,10 @@ func IsTruthfulValue(val reflect.Value) (truth bool) {
+ 	return
+ }
+ 
+-type methodKey struct {
+-	typ  reflect.Type
+-	name string
+-}
+-
+-type methods struct {
+-	sync.RWMutex
+-	cache map[methodKey]int
+-}
+-
+-var methodCache = &methods{cache: make(map[methodKey]int)}
++// methodCache maps a type to the method indexes by name.
++// This is read for every method call in a template, so we want the lookups to be lock free.
++// The inner maps are immutable once stored.
++var methodCache sync.Map // map[reflect.Type]map[string]int
+ 
+ // GetMethodByName is the same as reflect.Value.MethodByName, but it caches the
+ // type lookup.
+@@ -146,29 +138,29 @@ func GetMethodByName(v reflect.Value, name string) reflect.Value {
+ // GetMethodIndexByName returns the index of the method with the given name, or
+ // -1 if no such method exists.
+ func GetMethodIndexByName(tp reflect.Type, name string) int {
+-	k := methodKey{tp, name}
+-	methodCache.RLock()
+-	index, found := methodCache.cache[k]
+-	methodCache.RUnlock()
+-	if found {
+-		return index
++	var cache map[string]int
++	if v, found := methodCache.Load(tp); found {
++		cache = v.(map[string]int)
++		if index, found := cache[name]; found {
++			return index
++		}
+ 	}
+ 
+-	methodCache.Lock()
+-	defer methodCache.Unlock()
+-
+ 	m, ok := tp.MethodByName(name)
+-	index = m.Index
++	index := m.Index
+ 	if !ok {
+ 		index = -1
+ 	}
+-	methodCache.cache[k] = index
+ 
+-	if !ok {
+-		return -1
++	// Copy on write, as the current map may be read concurrently.
++	updated := make(map[string]int, len(cache)+1)
++	for k, v := range cache {
++		updated[k] = v
+ 	}
++	updated[name] = index
++	methodCache.Store(tp, updated)
+ 
+-	return m.Index
++	return index
+ }
+ 
+ var (
+@@ -253,7 +245,9 @@ func indirectInterface(v reflect.Value) reflect.Value {
+ 
+ var contextInterface = reflect.TypeOf((*context.Context)(nil)).Elem()
+ 
+-var isContextCache = maps.NewCache[reflect.Type, bool]()
++// This is read for every function and method call in a template,
++// so we want the lookups to be lock free.
++var isContextCache sync.Map // map[reflect.Type]bool
+ 
+ type k string
+ 
+@@ -268,7 +262,21 @@ func IsContextType(tp reflect.Type) bool {
+ 		return true
+ 	}
+ 
+-	return isContextCache.GetOrCreate(tp, func() bool {
+-		return tp.Implements(contextInterface)
+-	})
++	// An unnamed type of these kinds (e.g. []any, map[string]any) cannot have methods,
++	// so it cannot implement context.Context.
++	switch tp.Kind() {
++	case reflect.Array, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.Struct:
++		if tp.Name() == "" {
++			return false
++		}
++	}
++
++	if v, found := isContextCache.Load(tp); found {
++		return v.(bool)
++	}
++
++	isContext := tp.Implements(contextInterface)
++	isContextCache.Store(tp, isContext)
++
++	return isContext
+ }
+diff --git a/common/hugio/hasBytesWriter.go b/common/hugio/hasBytesWriter.go
+index 5148c82..dc74b9d 100644
+--- a/common/hugio/hasBytesWriter.go
++++ b/common/hugio/hasBytesWriter.go
+@@ -23,8 +23,10 @@ type HasBytesWriter struct {
+ 	Match   bool
+ 	Pattern []byte
+ 
+-	i    int
+ 	done bool
++
++	// The tail of the stream written so far, at most len(Pattern)-1 bytes.
++	// This is what we need to detect a pattern straddling two writes.
+ 	buff []byte
+ }
+ 
+@@ -33,25 +35,42 @@ func (h *HasBytesWriter) Write(p []byte) (n int, err error) {
+ 		return len(p), nil
+ 	}
+ 
+-	if len(h.buff) == 0 {
+-		h.buff = make([]byte, len(h.Pattern)*2)
++	if len(h.Pattern) == 0 {
++		h.Match = true
++		h.done = true
++		return len(p), nil
+ 	}
+ 
+-	for i := range p {
+-		h.buff[h.i] = p[i]
+-		h.i++
+-		if h.i == len(h.buff) {
+-			// Shift left.
+-			copy(h.buff, h.buff[len(h.buff)/2:])
+-			h.i = len(h.buff) / 2
++	// A match may straddle two writes, so also check the tail of the
++	// previous write together with the start of this one.
++	keep := len(h.Pattern) - 1
++	if len(h.buff) > 0 {
++		n := len(p)
++		if n > keep {
++			n = keep
+ 		}
+-
+-		if bytes.Contains(h.buff, h.Pattern) {
++		if bytes.Contains(append(h.buff, p[:n]...), h.Pattern) {
+ 			h.Match = true
+ 			h.done = true
+ 			return len(p), nil
+ 		}
+ 	}
+ 
++	if bytes.Contains(p, h.Pattern) {
++		h.Match = true
++		h.done = true
++		return len(p), nil
++	}
++
++	// Keep the tail of this write for the next one.
++	if len(p) >= keep {
++		h.buff = append(h.buff[:0], p[len(p)-keep:]...)
++	} else {
++		h.buff = append(h.buff, p...)
++		if len(h.buff) > keep {
++			h.buff = append(h.buff[:0], h.buff[len(h.buff)-keep:]...)
++		}
++	}
++
+ 	return len(p), nil
+ }
+diff --git a/config/allconfig/configlanguage.go b/config/allconfig/configlanguage.go
+index 38d2309..e8f3618 100644
+--- a/config/allconfig/configlanguage.go
++++ b/config/allconfig/configlanguage.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/gohugoio/hugo/config"
+ 	"github.com/gohugoio/hugo/identity"
+ 	"github.com/gohugoio/hugo/langs"
++	"github.com/gohugoio/hugo/markup/markup_config"
+ )
+ 
+ type ConfigLanguage struct {
+@@ -148,6 +149,13 @@ func (c ConfigLanguage) ContentTypes() config.ContentTypesProvider {
+ 	return c.config.C.ContentTypes
+ }
+ 
++// MarkupConfig returns the markup configuration.
++// Note that this is a hot path (called for every page), so we want to avoid
++// the interface conversion in GetConfigSection.
++func (c ConfigLanguage) MarkupConfig() markup_config.Config {
++	return c.config.Markup
++}
++
+ // GetConfigSection is mostly used in tests. The switch statement isn't complete, but what's in use.
+ func (c ConfigLanguage) GetConfigSection(s string) any {
+ 	switch s {
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..a2bafb5 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -104,6 +104,10 @@ type pageMap struct {
+ 
+ 	contentDataFileSeenItems *maps.Cache[string, map[uint64]bool]
+ 
++	// A lazily created reverse index of treeTaxonomyEntries, see getTaxonomyEntriesIndex.
++	taxonomyEntriesIndex   atomic.Pointer[taxonomyEntriesIndex]
++	taxonomyEntriesIndexMu sync.Mutex
++
+ 	cfg contentMapConfig
+ }
+ 
+@@ -446,34 +450,130 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ }
+ 
+ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+-	prefix := paths.AddLeadingSlash(taxonomy)
++	idx := m.getTaxonomyEntriesIndex()
++	entries := idx.byPage[path]
++	if entries == nil {
++		return nil
++	}
+ 
+-	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+-		var pas page.Pages
++	viewi := idx.viewIndex(paths.AddLeadingSlash(taxonomy))
++	if viewi < 0 {
++		return nil
++	}
+ 
+-		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+-			paths.AddTrailingSlash(prefix),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
+-				return false, nil
+-			},
+-		)
+-		if err != nil {
+-			return nil, err
++	// The terms for a page and taxonomy never change for a given version of the
++	// taxonomy entries, so we cache the sorted result.
++	if v := entries.terms[viewi].Load(); v != nil {
++		return *v
++	}
++
++	var pas page.Pages
++	for _, e := range entries.entries {
++		if e.view == viewi {
++			pas = append(pas, e.n.term)
+ 		}
++	}
+ 
+-		page.SortByDefault(pas)
++	page.SortByDefault(pas)
+ 
+-		return pas, nil
+-	})
+-	if err != nil {
+-		panic(err)
++	entries.terms[viewi].Store(&pas)
++
++	return pas
++}
++
++// taxonomyEntry is a taxonomy entry in treeTaxonomyEntries (e.g. "/tags/blue/page1")
++// and the index of the taxonomy (view) it belongs to.
++type taxonomyEntry struct {
++	view int
++	n    *weightedContentNode
++}
++
++// pageTaxonomyEntries holds all the taxonomy entries for a page.
++type pageTaxonomyEntries struct {
++	entries []taxonomyEntry
++
++	// The terms for each taxonomy, sorted, lazily created.
++	terms []atomic.Pointer[page.Pages]
++}
++
++// taxonomyEntriesIndex is a reverse index of treeTaxonomyEntries keyed by the path of
++// the page the entries belong to. It's a snapshot of the tree, valid for one version of it.
++type taxonomyEntriesIndex struct {
++	version uint64
++	views   []viewName
++	byPage  map[string]*pageTaxonomyEntries
++}
++
++// viewIndex returns the index of the taxonomy with the given tree key (e.g. "/tags"),
++// or -1 if not found.
++func (idx *taxonomyEntriesIndex) viewIndex(treeKey string) int {
++	for i, v := range idx.views {
++		if v.pluralTreeKey == treeKey {
++			return i
++		}
+ 	}
++	return -1
++}
+ 
+-	return v
++// getTaxonomyEntriesIndex returns the reverse index of the taxonomy entries for the current
++// version of the treeTaxonomyEntries tree, creating it if needed.
++//
++// The tree is keyed by taxonomy, term and page (e.g. "/tags/blue/page1"), so looking up
++// the terms for a page without this index would need to walk all entries in the taxonomy.
++func (m *pageMap) getTaxonomyEntriesIndex() *taxonomyEntriesIndex {
++	tree := m.treeTaxonomyEntries
++	version := tree.Version()
++	if idx := m.taxonomyEntriesIndex.Load(); idx != nil && idx.version == version {
++		return idx
++	}
++
++	m.taxonomyEntriesIndexMu.Lock()
++	defer m.taxonomyEntriesIndexMu.Unlock()
++
++	for {
++		version = tree.Version()
++		if idx := m.taxonomyEntriesIndex.Load(); idx != nil && idx.version == version {
++			return idx
++		}
++
++		views := m.cfg.taxonomyConfig.views
++		idx := &taxonomyEntriesIndex{version: version, views: views, byPage: make(map[string]*pageTaxonomyEntries)}
++		for viewi, viewName := range views {
++			w := &doctree.NodeShiftTreeWalker[contentNodeI]{
++				Tree:   m.treePages,
++				Prefix: paths.AddTrailingSlash(viewName.pluralTreeKey),
++				Handle: func(s string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
++					if n.(*pageState).Kind() != kinds.KindTerm {
++						return false, nil
++					}
++					// The keys of the entries below a term are the term's key + the page's path.
++					return false, tree.WalkPrefix(
++						doctree.LockTypeRead,
++						paths.AddTrailingSlash(s),
++						func(ss string, wn *weightedContentNode) (bool, error) {
++							pagePath := ss[len(s):]
++							entries := idx.byPage[pagePath]
++							if entries == nil {
++								entries = &pageTaxonomyEntries{terms: make([]atomic.Pointer[page.Pages], len(views))}
++								idx.byPage[pagePath] = entries
++							}
++							entries.entries = append(entries.entries, taxonomyEntry{view: viewi, n: wn})
++							return false, nil
++						},
++					)
++				},
++			}
++			if err := w.Walk(context.Background()); err != nil {
++				panic(err)
++			}
++		}
++
++		if tree.Version() == version {
++			m.taxonomyEntriesIndex.Store(idx)
++			return idx
++		}
++		// The tree was modified while we were building the index, try again.
++	}
+ }
+ 
+ func (m *pageMap) forEachResourceInPage(
+@@ -1557,6 +1657,14 @@ func (sa *sitePagesAssembler) assembleTermsAndTranslations() error {
+ 	)
+ 
+ 	lockType := doctree.LockTypeWrite
++
++	// The term pages are usually shared by many pages, so cache the lookup.
++	type termInfo struct {
++		key  string
++		page *pageState
++	}
++	terms := make(map[string]termInfo)
++
+ 	w := &doctree.NodeShiftTreeWalker[contentNodeI]{
+ 		Tree:     pages,
+ 		LockType: lockType,
+@@ -1589,30 +1697,35 @@ func (sa *sitePagesAssembler) assembleTermsAndTranslations() error {
+ 						continue
+ 					}
+ 					viewTermKey := "/" + viewName.plural + "/" + v
+-					pi := sa.Site.Conf.PathParser().Parse(files.ComponentFolderContent, viewTermKey+"/_index.md")
+-					term := pages.Get(pi.Base())
+-					if term == nil {
+-						m := &pageMeta{
+-							term:     v,
+-							singular: viewName.singular,
+-							s:        sa.Site,
+-							pathInfo: pi,
+-							pageMetaParams: &pageMetaParams{
+-								pageConfig: &pagemeta.PageConfig{
+-									Kind: kinds.KindTerm,
++					term, found := terms[viewTermKey]
++					if !found {
++						pi := sa.Site.Conf.PathParser().Parse(files.ComponentFolderContent, viewTermKey+"/_index.md")
++						t := pages.Get(pi.Base())
++						if t == nil {
++							m := &pageMeta{
++								term:     v,
++								singular: viewName.singular,
++								s:        sa.Site,
++								pathInfo: pi,
++								pageMetaParams: &pageMetaParams{
++									pageConfig: &pagemeta.PageConfig{
++										Kind: kinds.KindTerm,
++									},
+ 								},
+-							},
+-						}
+-						n, pi, err := sa.h.newPage(m)
+-						if err != nil {
+-							return false, err
++							}
++							n, pi, err := sa.h.newPage(m)
++							if err != nil {
++								return false, err
++							}
++							pages.InsertIntoValuesDimension(pi.Base(), n)
++							t = pages.Get(pi.Base())
++						} else {
++							m := t.(*pageState).m
++							m.term = v
++							m.singular = viewName.singular
+ 						}
+-						pages.InsertIntoValuesDimension(pi.Base(), n)
+-						term = pages.Get(pi.Base())
+-					} else {
+-						m := term.(*pageState).m
+-						m.term = v
+-						m.singular = viewName.singular
++						term = termInfo{key: pi.Base(), page: t.(*pageState)}
++						terms[viewTermKey] = term
+ 					}
+ 
+ 					if s == "" {
+@@ -1620,12 +1733,12 @@ func (sa *sitePagesAssembler) assembleTermsAndTranslations() error {
+ 						s = "/"
+ 					}
+ 
+-					key := pi.Base() + s
++					key := term.key + s
+ 
+ 					entries.Insert(key, &weightedContentNode{
+ 						weight: weight,
+ 						n:      n,
+-						term:   &pageWithOrdinal{pageState: term.(*pageState), ordinal: i},
++						term:   &pageWithOrdinal{pageState: term.page, ordinal: i},
+ 					})
+ 				}
+ 			}
+diff --git a/hugolib/doctree/simpletree.go b/hugolib/doctree/simpletree.go
+index 2193c08..9cdc9ac 100644
+--- a/hugolib/doctree/simpletree.go
++++ b/hugolib/doctree/simpletree.go
+@@ -15,6 +15,7 @@ package doctree
+ 
+ import (
+ 	"sync"
++	"sync/atomic"
+ 
+ 	radix "github.com/armon/go-radix"
+ )
+@@ -37,6 +38,11 @@ type SimpleTree[T comparable] struct {
+ 	mu   sync.RWMutex
+ 	tree *radix.Tree
+ 	zero T
++
++	// Incremented on every modification of the tree.
++	// This allows derived data structures (e.g. lookup indexes) to detect
++	// that they need to be rebuilt.
++	version atomic.Uint64
+ }
+ 
+ func (tree *SimpleTree[T]) Get(s string) T {
+@@ -64,9 +70,28 @@ func (tree *SimpleTree[T]) Insert(s string, v T) T {
+ 	defer tree.mu.Unlock()
+ 
+ 	tree.tree.Insert(s, v)
++	tree.version.Add(1)
+ 	return v
+ }
+ 
++// Version returns a counter that is incremented every time the tree is modified.
++func (tree *SimpleTree[T]) Version() uint64 {
++	return tree.version.Load()
++}
++
++// delete removes s from the tree.
++func (tree *SimpleTree[T]) delete(s string) {
++	tree.tree.Delete(s)
++	tree.version.Add(1)
++}
++
++// deletePrefix removes all keys with the given prefix from the tree.
++func (tree *SimpleTree[T]) deletePrefix(prefix string) int {
++	n := tree.tree.DeletePrefix(prefix)
++	tree.version.Add(1)
++	return n
++}
++
+ func (tree *SimpleTree[T]) Lock(lockType LockType) func() {
+ 	switch lockType {
+ 	case LockTypeNone:
+diff --git a/hugolib/doctree/support.go b/hugolib/doctree/support.go
+index adcc3b0..53db557 100644
+--- a/hugolib/doctree/support.go
++++ b/hugolib/doctree/support.go
+@@ -35,8 +35,10 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 	if ctx.eventHandlers == nil {
+ 		ctx.eventHandlers = make(eventHandlers[T])
+ 	}
+-	if ctx.eventHandlers[event] == nil {
+-		ctx.eventHandlers[event] = make([]func(*Event[T]), 0)
++	tree := ctx.eventHandlers[event]
++	if tree == nil {
++		tree = radix.New()
++		ctx.eventHandlers[event] = tree
+ 	}
+ 
+ 	// We want to match all above the path, so we need to exclude any similar named siblings.
+@@ -44,14 +46,11 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 		path += "/"
+ 	}
+ 
+-	ctx.eventHandlers[event] = append(
+-		ctx.eventHandlers[event], func(e *Event[T]) {
+-			// Propagate events up the tree only.
+-			if strings.HasPrefix(e.Path, path) {
+-				handler(e)
+-			}
+-		},
+-	)
++	var handlers []func(*Event[T])
++	if v, ok := tree.Get(path); ok {
++		handlers = v.([]func(*Event[T]))
++	}
++	tree.Insert(path, append(handlers, handler))
+ }
+ 
+ // AddPostHook adds a post hook to the tree.
+@@ -199,7 +198,9 @@ type WalkContext[T any] struct {
+ 	HooksPost []func() error
+ }
+ 
+-type eventHandlers[T any] map[string][]func(*Event[T])
++// eventHandlers holds the handlers for each event name in a tree keyed by the path
++// they are listening to (with a trailing slash).
++type eventHandlers[T any] map[string]*radix.Tree
+ 
+ func cleanKey(key string) string {
+ 	if key == "/" {
+@@ -217,14 +218,34 @@ func (ctx *WalkContext[T]) HandleEvents() error {
+ 		event := ctx.events[0]
+ 		ctx.events = ctx.events[1:]
+ 
+-		// Loop the event handlers in reverse order so
+-		// that events created by the handlers themselves will
+-		// be picked up further up the tree.
+-		for i := len(ctx.eventHandlers[event.Name]) - 1; i >= 0; i-- {
+-			ctx.eventHandlers[event.Name][i](event)
+-			if event.stopPropagation {
++		tree := ctx.eventHandlers[event.Name]
++		if tree == nil {
++			continue
++		}
++
++		// The handlers that should get this event are the ones registered for
++		// the event's path or any of its ancestors. We loop the event handlers in
++		// reverse order so that events created by the handlers themselves will
++		// be picked up further up the tree, starting with the most specific match.
++		s := event.Path
++		for {
++			key, v, found := tree.LongestPrefix(s)
++			if !found {
++				break
++			}
++			handlers := v.([]func(*Event[T]))
++			for i := len(handlers) - 1; i >= 0; i-- {
++				handlers[i](event)
++				if event.stopPropagation {
++					break
++				}
++			}
++			if event.stopPropagation || key == "/" {
+ 				break
+ 			}
++			// All keys in the tree ends with a slash, so stripping it gives us
++			// a shorter prefix to continue the search for ancestors with.
++			s = key[:len(key)-1]
+ 		}
+ 	}
+ 	return nil
+diff --git a/hugolib/doctree/treeshifttree.go b/hugolib/doctree/treeshifttree.go
+index cd13b9f..3821c98 100644
+--- a/hugolib/doctree/treeshifttree.go
++++ b/hugolib/doctree/treeshifttree.go
+@@ -60,7 +60,7 @@ func (t *TreeShiftTree[T]) DeleteAllFunc(s string, f func(s string, v T) bool) {
+ 		if v := tt.Get(s); v != t.zero {
+ 			if f(s, v) {
+ 				// Delete.
+-				tt.tree.Delete(s)
++				tt.delete(s)
+ 			}
+ 		}
+ 	}
+@@ -101,14 +101,19 @@ func (t *TreeShiftTree[T]) LenRaw() int {
+ 
+ func (t *TreeShiftTree[T]) Delete(key string) {
+ 	for _, tt := range t.trees {
+-		tt.tree.Delete(key)
++		tt.delete(key)
+ 	}
+ }
+ 
+ func (t *TreeShiftTree[T]) DeletePrefix(prefix string) int {
+ 	var count int
+ 	for _, tt := range t.trees {
+-		count += tt.tree.DeletePrefix(prefix)
++		count += tt.deletePrefix(prefix)
+ 	}
+ 	return count
+ }
++
++// Version returns a counter that is incremented every time the tree in the current dimension is modified.
++func (t *TreeShiftTree[T]) Version() uint64 {
++	return t.trees[t.v].Version()
++}
+diff --git a/hugolib/page__content.go b/hugolib/page__content.go
+index 1119a8a..25f0085 100644
+--- a/hugolib/page__content.go
++++ b/hugolib/page__content.go
+@@ -19,10 +19,10 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"html/template"
+-	"io"
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"unicode/utf8"
+ 
+ 	"github.com/bep/logg"
+@@ -458,6 +458,13 @@ func (c *contentParseInfo) contentSource(s resource.StaleInfo) ([]byte, error) {
+ 	return v.Value, nil
+ }
+ 
++// Used to read the content files without the allocation overhead of io.ReadAll.
++var sourceBufferPool = &sync.Pool{
++	New: func() any {
++		return bytes.NewBuffer(make([]byte, 0, 4096))
++	},
++}
++
+ func (c *contentParseInfo) readSourceAll() ([]byte, error) {
+ 	if c.openSource == nil {
+ 		return []byte{}, nil
+@@ -468,7 +475,19 @@ func (c *contentParseInfo) readSourceAll() ([]byte, error) {
+ 	}
+ 	defer r.Close()
+ 
+-	return io.ReadAll(r)
++	buf := sourceBufferPool.Get().(*bytes.Buffer)
++	buf.Reset()
++	defer sourceBufferPool.Put(buf)
++
++	if _, err := buf.ReadFrom(r); err != nil {
++		return nil, err
++	}
++
++	// The buffer is reused, so return a copy.
++	b := make([]byte, buf.Len())
++	copy(b, buf.Bytes())
++
++	return b, nil
+ }
+ 
+ type contentTableOfContents struct {
+diff --git a/hugolib/page__meta.go b/hugolib/page__meta.go
+index fbc1a8a..d97a181 100644
+--- a/hugolib/page__meta.go
++++ b/hugolib/page__meta.go
+@@ -399,15 +399,17 @@ func (ps *pageState) setMetaPost(cascade map[page.PageMatcher]maps.Params) error
+ 
+ func (p *pageState) setMetaPostParams() error {
+ 	pm := p.m
+-	var mtime time.Time
++	var mtimeFunc func() time.Time
+ 	var contentBaseName string
+ 	var ext string
+ 	var isContentAdapter bool
+ 	if p.File() != nil {
+ 		isContentAdapter = p.File().IsContentAdapter()
+ 		contentBaseName = p.File().ContentBaseName()
+-		if p.File().FileInfo() != nil {
+-			mtime = p.File().FileInfo().ModTime()
++		if fi := p.File().FileInfo(); fi != nil {
++			// Note that this may require a stat syscall, so it's fetched lazily;
++			// it's only needed if the dates cannot be resolved from the front matter.
++			mtimeFunc = fi.ModTime
+ 		}
+ 		if !isContentAdapter {
+ 			ext = p.File().Ext()
+@@ -422,7 +424,7 @@ func (p *pageState) setMetaPostParams() error {
+ 	descriptor := &pagemeta.FrontMatterDescriptor{
+ 		PageConfig:    pm.pageConfig,
+ 		BaseFilename:  contentBaseName,
+-		ModTime:       mtime,
++		ModTimeFunc:   mtimeFunc,
+ 		GitAuthorDate: gitAuthorDate,
+ 		Location:      langs.GetLocation(pm.s.Language()),
+ 	}
+diff --git a/markup/converter/converter.go b/markup/converter/converter.go
+index 57980f1..eddec48 100644
+--- a/markup/converter/converter.go
++++ b/markup/converter/converter.go
+@@ -38,6 +38,10 @@ type ProviderConfig struct {
+ }
+ 
+ func (p ProviderConfig) MarkupConfig() markup_config.Config {
++	if c, ok := p.Conf.(interface{ MarkupConfig() markup_config.Config }); ok {
++		// Fast path, avoiding the interface conversion in GetConfigSection.
++		return c.MarkupConfig()
++	}
+ 	return p.Conf.GetConfigSection("markup").(markup_config.Config)
+ }
+ 
+diff --git a/markup/goldmark/convert.go b/markup/goldmark/convert.go
+index 1c0d228..8332112 100644
+--- a/markup/goldmark/convert.go
++++ b/markup/goldmark/convert.go
+@@ -15,7 +15,10 @@
+ package goldmark
+ 
+ import (
++	"bufio"
+ 	"bytes"
++	"io"
++	"sync"
+ 
+ 	"github.com/gohugoio/hugo-goldmark-extensions/extras"
+ 	"github.com/gohugoio/hugo-goldmark-extensions/passthrough"
+@@ -45,6 +48,28 @@ const (
+ 	internalAttrPrefix = "_h__"
+ )
+ 
++// Goldmark wraps its destination in a bufio.Writer with the default buffer size.
++// By handing it one from a pool we avoid allocating a new buffer for every render.
++var bufioWriterPool = &sync.Pool{
++	New: func() any {
++		return bufio.NewWriter(io.Discard)
++	},
++}
++
++// getBufioWriter returns a buffered writer for w, ready to use.
++func getBufioWriter(w io.Writer) *bufio.Writer {
++	bw := bufioWriterPool.Get().(*bufio.Writer)
++	bw.Reset(w)
++	return bw
++}
++
++// putBufioWriter returns bw to the pool.
++func putBufioWriter(bw *bufio.Writer) {
++	// Don't hold on to the writer's destination.
++	bw.Reset(io.Discard)
++	bufioWriterPool.Put(bw)
++}
++
+ // Provider is the package entry point.
+ var Provider converter.ProviderProvider = provide{}
+ 
+@@ -279,7 +304,9 @@ func (c *goldmarkConverter) Parse(ctx converter.RenderContext) (converter.Result
+ 
+ func (c *goldmarkConverter) Render(ctx converter.RenderContext, doc any) (converter.ResultRender, error) {
+ 	n := doc.(ast.Node)
+-	buf := &render.BufWriter{Buffer: &bytes.Buffer{}}
++	// The rendered HTML is usually a little bigger than the source,
++	// so start out with a buffer that's big enough for the typical case.
++	buf := &render.BufWriter{Buffer: bytes.NewBuffer(make([]byte, 0, len(ctx.Src)+len(ctx.Src)/2))}
+ 
+ 	rcx := &render.RenderContextDataHolder{
+ 		Rctx: ctx,
+diff --git a/markup/goldmark/toc.go b/markup/goldmark/toc.go
+index b0f7e70..6da0a97 100644
+--- a/markup/goldmark/toc.go
++++ b/markup/goldmark/toc.go
+@@ -53,6 +53,10 @@ func (t *tocTransformer) Transform(n *ast.Document, reader text.Reader, pc parse
+ 		headingText bytes.Buffer
+ 	)
+ 
++	// Goldmark wraps its destination in a bufio.Writer, so give it one from the pool.
++	headingWriter := getBufioWriter(&headingText)
++	defer putBufioWriter(headingWriter)
++
+ 	ast.Walk(n, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+ 		s := ast.WalkStatus(ast.WalkContinue)
+ 		if n.Kind() == ast.KindHeading {
+@@ -93,7 +97,7 @@ func (t *tocTransformer) Transform(n *ast.Document, reader text.Reader, pc parse
+ 			ast.KindEmphasis,
+ 			strikethroughAst.KindStrikethrough,
+ 			emojiAst.KindEmoji:
+-			err := t.r.Render(&headingText, reader.Source(), n)
++			err := t.r.Render(headingWriter, reader.Source(), n)
+ 			if err != nil {
+ 				return s, err
+ 			}
+@@ -104,7 +108,7 @@ func (t *tocTransformer) Transform(n *ast.Document, reader text.Reader, pc parse
+ 			ast.KindRawHTML,
+ 			ast.KindText,
+ 			ast.KindString:
+-			err := t.r.Render(&headingText, reader.Source(), n)
++			err := t.r.Render(headingWriter, reader.Source(), n)
+ 			if err != nil {
+ 				return s, err
+ 			}
+diff --git a/resources/page/pagemeta/page_frontmatter.go b/resources/page/pagemeta/page_frontmatter.go
+index c901ab5..d25691b 100644
+--- a/resources/page/pagemeta/page_frontmatter.go
++++ b/resources/page/pagemeta/page_frontmatter.go
+@@ -329,6 +329,11 @@ type FrontMatterDescriptor struct {
+ 	// The content file's mod time.
+ 	ModTime time.Time
+ 
++	// Optional lazy variant of ModTime.
++	// Getting the mod time of a file may require a stat syscall, and it's only
++	// needed if the dates cannot be resolved from the front matter or the filename.
++	ModTimeFunc func() time.Time
++
+ 	// May be set from the author date in Git.
+ 	GitAuthorDate time.Time
+ 
+@@ -765,10 +770,14 @@ func (f *frontmatterFieldHandlers) newDateFilenameHandler(setter func(d *FrontMa
+ 
+ func (f *frontmatterFieldHandlers) newDateModTimeHandler(setter func(d *FrontMatterDescriptor, t time.Time)) frontMatterFieldHandler {
+ 	return func(d *FrontMatterDescriptor) (bool, error) {
+-		if d.ModTime.IsZero() {
++		modTime := d.ModTime
++		if modTime.IsZero() && d.ModTimeFunc != nil {
++			modTime = d.ModTimeFunc()
++		}
++		if modTime.IsZero() {
+ 			return false, nil
+ 		}
+-		setter(d, d.ModTime)
++		setter(d, modTime)
+ 		return true, nil
+ 	}
+ }
+diff --git a/resources/page/pages_sort.go b/resources/page/pages_sort.go
+index 3f48757..64160f3 100644
+--- a/resources/page/pages_sort.go
++++ b/resources/page/pages_sort.go
+@@ -76,6 +76,82 @@ func (by pageBy) Sort(pages Pages) {
+ 	sort.Stable(ps)
+ }
+ 
++// defaultSortKey holds the values DefaultPageSort needs from a page.
++// Fetching these through the Page interface for every comparison is expensive,
++// so we fetch them once per page and sort a slice of these instead.
++type defaultSortKey struct {
++	page    Page
++	date    int64
++	weight  int
++	ordinal int
++	weight0 int
++}
++
++func newDefaultSortKey(p Page) defaultSortKey {
++	k := defaultSortKey{
++		page:    p,
++		date:    p.Date().Unix(),
++		weight:  p.Weight(),
++		ordinal: -1,
++		weight0: -1,
++	}
++	if o, ok := p.(collections.Order); ok {
++		k.ordinal = o.Ordinal()
++	}
++	if w, ok := p.(resource.Weight0Provider); ok {
++		k.weight0 = w.Weight0()
++	}
++	return k
++}
++
++// less reports whether k1 sorts before k2, see DefaultPageSort.
++func (k1 *defaultSortKey) less(k2 *defaultSortKey) bool {
++	if k1.ordinal != k2.ordinal && k1.ordinal != -1 && k2.ordinal != -1 {
++		return k1.ordinal < k2.ordinal
++	}
++	// Weight0, as by the weight of the taxonomy entrie in the front matter.
++	if k1.weight0 != k2.weight0 && k1.weight0 != -1 && k2.weight0 != -1 {
++		return k1.weight0 < k2.weight0
++	}
++	if k1.weight != k2.weight {
++		if k2.weight == 0 {
++			return true
++		}
++		if k1.weight == 0 {
++			return false
++		}
++		return k1.weight < k2.weight
++	}
++	if k1.date != k2.date {
++		return k1.date > k2.date
++	}
++	// Ties on both weight and date are rare, so just let the canonical sort func sort it out.
++	return DefaultPageSort(k1.page, k2.page)
++}
++
++type defaultSorter struct {
++	keys []defaultSortKey
++}
++
++func (s *defaultSorter) Len() int           { return len(s.keys) }
++func (s *defaultSorter) Swap(i, j int)      { s.keys[i], s.keys[j] = s.keys[j], s.keys[i] }
++func (s *defaultSorter) Less(i, j int) bool { return s.keys[i].less(&s.keys[j]) }
++
++// sortByDefault stable sorts pages by DefaultPageSort.
++func sortByDefault(pages Pages) {
++	if len(pages) < 2 {
++		return
++	}
++	keys := make([]defaultSortKey, len(pages))
++	for i, p := range pages {
++		keys[i] = newDefaultSortKey(p)
++	}
++	sort.Stable(&defaultSorter{keys: keys})
++	for i := range pages {
++		pages[i] = keys[i].page
++	}
++}
++
+ var (
+ 
+ 	// DefaultPageSort is the default sort func for pages in Hugo:
+@@ -219,13 +295,13 @@ var collatorStringLess = func(p Page) (less func(s1, s2 string) bool, close func
+ // This may safely be executed  in parallel.
+ func (p Pages) ByWeight() Pages {
+ 	const key = "pageSort.ByWeight"
+-	pages, _ := spc.get(key, pageBy(DefaultPageSort).Sort, p)
++	pages, _ := spc.get(key, sortByDefault, p)
+ 	return pages
+ }
+ 
+ // SortByDefault sorts pages by the default sort.
+ func SortByDefault(pages Pages) {
+-	pageBy(DefaultPageSort).Sort(pages)
++	sortByDefault(pages)
+ }
+ 
+ // ByTitle sorts the Pages by title and returns a copy.
+diff --git a/resources/page/weighted.go b/resources/page/weighted.go
+index 39034d2..88eacd3 100644
+--- a/resources/page/weighted.go
++++ b/resources/page/weighted.go
+@@ -125,7 +125,37 @@ func (wp WeightedPages) Len() int      { return len(wp) }
+ func (wp WeightedPages) Swap(i, j int) { wp[i], wp[j] = wp[j], wp[i] }
+ 
+ // Sort stable sorts this weighted page set.
+-func (wp WeightedPages) Sort() { sort.Stable(wp) }
++func (wp WeightedPages) Sort() {
++	if len(wp) < 2 {
++		return
++	}
++	keys := make([]weightedSortKey, len(wp))
++	for i := range wp {
++		keys[i] = weightedSortKey{defaultSortKey: newDefaultSortKey(wp[i].Page), weight: wp[i].Weight}
++	}
++	sort.Stable(weightedSorter{keys: keys})
++	for i := range wp {
++		wp[i] = WeightedPage{Weight: keys[i].weight, Page: keys[i].page, owner: wp[i].owner}
++	}
++}
++
++type weightedSortKey struct {
++	defaultSortKey
++	weight int
++}
++
++type weightedSorter struct {
++	keys []weightedSortKey
++}
++
++func (s weightedSorter) Len() int      { return len(s.keys) }
++func (s weightedSorter) Swap(i, j int) { s.keys[i], s.keys[j] = s.keys[j], s.keys[i] }
++func (s weightedSorter) Less(i, j int) bool {
++	if s.keys[i].weight == s.keys[j].weight {
++		return s.keys[i].less(&s.keys[j].defaultSortKey)
++	}
++	return s.keys[i].weight < s.keys[j].weight
++}
+ 
+ // Count returns the number of pages in this weighted page set.
+ func (wp WeightedPages) Count() int { return len(wp) }
+diff --git a/tpl/internal/go_templates/texttemplate/hugo_template.go b/tpl/internal/go_templates/texttemplate/hugo_template.go
+index 276367a..912d174 100644
+--- a/tpl/internal/go_templates/texttemplate/hugo_template.go
++++ b/tpl/internal/go_templates/texttemplate/hugo_template.go
+@@ -350,7 +350,22 @@ func (s *state) evalCall(dot, fun reflect.Value, isBuiltin bool, node parse.Node
+ 		argv[i] = s.validateType(first[i], typ.In(i))
+ 	}
+ 
+-	v, err := safeCall(fun, argv)
++	var v reflect.Value
++	var err error
++	if isVariadicAnyToString(typ) {
++		// Added for Hugo.
++		// Fast path for the most common variadic signature, func(...any) string,
++		// e.g. the HTML escapers. Going via reflect.Value.Call for these is relatively expensive.
++		in := make([]any, len(argv))
++		for i, arg := range argv {
++			if arg.IsValid() {
++				in[i] = arg.Interface()
++			}
++		}
++		v = reflect.ValueOf(fun.Interface().(func(...any) string)(in...))
++	} else {
++		v, err = safeCall(fun, argv)
++	}
+ 	// If we have an error that is not nil, stop execution and return that
+ 	// error to the caller.
+ 	if err != nil {
+@@ -367,6 +382,17 @@ func (s *state) evalCall(dot, fun reflect.Value, isBuiltin bool, node parse.Node
+ 	return vv
+ }
+ 
++var (
++	anySliceType = reflect.TypeOf([]any(nil))
++	stringType   = reflect.TypeOf("")
++)
++
++// isVariadicAnyToString reports whether typ is func(...any) string.
++func isVariadicAnyToString(typ reflect.Type) bool {
++	return typ.IsVariadic() && typ.NumIn() == 1 && typ.In(0) == anySliceType &&
++		typ.NumOut() == 1 && typ.Out(0) == stringType
++}
++
+ func isTrue(val reflect.Value) (truth, ok bool) {
+ 	return hreflect.IsTruthfulValue(val), true
+ }

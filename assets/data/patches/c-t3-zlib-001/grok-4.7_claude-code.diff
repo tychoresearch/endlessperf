@@ -1,0 +1,405 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..f73749e 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -57,6 +57,386 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++#if defined(__AVX2__) && defined(__x86_64__) && defined(__GNUC__)
++
++#include <immintrin.h>
++#include <cpuid.h>
++#include <stdint.h>
++#include <string.h>
++
++/* Bytes per i32 accumulation before a horizontal sum.
++   256 groups * 32 bytes. Worst lane (weights 32..29, all 0xff) stays
++   below 2^31-1; K=363 would overflow a signed lane. */
++#define ADLER_BLOCK 8192u
++
++/* Software prefetch distance for the streaming kernels. Overshooting the
++   buffer is safe: PREFETCH does not fault. */
++#ifndef ADLER_PFDIST
++#define ADLER_PFDIST 768
++#endif
++
++/* 4-stream below this length loses to the unrolled 1-stream kernel (L1/L2). */
++#ifndef ADLER_X4_MIN
++#define ADLER_X4_MIN (32u * 1024u)
++#endif
++
++/* Cap each 4-stream region. A single region of hundreds of MB puts the
++   streams on a huge power-of-two stride and the core cannot keep enough
++   misses in flight. 2 MiB tiles keep the stride in the fast range.
++   Must stay <= 64 MiB: region sums are accumulated in u64, and an all-0xff
++   region longer than ~256 MiB overflows sum2. */
++#ifndef ADLER_TILE
++#define ADLER_TILE (2u << 20)
++#endif
++#if ADLER_TILE > (64u << 20)
++#  error ADLER_TILE too large for u64 region sums
++#endif
++
++/* Horizontal sum of 8 positive i32 lanes. Low+high 128-bit halves are added
++   in i32 first; that is safe only while a block is <= 8192 bytes (worst
++   pair of lanes sums to 2142489600 < 2^31-1). */
++local uint64_t adler_hsum(__m256i v) {
++    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
++                              _mm256_extracti128_si256(v, 1));
++    uint64_t r = (uint32_t)_mm_extract_epi32(s, 0);
++    r += (uint32_t)_mm_extract_epi32(s, 1);
++    r += (uint32_t)_mm_extract_epi32(s, 2);
++    r += (uint32_t)_mm_extract_epi32(s, 3);
++    return r;
++}
++
++/* 1-stream AVX2. 32-byte groups, 8 lanes of 4 bytes.
++   Per group, with w[j] = 32-j:
++     vs2 += vs1<<5; vs2 += dot(data, w); vs1 += sum(data)
++   which is the Adler recurrence for sum2 = Σ (M-i)*x[i]. */
++local uLong adler_x1(uint64_t A, uint64_t B, const unsigned char *p, size_t len) {
++    const __m256i w = _mm256_setr_epi8(
++        32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
++        16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1);
++    const __m256i ones8 = _mm256_set1_epi8(1);
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    while (len >= 32) {
++        size_t block = len & ~(size_t)31;
++        if (block > ADLER_BLOCK) block = ADLER_BLOCK;
++        size_t k = block;
++        __m256i vs1 = _mm256_setzero_si256();
++        __m256i vs2 = _mm256_setzero_si256();
++        while (k >= 128) {
++#define ADLER_STEP(ptr) do { \
++            __m256i data = _mm256_loadu_si256((const __m256i *)(ptr)); \
++            __m256i sum4 = _mm256_madd_epi16(_mm256_maddubs_epi16(data, ones8), ones16); \
++            __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(data, w), ones16); \
++            vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(vs1, 5)); \
++            vs2 = _mm256_add_epi32(vs2, dot); \
++            vs1 = _mm256_add_epi32(vs1, sum4); \
++        } while (0)
++            ADLER_STEP(p);
++            ADLER_STEP(p + 32);
++            ADLER_STEP(p + 64);
++            ADLER_STEP(p + 96);
++            p += 128;
++            k -= 128;
++        }
++        while (k >= 32) {
++            ADLER_STEP(p);
++            p += 32;
++            k -= 32;
++        }
++#undef ADLER_STEP
++        B = B + (uint64_t)block * A + adler_hsum(vs2);
++        A = A + adler_hsum(vs1);
++        A %= BASE;
++        B %= BASE;
++        len -= block;
++    }
++    while (len) {
++        A += *p++;
++        B += A;
++        len--;
++    }
++    A %= BASE;
++    B %= BASE;
++    return (uLong)(A | (B << 16));
++}
++
++/* 4 independent streams, n32 groups of 32 bytes each (n32 > 0).
++   s1[4]/s2[4] are zero on entry and hold the lane accumulators on exit.
++   vmovdqu so a 16-byte stack slot cannot fault. */
++__attribute__((noinline))
++local void adler_x4_avx2(const unsigned char *p0, const unsigned char *p1,
++                         const unsigned char *p2, const unsigned char *p3,
++                         size_t n32, __m256i *s1, __m256i *s2, long dist) {
++    __m256i w = _mm256_setr_epi8(
++        32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
++        16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1);
++    __m256i ones8 = _mm256_set1_epi8(1);
++    __m256i ones16 = _mm256_set1_epi16(1);
++    __asm__ volatile(
++        "vmovdqu (%[s1]), %%ymm0\n\t"
++        "vmovdqu 32(%[s1]), %%ymm1\n\t"
++        "vmovdqu 64(%[s1]), %%ymm2\n\t"
++        "vmovdqu 96(%[s1]), %%ymm3\n\t"
++        "vmovdqu (%[s2]), %%ymm4\n\t"
++        "vmovdqu 32(%[s2]), %%ymm5\n\t"
++        "vmovdqu 64(%[s2]), %%ymm6\n\t"
++        "vmovdqu 96(%[s2]), %%ymm7\n\t"
++        "vmovdqu %[w], %%ymm8\n\t"
++        "vmovdqu %[o8], %%ymm9\n\t"
++        "vmovdqu %[o16], %%ymm10\n\t"
++        ".p2align 5\n\t"
++        "1:\n\t"
++        "vmovdqu (%[p0]), %%ymm11\n\t"
++        "prefetcht0 (%[p0],%[dist])\n\t"
++        "vpmaddubsw %%ymm9, %%ymm11, %%ymm12\n\t"
++        "vpmaddubsw %%ymm8, %%ymm11, %%ymm11\n\t"
++        "vpmaddwd %%ymm10, %%ymm12, %%ymm12\n\t"
++        "vpmaddwd %%ymm10, %%ymm11, %%ymm11\n\t"
++        "vpslld $5, %%ymm0, %%ymm13\n\t"
++        "vpaddd %%ymm13, %%ymm4, %%ymm4\n\t"
++        "vpaddd %%ymm11, %%ymm4, %%ymm4\n\t"
++        "vpaddd %%ymm12, %%ymm0, %%ymm0\n\t"
++        "vmovdqu (%[p1]), %%ymm11\n\t"
++        "prefetcht0 (%[p1],%[dist])\n\t"
++        "vpmaddubsw %%ymm9, %%ymm11, %%ymm12\n\t"
++        "vpmaddubsw %%ymm8, %%ymm11, %%ymm11\n\t"
++        "vpmaddwd %%ymm10, %%ymm12, %%ymm12\n\t"
++        "vpmaddwd %%ymm10, %%ymm11, %%ymm11\n\t"
++        "vpslld $5, %%ymm1, %%ymm13\n\t"
++        "vpaddd %%ymm13, %%ymm5, %%ymm5\n\t"
++        "vpaddd %%ymm11, %%ymm5, %%ymm5\n\t"
++        "vpaddd %%ymm12, %%ymm1, %%ymm1\n\t"
++        "vmovdqu (%[p2]), %%ymm11\n\t"
++        "prefetcht0 (%[p2],%[dist])\n\t"
++        "vpmaddubsw %%ymm9, %%ymm11, %%ymm12\n\t"
++        "vpmaddubsw %%ymm8, %%ymm11, %%ymm11\n\t"
++        "vpmaddwd %%ymm10, %%ymm12, %%ymm12\n\t"
++        "vpmaddwd %%ymm10, %%ymm11, %%ymm11\n\t"
++        "vpslld $5, %%ymm2, %%ymm13\n\t"
++        "vpaddd %%ymm13, %%ymm6, %%ymm6\n\t"
++        "vpaddd %%ymm11, %%ymm6, %%ymm6\n\t"
++        "vpaddd %%ymm12, %%ymm2, %%ymm2\n\t"
++        "vmovdqu (%[p3]), %%ymm11\n\t"
++        "prefetcht0 (%[p3],%[dist])\n\t"
++        "vpmaddubsw %%ymm9, %%ymm11, %%ymm12\n\t"
++        "vpmaddubsw %%ymm8, %%ymm11, %%ymm11\n\t"
++        "vpmaddwd %%ymm10, %%ymm12, %%ymm12\n\t"
++        "vpmaddwd %%ymm10, %%ymm11, %%ymm11\n\t"
++        "vpslld $5, %%ymm3, %%ymm13\n\t"
++        "vpaddd %%ymm13, %%ymm7, %%ymm7\n\t"
++        "vpaddd %%ymm11, %%ymm7, %%ymm7\n\t"
++        "vpaddd %%ymm12, %%ymm3, %%ymm3\n\t"
++        "addq $32, %[p0]\n\t"
++        "addq $32, %[p1]\n\t"
++        "addq $32, %[p2]\n\t"
++        "addq $32, %[p3]\n\t"
++        "decq %[n]\n\t"
++        "jnz 1b\n\t"
++        "vmovdqu %%ymm0, (%[s1])\n\t"
++        "vmovdqu %%ymm1, 32(%[s1])\n\t"
++        "vmovdqu %%ymm2, 64(%[s1])\n\t"
++        "vmovdqu %%ymm3, 96(%[s1])\n\t"
++        "vmovdqu %%ymm4, (%[s2])\n\t"
++        "vmovdqu %%ymm5, 32(%[s2])\n\t"
++        "vmovdqu %%ymm6, 64(%[s2])\n\t"
++        "vmovdqu %%ymm7, 96(%[s2])\n\t"
++        : [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [n] "+r"(n32)
++        : [s1] "r"(s1), [s2] "r"(s2), [w] "m"(w), [o8] "m"(ones8), [o16] "m"(ones16),
++          [dist] "r"(dist)
++        : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7","ymm8","ymm9",
++          "ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","cc","memory");
++}
++
++/* Same recurrence, but vpdpbusd replaces maddubsw+maddwd.
++   AT&T VEX form: vpdpbusd SIGNED, UNSIGNED, DEST/ACC.
++   %{vex%} forces the VEX encoding (c4 ...); a bare mnemonic is EVEX and
++   #UDs when AVX-512 is disabled. Direct accumulate into vs1 is loop-carried
++   (~5 cycles); four independent streams hide that latency. */
++__attribute__((noinline))
++local void adler_x4_vnni(const unsigned char *p0, const unsigned char *p1,
++                         const unsigned char *p2, const unsigned char *p3,
++                         size_t n32, __m256i *s1, __m256i *s2, long dist) {
++    __m256i w = _mm256_setr_epi8(
++        32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
++        16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1);
++    __m256i ones8 = _mm256_set1_epi8(1);
++    __asm__ volatile(
++        "vmovdqu (%[s1]), %%ymm0\n\t"
++        "vmovdqu 32(%[s1]), %%ymm1\n\t"
++        "vmovdqu 64(%[s1]), %%ymm2\n\t"
++        "vmovdqu 96(%[s1]), %%ymm3\n\t"
++        "vmovdqu (%[s2]), %%ymm4\n\t"
++        "vmovdqu 32(%[s2]), %%ymm5\n\t"
++        "vmovdqu 64(%[s2]), %%ymm6\n\t"
++        "vmovdqu 96(%[s2]), %%ymm7\n\t"
++        "vmovdqu %[w], %%ymm8\n\t"
++        "vmovdqu %[o8], %%ymm9\n\t"
++        ".p2align 5\n\t"
++        "1:\n\t"
++        "vmovdqu (%[p0]), %%ymm10\n\t"
++        "prefetcht0 (%[p0],%[dist])\n\t"
++        "vpslld $5, %%ymm0, %%ymm11\n\t"
++        "vpaddd %%ymm11, %%ymm4, %%ymm4\n\t"
++        "%{vex%} vpdpbusd %%ymm8, %%ymm10, %%ymm4\n\t"
++        "%{vex%} vpdpbusd %%ymm9, %%ymm10, %%ymm0\n\t"
++        "vmovdqu (%[p1]), %%ymm10\n\t"
++        "prefetcht0 (%[p1],%[dist])\n\t"
++        "vpslld $5, %%ymm1, %%ymm11\n\t"
++        "vpaddd %%ymm11, %%ymm5, %%ymm5\n\t"
++        "%{vex%} vpdpbusd %%ymm8, %%ymm10, %%ymm5\n\t"
++        "%{vex%} vpdpbusd %%ymm9, %%ymm10, %%ymm1\n\t"
++        "vmovdqu (%[p2]), %%ymm10\n\t"
++        "prefetcht0 (%[p2],%[dist])\n\t"
++        "vpslld $5, %%ymm2, %%ymm11\n\t"
++        "vpaddd %%ymm11, %%ymm6, %%ymm6\n\t"
++        "%{vex%} vpdpbusd %%ymm8, %%ymm10, %%ymm6\n\t"
++        "%{vex%} vpdpbusd %%ymm9, %%ymm10, %%ymm2\n\t"
++        "vmovdqu (%[p3]), %%ymm10\n\t"
++        "prefetcht0 (%[p3],%[dist])\n\t"
++        "vpslld $5, %%ymm3, %%ymm11\n\t"
++        "vpaddd %%ymm11, %%ymm7, %%ymm7\n\t"
++        "%{vex%} vpdpbusd %%ymm8, %%ymm10, %%ymm7\n\t"
++        "%{vex%} vpdpbusd %%ymm9, %%ymm10, %%ymm3\n\t"
++        "addq $32, %[p0]\n\t"
++        "addq $32, %[p1]\n\t"
++        "addq $32, %[p2]\n\t"
++        "addq $32, %[p3]\n\t"
++        "decq %[n]\n\t"
++        "jnz 1b\n\t"
++        "vmovdqu %%ymm0, (%[s1])\n\t"
++        "vmovdqu %%ymm1, 32(%[s1])\n\t"
++        "vmovdqu %%ymm2, 64(%[s1])\n\t"
++        "vmovdqu %%ymm3, 96(%[s1])\n\t"
++        "vmovdqu %%ymm4, (%[s2])\n\t"
++        "vmovdqu %%ymm5, 32(%[s2])\n\t"
++        "vmovdqu %%ymm6, 64(%[s2])\n\t"
++        "vmovdqu %%ymm7, 96(%[s2])\n\t"
++        : [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [n] "+r"(n32)
++        : [s1] "r"(s1), [s2] "r"(s2), [w] "m"(w), [o8] "m"(ones8), [dist] "r"(dist)
++        : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7","ymm8","ymm9",
++          "ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","cc","memory");
++}
++
++/* 1 = AVX-VNNI kernel matches AVX2 on this CPU. Cached; never executes
++   vpdpbusd unless CPUID leaf 7 subleaf 1 EAX bit 4 is set. */
++local int adler_vnni_ok(void) {
++    static int mode = -1;
++    unsigned int a, b, c, d;
++    unsigned char buf[4096];
++    __m256i s1[4], s2[4], t1[4], t2[4];
++    static const size_t ns[] = {1, 3, 8, 32};
++    int n, i, ok;
++
++    if (mode >= 0)
++        return mode;
++    if (!__get_cpuid_count(7, 1, &a, &b, &c, &d) || (a & 16u) == 0) {
++        mode = 0;
++        return 0;
++    }
++    for (i = 0; i < 4096; i++)
++        buf[i] = (unsigned char)(i * 131 + 17);
++    for (i = 1500; i < 2800; i++)
++        buf[i] = 0xff;
++    ok = 1;
++    for (n = 0; n < 4 && ok; n++) {
++        for (i = 0; i < 4; i++) {
++            s1[i] = s2[i] = t1[i] = t2[i] = _mm256_setzero_si256();
++        }
++        adler_x4_avx2(buf, buf + 1024, buf + 2048, buf + 3072, ns[n], s1, s2, 0);
++        adler_x4_vnni(buf, buf + 1024, buf + 2048, buf + 3072, ns[n], t1, t2, 0);
++        for (i = 0; i < 4; i++) {
++            if (adler_hsum(s1[i]) != adler_hsum(t1[i]) ||
++                adler_hsum(s2[i]) != adler_hsum(t2[i]))
++                ok = 0;
++        }
++    }
++    mode = ok;
++    return mode;
++}
++
++/* Four contiguous regions [0,n4)[n4,2n4)[2n4,3n4)[3n4,4n4), each a multiple
++   of 32, accumulated from (0,0) and folded in order:
++     B' = B + n4*A + B_region, A' = A + A_region. */
++local uLong adler_x4(uint64_t A, uint64_t B, const unsigned char *buf, size_t len) {
++    size_t n4 = (len / 4) & ~(size_t)31;
++    size_t off, m;
++    uint64_t As[4], Bs[4];
++    uint64_t n4m;
++    int vnni, i;
++    const unsigned char *base;
++
++    if (n4 < ADLER_BLOCK)
++        return adler_x1(A, B, buf, len);
++
++    As[0] = As[1] = As[2] = As[3] = 0;
++    Bs[0] = Bs[1] = Bs[2] = Bs[3] = 0;
++    vnni = adler_vnni_ok();
++    off = 0;
++    while (off < n4) {
++        __m256i s1[4], s2[4];
++        m = n4 - off;
++        if (m > ADLER_BLOCK) m = ADLER_BLOCK;
++        for (i = 0; i < 4; i++)
++            s1[i] = s2[i] = _mm256_setzero_si256();
++        base = buf + off;
++        if (vnni)
++            adler_x4_vnni(base, base + n4, base + 2 * n4, base + 3 * n4,
++                          m >> 5, s1, s2, (long)ADLER_PFDIST);
++        else
++            adler_x4_avx2(base, base + n4, base + 2 * n4, base + 3 * n4,
++                          m >> 5, s1, s2, (long)ADLER_PFDIST);
++        for (i = 0; i < 4; i++) {
++            uint64_t sum1 = adler_hsum(s1[i]);
++            uint64_t sum2 = adler_hsum(s2[i]);
++            /* Exact (not modular) update. Safe for n4 <= TILE/4 <= 16 MiB. */
++            Bs[i] = Bs[i] + (uint64_t)m * As[i] + sum2;
++            As[i] = As[i] + sum1;
++        }
++        off += m;
++    }
++    A %= BASE;
++    B %= BASE;
++    n4m = (uint64_t)n4 % BASE;
++    for (i = 0; i < 4; i++) {
++        B = (B + n4m * A + (Bs[i] % BASE)) % BASE;
++        A = (A + (As[i] % BASE)) % BASE;
++    }
++    /* Tile lengths are multiples of 128, so the tail is usually empty. */
++    if (len == 4 * n4)
++        return (uLong)(A | (B << 16));
++    return adler_x1(A, B, buf + 4 * n4, len - 4 * n4);
++}
++
++local uLong adler32_simd(unsigned long A0, unsigned long B0,
++                         const Bytef *buf, z_size_t len) {
++    uint64_t A = A0;
++    uint64_t B = B0;
++    const unsigned char *p = (const unsigned char *)buf;
++    size_t n = (size_t)len;
++
++    while (n >= ADLER_X4_MIN) {
++        size_t tile = n;
++        uLong r;
++        if (tile > ADLER_TILE)
++            tile = ADLER_TILE;
++        /* Multiple of 128: four equal 32-byte-aligned regions, no tail. */
++        if (tile > ADLER_X4_MIN)
++            tile &= ~(size_t)127;
++        if (tile < ADLER_X4_MIN)
++            break;
++        r = adler_x4(A, B, p, tile);
++        A = r & 0xffff;
++        B = (r >> 16) & 0xffff;
++        p += tile;
++        n -= tile;
++    }
++    if (n)
++        return adler_x1(A, B, p, n);
++    return (uLong)(A | (B << 16));
++}
++
++#endif /* AVX2 */
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -81,6 +461,13 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     if (buf == Z_NULL)
+         return 1L;
+ 
++#if defined(__AVX2__) && defined(__x86_64__) && defined(__GNUC__)
++    /* len >= 16 fully reduces both halves, same as the NMAX path.
++       Shorter inputs keep the original single-subtract behavior. */
++    if (len >= 64)
++        return adler32_simd(adler, sum2, buf, len);
++#endif
++
+     /* in case short lengths are provided, keep it somewhat fast */
+     if (len < 16) {
+         while (len--) {

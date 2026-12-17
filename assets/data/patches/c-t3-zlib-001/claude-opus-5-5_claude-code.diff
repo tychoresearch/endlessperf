@@ -1,0 +1,409 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..d6bd808 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -57,6 +57,392 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64)) && \
++    !defined(NO_ADLER32_SIMD)
++/* Adler-32 with AVX2, and with AVX-VNNI when the processor supports it.
++
++   For a run of n bytes x[0..n-1], the sums are updated as
++       adler += S,  sum2 += n * adler + W,
++   where S is the sum of the bytes and W is the sum of x[j] * (n - j).  The
++   bytes are taken 64 at a time: the byte sums of each 64-byte step are
++   computed with vpsadbw, and the weighted sums with weights 64..1 with
++   vpmaddubsw/vpmaddwd (AVX2) or vpdpbusd (AVX-VNNI).  The steps before the
++   current one contribute 64 times their byte sums to W, which is tracked by
++   accumulating the running byte sum vs1 into vacc before each step.
++
++   Large inputs are split into four streams that are summed at the same time
++   and then combined.  This keeps four independent sequential reads in
++   flight, which gets more bandwidth out of the memory system than a single
++   stream does. */
++#  include <immintrin.h>
++#  define ADLER32_SIMD
++#  if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11 && \
++      !defined(NO_ADLER32_VNNI)
++#    include <cpuid.h>
++#    define ADLER32_VNNI
++#  endif
++
++typedef unsigned long long adler_u64;
++
++#  ifdef _MSC_VER
++#    define ADLER_NOINLINE __declspec(noinline)
++#  else
++#    define ADLER_NOINLINE __attribute__((noinline))
++#  endif
++
++/* Maximum number of 64-byte steps of one stream before the vector sums
++   have to be reduced.  The lanes of vacc reach 4080 * k * (k - 1) / 2, which
++   has to stay below 2^32. */
++#  define ADLER_KMAX 1024
++
++/* The same for the four stream code, where vacc is shared by the streams:
++   4 * 4080 * k * (k - 1) / 2 < 2^32. */
++#  define ADLER_KMAX4 512
++
++/* Inputs of at least ADLER_SPLIT bytes are done as four streams, ADLER_PIECE
++   bytes at a time.  Each stream is a multiple of 4K bytes long, so that the
++   streams cross pages at the same time.  Streams much shorter than 4K, or
++   very far apart, get less out of the memory system. */
++#  define ADLER_SPLIT 16384
++#  define ADLER_PIECE 65536
++
++/* Sum the eight 32-bit lanes of v without overflow. */
++local adler_u64 adler_hsum(__m256i v) {
++    __m256i z = _mm256_setzero_si256();
++    __m256i w = _mm256_add_epi64(_mm256_unpacklo_epi32(v, z),
++                                 _mm256_unpackhi_epi32(v, z));
++    __m128i x = _mm_add_epi64(_mm256_castsi256_si128(w),
++                              _mm256_extracti128_si256(w, 1));
++    return (adler_u64)_mm_cvtsi128_si64(_mm_add_epi64(x,
++                                            _mm_unpackhi_epi64(x, x)));
++}
++
++/* Masks for the last t < 64 bytes of 64, at adler_mask + t and
++   adler_mask + t + 32, or for the last t < 32 bytes of 32 at
++   adler_mask + 32 + t. */
++local const unsigned char adler_mask[128] = {
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++    255, 255, 255, 255
++};
++
++/* Generate the SIMD functions, with DOT(acc, v, w) adding the products of
++   the unsigned bytes in v and the signed bytes in w, four at a time, to the
++   32-bit lanes of acc.
++
++   NAME1(a, s2, buf, len) does len >= 32 bytes of one stream, updating *a
++   and *s2, which must be less than 2^17 on entry and are left unreduced, but
++   less than 2^40, on return.
++
++   NAME4(a, w, buf, n) does four consecutive streams of n 64-byte steps each,
++   returning the reduced byte sum of each stream in a[], and in *w the
++   reduced sum over the streams of their weighted sums, each relative to the
++   end of its stream.  The weighted sums are linear, so the steps of all four
++   streams can share one vacc.  The inner loop is NAME4##_loop. */
++#  define ADLER_SIMD_FUNCS(NAME1, NAME4, DOT) \
++ADLER_NOINLINE local void NAME1(adler_u64 *a, adler_u64 *s2, \
++                                const unsigned char *buf, z_size_t len) { \
++    const __m256i whi = _mm256_setr_epi8(64, 63, 62, 61, 60, 59, 58, 57, \
++        56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, \
++        40, 39, 38, 37, 36, 35, 34, 33); \
++    const __m256i wlo = _mm256_setr_epi8(32, 31, 30, 29, 28, 27, 26, 25, \
++        24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, \
++        8, 7, 6, 5, 4, 3, 2, 1); \
++    const __m256i ones = _mm256_set1_epi16(1); \
++    const __m256i zero = _mm256_setzero_si256(); \
++    __m256i vs1, vacc, vs2a, vs2b, vs2c, vs2d, v0, v1; \
++    z_size_t n, t; \
++    adler_u64 s, w; \
++    (void)ones; \
++    if (len < 64) { \
++        /* 32 bytes, and the rest masked in from a load of the last 32 */ \
++        t = len - 32; \
++        v0 = _mm256_loadu_si256((const __m256i *)buf); \
++        v1 = _mm256_and_si256( \
++            _mm256_loadu_si256((const __m256i *)(buf + len - 32)), \
++            _mm256_loadu_si256((const __m256i *)(adler_mask + 32 + t))); \
++        vs1 = _mm256_sad_epu8(v0, zero); \
++        vs2a = zero; \
++        DOT(vs2a, v0, wlo); \
++        DOT(vs2a, v1, wlo); \
++        w = adler_hsum(vs2a) + t * adler_hsum(vs1); \
++        s = adler_hsum(_mm256_add_epi32(vs1, _mm256_sad_epu8(v1, zero))); \
++        *s2 += len * *a + w; \
++        *a += s; \
++        return; \
++    } \
++    for (;;) { \
++        n = len >> 6; \
++        if (n > ADLER_KMAX + 1) \
++            n = ADLER_KMAX; \
++        vs1 = vacc = vs2a = vs2b = vs2c = vs2d = zero; \
++        for (t = n; t >= 2; t -= 2) { \
++            ADLER_STEP1(buf, vs2a, vs2b, DOT); \
++            ADLER_STEP1(buf + 64, vs2c, vs2d, DOT); \
++            buf += 128; \
++        } \
++        if (t) { \
++            ADLER_STEP1(buf, vs2a, vs2b, DOT); \
++            buf += 64; \
++        } \
++        vs2a = _mm256_add_epi32(_mm256_add_epi32(vs2a, vs2b), \
++                                _mm256_add_epi32(vs2c, vs2d)); \
++        if (n == ADLER_KMAX) { \
++            /* more to come: fold and reduce */ \
++            w = (adler_hsum(vacc) << 6) + adler_hsum(vs2a); \
++            *s2 = (*s2 + ((ADLER_KMAX << 6) % BASE) * *a + w) % BASE; \
++            *a = (*a + adler_hsum(vs1)) % BASE; \
++            len -= ADLER_KMAX << 6; \
++            continue; \
++        } \
++        break; \
++    } \
++    /* the remaining len & 63 bytes, masked in from a load of the last 64, \
++       with the bytes before them carrying len & 63 more in their weights */ \
++    t = len & 63; \
++    s = adler_hsum(vs1); \
++    w = (adler_hsum(vacc) << 6) + t * s; \
++    if (t) { \
++        v0 = _mm256_and_si256( \
++            _mm256_loadu_si256((const __m256i *)(buf + t - 64)), \
++            _mm256_loadu_si256((const __m256i *)(adler_mask + t))); \
++        v1 = _mm256_and_si256( \
++            _mm256_loadu_si256((const __m256i *)(buf + t - 32)), \
++            _mm256_loadu_si256((const __m256i *)(adler_mask + t + 32))); \
++        vs1 = _mm256_add_epi32(_mm256_sad_epu8(v0, zero), \
++                               _mm256_sad_epu8(v1, zero)); \
++        DOT(vs2a, v0, whi); \
++        DOT(vs2a, v1, wlo); \
++        s += adler_hsum(vs1); \
++    } \
++    w += adler_hsum(vs2a); \
++    *s2 += len * *a + w; \
++    *a += s; \
++} \
++ADLER_NOINLINE local void NAME4(adler_u64 a[4], adler_u64 *w, \
++                                const unsigned char *buf, z_size_t n) { \
++    z_size_t len = n << 6; \
++    adler_u64 sall = 0, wall = 0; \
++    int s; \
++    a[0] = a[1] = a[2] = a[3] = 0; \
++    while (n) { \
++        z_size_t k = n < ADLER_KMAX4 ? n : ADLER_KMAX4; \
++        __m256i acc[6]; \
++        n -= k; \
++        NAME4##_loop(acc, buf, len, k); \
++        buf += k << 6; \
++        wall = (wall + ((adler_u64)(k << 6) % BASE) * sall + \
++                (adler_hsum(acc[0]) << 6) + adler_hsum(acc[5])) % BASE; \
++        sall = 0; \
++        for (s = 0; s < 4; s++) { \
++            a[s] = (a[s] + adler_hsum(acc[1 + s])) % BASE; \
++            sall += a[s]; \
++        } \
++    } \
++    *w = wall; \
++}
++
++/* One 64-byte step of the single stream code, with two accumulators for the
++   weighted sums. */
++#  define ADLER_STEP1(p, vs2x, vs2y, DOT) do { \
++        __m256i v0_ = _mm256_loadu_si256((const __m256i *)(p)); \
++        __m256i v1_ = _mm256_loadu_si256((const __m256i *)((p) + 32)); \
++        vacc = _mm256_add_epi32(vacc, vs1); \
++        vs1 = _mm256_add_epi32(vs1, _mm256_add_epi32( \
++                  _mm256_sad_epu8(v0_, zero), _mm256_sad_epu8(v1_, zero))); \
++        DOT(vs2x, v0_, whi); \
++        DOT(vs2y, v1_, wlo); \
++    } while (0)
++
++/* One 64-byte step of one of the four streams. */
++#  define ADLER_STEP4(p, vs1, vs2, DOT) do { \
++        __m256i v0_ = _mm256_loadu_si256((const __m256i *)(p)); \
++        __m256i v1_ = _mm256_loadu_si256((const __m256i *)((p) + 32)); \
++        vs1 = _mm256_add_epi32(vs1, _mm256_add_epi32( \
++                  _mm256_sad_epu8(v0_, zero), _mm256_sad_epu8(v1_, zero))); \
++        DOT(vs2, v0_, whi); \
++        DOT(vs2, v1_, wlo); \
++        p += 64; \
++    } while (0)
++
++/* Generate NAME(acc, p, len, k), which does k >= 1 64-byte steps of each of
++   the four streams at p, p + len, p + 2 * len, and p + 3 * len, returning
++   in acc[] vacc, the four vs1, and the sum of the weighted sums.  S2B and S2D
++   are the accumulators for the weighted sums of the second and fourth
++   streams, which can be shared with the first and third ones when DOT does
++   not have a long latency. */
++#  define ADLER_LOOP4_FUNC(NAME, DOT, S2B, S2D) \
++ADLER_NOINLINE local void NAME(__m256i acc[6], \
++        const unsigned char *p0, z_size_t len, z_size_t k) { \
++    const __m256i whi = _mm256_setr_epi8(64, 63, 62, 61, 60, 59, 58, 57, \
++        56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, \
++        40, 39, 38, 37, 36, 35, 34, 33); \
++    const __m256i wlo = _mm256_setr_epi8(32, 31, 30, 29, 28, 27, 26, 25, \
++        24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, \
++        8, 7, 6, 5, 4, 3, 2, 1); \
++    const __m256i ones = _mm256_set1_epi16(1); \
++    const __m256i zero = _mm256_setzero_si256(); \
++    const unsigned char *p1 = p0 + len, *p2 = p1 + len, *p3 = p2 + len; \
++    __m256i vacc = zero, s1a = zero, s1b = zero, s1c = zero, s1d = zero; \
++    __m256i s2a = zero, s2b = zero, s2c = zero, s2d = zero; \
++    z_size_t i; \
++    (void)ones; \
++    for (i = 0; i < k; i++) { \
++        vacc = _mm256_add_epi32(vacc, _mm256_add_epi32( \
++                   _mm256_add_epi32(s1a, s1b), _mm256_add_epi32(s1c, s1d))); \
++        ADLER_STEP4(p0, s1a, s2a, DOT); \
++        ADLER_STEP4(p1, s1b, S2B, DOT); \
++        ADLER_STEP4(p2, s1c, s2c, DOT); \
++        ADLER_STEP4(p3, s1d, S2D, DOT); \
++    } \
++    acc[0] = vacc; \
++    acc[1] = s1a; \
++    acc[2] = s1b; \
++    acc[3] = s1c; \
++    acc[4] = s1d; \
++    acc[5] = _mm256_add_epi32(_mm256_add_epi32(s2a, s2b), \
++                              _mm256_add_epi32(s2c, s2d)); \
++}
++
++#  define ADLER_DOT_AVX2(acc, v, w) \
++    acc = _mm256_add_epi32(acc, _mm256_madd_epi16( \
++                                    _mm256_maddubs_epi16(v, w), ones))
++ADLER_LOOP4_FUNC(adler32_avx2_4_loop, ADLER_DOT_AVX2, s2a, s2c)
++ADLER_SIMD_FUNCS(adler32_avx2_1, adler32_avx2_4, ADLER_DOT_AVX2)
++
++#  ifdef ADLER32_VNNI
++/* vpdpbusd is used through asm, since gcc allocates registers badly for the
++   intrinsic in these loops, spilling accumulators to the stack.  This also
++   means that the code does not need to be compiled for AVX-VNNI. */
++#    define ADLER_DOT_VNNI(acc, v, w) \
++        __asm__("%{vex%} vpdpbusd %2, %1, %0" : "+x"(acc) : "x"(v), "xm"(w))
++/* The four stream loop for AVX-VNNI, as for ADLER_LOOP4_FUNC, written in
++   assembler to keep all of the accumulators in registers.  Half of the byte
++   sums are done with vpdpbusd instead of vpsadbw, which takes fewer
++   instructions. */
++#    define ADLER_ASM_STEP(a, s1, s2) \
++        "vmovdqu " a ", %%ymm12\n\t" \
++        "vmovdqu 32" a ", %%ymm13\n\t" \
++        "vpsadbw %[zero], %%ymm12, %%ymm14\n\t" \
++        "%{vex%} vpdpbusd %[whi], %%ymm12, %[" s2 "]\n\t" \
++        "%{vex%} vpdpbusd %[ones], %%ymm13, %[" s1 "]\n\t" \
++        "%{vex%} vpdpbusd %[wlo], %%ymm13, %[" s2 "]\n\t" \
++        "vpaddd %%ymm14, %[" s1 "], %[" s1 "]\n\t"
++ADLER_NOINLINE local void adler32_vnni_4_loop(__m256i acc[6],
++        const unsigned char *p, z_size_t len, z_size_t k) {
++    const __m256i whi = _mm256_setr_epi8(64, 63, 62, 61, 60, 59, 58, 57,
++        56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41,
++        40, 39, 38, 37, 36, 35, 34, 33);
++    const __m256i wlo = _mm256_setr_epi8(32, 31, 30, 29, 28, 27, 26, 25,
++        24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9,
++        8, 7, 6, 5, 4, 3, 2, 1);
++    const __m256i zero = _mm256_setzero_si256();
++    const __m256i ones = _mm256_set1_epi8(1);
++    const unsigned char *end = p + (k << 6);
++    z_size_t len3 = 3 * len;
++    __m256i vacc = zero, s1a = zero, s1b = zero, s1c = zero, s1d = zero;
++    __m256i s2a = zero, s2b = zero, s2c = zero, s2d = zero;
++    __asm__(
++        "1:\n\t"
++        "vpaddd %[s1b], %[s1a], %%ymm12\n\t"
++        "vpaddd %[s1d], %[s1c], %%ymm13\n\t"
++        "vpaddd %%ymm13, %%ymm12, %%ymm12\n\t"
++        "vpaddd %%ymm12, %[vacc], %[vacc]\n\t"
++        ADLER_ASM_STEP("(%[p])", "s1a", "s2a")
++        ADLER_ASM_STEP("(%[p],%[len])", "s1b", "s2b")
++        ADLER_ASM_STEP("(%[p],%[len],2)", "s1c", "s2c")
++        ADLER_ASM_STEP("(%[p],%[len3])", "s1d", "s2d")
++        "add $64, %[p]\n\t"
++        "cmp %[end], %[p]\n\t"
++        "jne 1b"
++        : [vacc] "+&x"(vacc), [s1a] "+&x"(s1a), [s1b] "+&x"(s1b),
++          [s1c] "+&x"(s1c), [s1d] "+&x"(s1d), [s2a] "+&x"(s2a),
++          [s2b] "+&x"(s2b), [s2c] "+&x"(s2c), [s2d] "+&x"(s2d), [p] "+&r"(p)
++        : [len] "r"(len), [len3] "r"(len3), [end] "r"(end),
++          [whi] "x"(whi), [wlo] "x"(wlo), [zero] "x"(zero),
++          [ones] "m"(ones)
++        : "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
++    acc[0] = vacc;
++    acc[1] = s1a;
++    acc[2] = s1b;
++    acc[3] = s1c;
++    acc[4] = s1d;
++    acc[5] = _mm256_add_epi32(_mm256_add_epi32(s2a, s2b),
++                              _mm256_add_epi32(s2c, s2d));
++}
++ADLER_SIMD_FUNCS(adler32_vnni_1, adler32_vnni_4, ADLER_DOT_VNNI)
++
++/* 1 if AVX-VNNI can be used, 0 if not, -1 if not determined yet. */
++local int adler_have_vnni = -1;
++
++local int adler_vnni(void) {
++    unsigned eax, ebx, ecx, edx, xlo, xhi;
++    int have = 0;
++    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) &&
++        (ecx & (1U << 27)) != 0) {          /* OSXSAVE */
++        __asm__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
++        if ((xlo & 6) == 6 &&               /* XMM and YMM state enabled */
++            __get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx))
++            have = (eax >> 4) & 1;          /* AVX-VNNI */
++    }
++    adler_have_vnni = have;
++    return have;
++}
++#    define ADLER_USE_VNNI() \
++        (adler_have_vnni < 0 ? adler_vnni() : adler_have_vnni)
++#  else
++#    define ADLER_USE_VNNI() 0
++#    define adler32_vnni_1 adler32_avx2_1
++#    define adler32_vnni_4 adler32_avx2_4
++#  endif
++
++/* Return the Adler-32 of buf[0..len-1], len >= 32, continuing from the sums
++   adler and sum2, which are less than 2^16. */
++ADLER_NOINLINE local uLong adler32_simd(unsigned long adler, unsigned long sum2,
++                                        const Bytef *buf, z_size_t len) {
++    adler_u64 a = adler, b = sum2;
++    int vnni = ADLER_USE_VNNI();
++    while (len >= ADLER_SPLIT) {
++        /* four streams of q bytes each, then combine them */
++        adler_u64 sa[4], w, qm;
++        z_size_t q = ((len < ADLER_PIECE ? len : ADLER_PIECE) >> 14) << 6;
++        if (vnni)
++            adler32_vnni_4(sa, &w, buf, q);
++        else
++            adler32_avx2_4(sa, &w, buf, q);
++        q <<= 6;
++        qm = q % BASE;
++        b += ((q << 2) % BASE) * a + w +
++             qm * ((3 * sa[0] + 2 * sa[1] + sa[2]) % BASE);
++        a += sa[0] + sa[1] + sa[2] + sa[3];
++        a %= BASE;
++        b %= BASE;
++        buf += q << 2;
++        len -= q << 2;
++    }
++    if (len >= 32) {
++        if (vnni)
++            adler32_vnni_1(&a, &b, buf, len);
++        else
++            adler32_avx2_1(&a, &b, buf, len);
++    }
++    else
++        while (len--) {
++            a += *buf++;
++            b += a;
++        }
++    adler = (unsigned long)(a % BASE);
++    sum2 = (unsigned long)(b % BASE);
++    return adler | (sum2 << 16);
++}
++#endif
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -93,6 +479,11 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+         return adler | (sum2 << 16);
+     }
+ 
++#ifdef ADLER32_SIMD
++    if (len >= 32)
++        return adler32_simd(adler, sum2, buf, len);
++#endif
++
+     /* do length NMAX blocks -- requires just one modulo operation */
+     while (len >= NMAX) {
+         len -= NMAX;

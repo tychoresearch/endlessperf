@@ -1,0 +1,302 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..b662b65 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -19,7 +19,6 @@ package org.apache.commons.codec.binary;
+ 
+ import java.math.BigInteger;
+ import java.util.Arrays;
+-import java.util.function.BiConsumer;
+ 
+ /**
+  * Provides Base58 encoding and decoding as commonly used in cryptocurrency and blockchain applications.
+@@ -28,8 +27,7 @@ import java.util.function.BiConsumer;
+  * commonly used in Bitcoin and other blockchain systems.
+  * </p>
+  * <p>
+- * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted using BigInteger arithmetic. This is
+- * necessary because Base58 encoding/decoding requires access to the complete data to properly handle leading zeros.
++ * When used with streams, this implementation accumulates data internally until EOF is signaled, at which point the entire input is converted.
+  * </p>
+  * <p>
+  * This class is thread-safe for read operations but the Context object used during encoding/decoding should not be shared between threads.
+@@ -92,6 +90,13 @@ public class Base58 extends BaseNCodec {
+ 
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
++    private static final int GROUP_SIZE = 5;
++    private static final int GROUP_RADIX = 58 * 58 * 58 * 58 * 58;
++    private static final long WORD_MASK = 0xffffffffL;
++    private static final long RADIX_LOW = (long) GROUP_RADIX * GROUP_RADIX & WORD_MASK;
++    private static final long RADIX_HIGH = (long) GROUP_RADIX * GROUP_RADIX >>> Integer.SIZE;
++    private static final int MIN_GROUPS_PER_BLOCK = 512;
++    private static final int BLOCK_CONVERSION_THRESHOLD = 16 * MIN_GROUPS_PER_BLOCK;
+ 
+     /**
+      * Base58 alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+@@ -195,64 +200,99 @@ public class Base58 extends BaseNCodec {
+         super(builder);
+     }
+ 
+-    private void code(final byte[] array, final int offset, final int length, final Context context, final BiConsumer<byte[], Context> consumer) {
++    /**
++     * Accumulates stream input, keeping its length in {@code ibitWorkArea} so that {@code pos} only counts available output.
++     *
++     * @param array The input buffer.
++     * @param offset The start of the next chunk.
++     * @param length The number of bytes to append, or negative to signal EOF.
++     * @param context The stream context.
++     * @return The complete non-empty input at EOF, otherwise null.
++     */
++    private byte[] accumulate(final byte[] array, final int offset, final int length, final Context context) {
+         if (context.eof) {
+-            return;
++            return null;
+         }
++        final int size = context.ibitWorkArea;
+         if (length < 0) {
+             context.eof = true;
+-            final byte[] accumulate = context.buffer = context.buffer != null ? context.buffer : EMPTY_BYTE_ARRAY;
+-            if (accumulate.length > 0) {
+-                consumer.accept(accumulate, context);
++            if (size == 0) {
++                return null;
+             }
+-            return;
++            return size == context.buffer.length ? context.buffer : Arrays.copyOf(context.buffer, size);
+         }
+-        final byte[] accumulate = context.buffer = context.buffer != null ? context.buffer : EMPTY_BYTE_ARRAY;
+-        final byte[] newAccumulated = new byte[accumulate.length + length];
+-        if (accumulate.length > 0) {
+-            System.arraycopy(accumulate, 0, newAccumulated, 0, accumulate.length);
++        if (context.buffer == null) {
++            context.buffer = new byte[length];
++        } else {
++            ensureBufferSize(size + length, context);
+         }
+-        System.arraycopy(array, offset, newAccumulated, accumulate.length, length);
+-        context.buffer = newAccumulated;
++        System.arraycopy(array, offset, context.buffer, size, length);
++        context.ibitWorkArea = size + length;
++        return null;
+     }
+ 
+     /**
+-     * Converts Base58 encoded data to binary.
+-     * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
+-     * </p>
++     * For very long inputs, combine a power of two of roughly equal-sized blocks to take advantage of subquadratic BigInteger multiplication.
++     * The extra allocation only pays off for many blocks. Blocks are ordered least significant first and each level doubles the digits per block.
++     *
++     * @param groups The five-digit groups, most significant first.
++     * @param leadingZeros The number of leading zero bytes.
++     * @return The decoded bytes.
++     */
++    private static byte[] convertBlocks(final int[] groups, final int leadingZeros) {
++        final int count = Integer.highestOneBit(groups.length / MIN_GROUPS_PER_BLOCK);
++        final int blockSize = 1 + (groups.length - 1) / count;
++        final BigInteger[] blocks = new BigInteger[count];
++        int end = groups.length;
++        for (int index = 0; index < count; index++) {
++            final int start = Math.max(0, end - blockSize);
++            blocks[index] = new BigInteger(1, convertGroups(Arrays.copyOfRange(groups, start, end), 0));
++            end = start;
++        }
++        BigInteger radix = BASE.pow(GROUP_SIZE * blockSize);
++        for (int size = count; size > 1; size /= 2) {
++            for (int index = 0; index < size; index += 2) {
++                blocks[index / 2] = blocks[index + 1].multiply(radix).add(blocks[index]);
++            }
++            if (size > 2) {
++                radix = radix.multiply(radix);
++            }
++        }
++        final byte[] magnitude = toUnsignedBytes(blocks[0]);
++        if (leadingZeros == 0) {
++            return magnitude;
++        }
++        final byte[] result = new byte[leadingZeros + magnitude.length];
++        System.arraycopy(magnitude, 0, result, leadingZeros, magnitude.length);
++        return result;
++    }
++
++    /**
++     * Reads groups of five Base58 digits from the right, preserving the order of character validation. Each group fits in one int.
++     * Then consumes the groups in pairs from the left, reusing their space for little-endian unsigned 32-bit words.
+      *
+      * @param base58 The Base58 encoded data.
+-     * @param context    The context for this decoding operation.
++     * @return The decoded bytes, including a zero byte for each leading zero digit.
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+-    private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
++    private byte[] convertFromBase58(final byte[] base58) {
+         int leadingZeros = 0;
+-        final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        while (leadingZeros < base58.length && base58[leadingZeros] == encodeTable[0]) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
+-        for (int i = base58.length - 1; i >= leadingZeros; i--) {
+-            final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
+-                throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+-            }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
++        if (leadingZeros == base58.length) {
++            return new byte[leadingZeros];
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++        final int[] words = decodeGroups(base58, leadingZeros);
++        return words.length > BLOCK_CONVERSION_THRESHOLD ? convertBlocks(words, leadingZeros) : convertGroups(words, leadingZeros);
++    }
++
++    private static byte[] convertGroups(final int[] words, final int leadingZeros) {
++        int used = words.length % 2;
++        for (int group = used; group < words.length; group += 2) {
++            used = multiplyAdd(words, used, (long) words[group] * GROUP_RADIX + words[group + 1]);
++        }
++        return toBytes(words, used, leadingZeros);
+     }
+ 
+     /**
+@@ -278,6 +318,11 @@ public class Base58 extends BaseNCodec {
+         return buffer;
+     }
+ 
++    @Override
++    public byte[] decode(final byte[] array) {
++        return BinaryCodec.isEmpty(array) ? array : convertFromBase58(array);
++    }
++
+     /**
+      * Decodes the given Base58 encoded data.
+      * <p>
+@@ -291,7 +336,39 @@ public class Base58 extends BaseNCodec {
+      */
+     @Override
+     void decode(final byte[] array, final int offset, final int length, final Context context) {
+-        code(array, offset, length, context, this::convertFromBase58);
++        final byte[] data = accumulate(array, offset, length, context);
++        if (data != null) {
++            context.buffer = convertFromBase58(data);
++            context.pos = context.buffer.length;
++        }
++    }
++
++    private int decodeDigit(final byte symbol) {
++        final int octet = symbol & 0xff;
++        final int digit = octet < decodeTable.length ? decodeTable[octet] : -1;
++        if (digit < 0) {
++            throw invalidCharacter(octet);
++        }
++        return digit;
++    }
++
++    private int[] decodeGroups(final byte[] base58, final int leadingZeros) {
++        final int[] groups = new int[1 + (base58.length - leadingZeros - 1) / GROUP_SIZE];
++        int pos = base58.length;
++        for (int index = groups.length - 1; index > 0; index--) {
++            final int digit0 = decodeDigit(base58[--pos]);
++            final int digit1 = decodeDigit(base58[--pos]);
++            final int digit2 = decodeDigit(base58[--pos]);
++            final int digit3 = decodeDigit(base58[--pos]);
++            final int digit4 = decodeDigit(base58[--pos]);
++            groups[index] = ((digit4 * 58 + digit3) * 58 + digit2) * (58 * 58) + digit1 * 58 + digit0;
++        }
++        int factor = 1;
++        while (pos > leadingZeros) {
++            groups[0] += decodeDigit(base58[--pos]) * factor;
++            factor *= ENCODING_TABLE_LENGTH;
++        }
++        return groups;
+     }
+ 
+     /**
+@@ -307,7 +384,10 @@ public class Base58 extends BaseNCodec {
+      */
+     @Override
+     void encode(final byte[] array, final int offset, final int length, final Context context) {
+-        code(array, offset, length, context, this::convertToBase58);
++        final byte[] data = accumulate(array, offset, length, context);
++        if (data != null) {
++            convertToBase58(data, context);
++        }
+     }
+ 
+     /**
+@@ -342,6 +422,10 @@ public class Base58 extends BaseNCodec {
+         return base58;
+     }
+ 
++    private static IllegalArgumentException invalidCharacter(final int octet) {
++        return new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", octet));
++    }
++
+     /**
+      * Returns whether or not the {@code octet} is in the Base58 alphabet.
+      *
+@@ -353,4 +437,49 @@ public class Base58 extends BaseNCodec {
+         final int octet = value & 0xff;
+         return octet < decodeTable.length && decodeTable[octet] != -1;
+     }
++
++    /**
++     * Multiplies by 58^10 and adds ten digits. Splitting the multiplier into two words lets each output word depend on just two input words
++     * and the carry. The sum fits in an unsigned long: RADIX_LOW + RADIX_HIGH is less than 7/8 of 2^32, and the addend is less than 2^60.
++     *
++     * @param words The little-endian magnitude, with room for two more words.
++     * @param used The number of words in the magnitude.
++     * @param addend The next pair of five-digit groups.
++     * @return The new word count, at most two more than before.
++     */
++    private static int multiplyAdd(final int[] words, final int used, final long addend) {
++        long carry = addend;
++        long previous = 0;
++        for (int index = 0; index < used; index++) {
++            final long word = words[index] & WORD_MASK;
++            carry += word * RADIX_LOW + previous * RADIX_HIGH;
++            words[index] = (int) carry;
++            carry >>>= Integer.SIZE;
++            previous = word;
++        }
++        carry += previous * RADIX_HIGH;
++        words[used] = (int) carry;
++        words[used + 1] = (int) (carry >>> Integer.SIZE);
++        return used + 2 - Long.numberOfLeadingZeros(carry) / Integer.SIZE;
++    }
++
++    private static byte[] toBytes(final int[] words, final int used, final int leadingZeros) {
++        if (used == 0) {
++            return new byte[leadingZeros];
++        }
++        final int length = used * Integer.BYTES - Integer.numberOfLeadingZeros(words[used - 1]) / Byte.SIZE;
++        final byte[] result = new byte[leadingZeros + length];
++        int pos = result.length;
++        for (int index = 0; index < used - 1; index++) {
++            final int word = words[index];
++            result[--pos] = (byte) word;
++            result[--pos] = (byte) (word >>> 8);
++            result[--pos] = (byte) (word >>> 16);
++            result[--pos] = (byte) (word >>> 24);
++        }
++        for (int word = words[used - 1]; pos > leadingZeros; word >>>= Byte.SIZE) {
++            result[--pos] = (byte) word;
++        }
++        return result;
++    }
+ }

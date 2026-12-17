@@ -1,0 +1,375 @@
+diff --git a/common/hreflect/helpers.go b/common/hreflect/helpers.go
+index b5a8bac..92dbeef 100644
+--- a/common/hreflect/helpers.go
++++ b/common/hreflect/helpers.go
+@@ -268,6 +268,11 @@ func IsContextType(tp reflect.Type) bool {
+ 		return true
+ 	}
+ 
++	if tp.NumMethod() < contextInterface.NumMethod() {
++		// Not enough methods to implement context.Context.
++		return false
++	}
++
+ 	return isContextCache.GetOrCreate(tp, func() bool {
+ 		return tp.Implements(contextInterface)
+ 	})
+diff --git a/common/hugio/hasBytesWriter.go b/common/hugio/hasBytesWriter.go
+index 5148c82..8b81f3d 100644
+--- a/common/hugio/hasBytesWriter.go
++++ b/common/hugio/hasBytesWriter.go
+@@ -23,8 +23,10 @@ type HasBytesWriter struct {
+ 	Match   bool
+ 	Pattern []byte
+ 
+-	i    int
+ 	done bool
++
++	// The tail of what's written so far, at most len(Pattern)-1 bytes.
++	// Used to find matches that span more than one Write.
+ 	buff []byte
+ }
+ 
+@@ -33,25 +35,43 @@ func (h *HasBytesWriter) Write(p []byte) (n int, err error) {
+ 		return len(p), nil
+ 	}
+ 
+-	if len(h.buff) == 0 {
+-		h.buff = make([]byte, len(h.Pattern)*2)
+-	}
++	// The number of bytes of a match that may be found in a previous or the next Write.
++	overlap := len(h.Pattern) - 1
+ 
+-	for i := range p {
+-		h.buff[h.i] = p[i]
+-		h.i++
+-		if h.i == len(h.buff) {
+-			// Shift left.
+-			copy(h.buff, h.buff[len(h.buff)/2:])
+-			h.i = len(h.buff) / 2
++	if len(h.buff) > 0 {
++		// Check for a match starting in the previous writes.
++		// Any such match must end within the first overlap bytes of p.
++		head := p
++		if len(head) > overlap {
++			head = head[:overlap]
+ 		}
+-
++		h.buff = append(h.buff, head...)
+ 		if bytes.Contains(h.buff, h.Pattern) {
+-			h.Match = true
+-			h.done = true
++			h.setMatch()
+ 			return len(p), nil
+ 		}
+ 	}
+ 
++	if bytes.Contains(p, h.Pattern) {
++		h.setMatch()
++		return len(p), nil
++	}
++
++	if len(p) >= overlap {
++		// The tail of p is all the next Write needs to see.
++		h.buff = append(h.buff[:0], p[len(p)-overlap:]...)
++	} else if len(h.buff) == 0 {
++		h.buff = append(h.buff, p...)
++	} else if len(h.buff) > overlap {
++		// p in its entirety was appended above.
++		h.buff = append(h.buff[:0], h.buff[len(h.buff)-overlap:]...)
++	}
++
+ 	return len(p), nil
+ }
++
++func (h *HasBytesWriter) setMatch() {
++	h.Match = true
++	h.done = true
++	h.buff = nil
++}
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..80b2e5f 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -97,6 +97,7 @@ type pageMap struct {
+ 
+ 	cachePages1            *dynacache.Partition[string, page.Pages]
+ 	cachePages2            *dynacache.Partition[string, page.Pages]
++	cacheTaxonomyEntries   *dynacache.Partition[string, *taxonomyEntriesBySuffix]
+ 	cacheResources         *dynacache.Partition[string, resource.Resources]
+ 	cacheContentRendered   *dynacache.Partition[string, *resources.StaleValue[contentSummary]]
+ 	cacheContentPlain      *dynacache.Partition[string, *resources.StaleValue[contentPlainPlainWords]]
+@@ -446,18 +447,18 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ }
+ 
+ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+-	prefix := paths.AddLeadingSlash(taxonomy)
++	// Walking the taxonomy to find the terms for a single page is expensive,
++	// so we do it once and index the entries by their key suffix.
++	entries, err := m.cacheTaxonomyEntries.GetOrCreate(taxonomy, func(string) (*taxonomyEntriesBySuffix, error) {
++		prefix := paths.AddLeadingSlash(taxonomy)
+ 
+-	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+-		var pas page.Pages
++		var entries []taxonomyEntry
+ 
+ 		err := m.treeTaxonomyEntries.WalkPrefix(
+ 			doctree.LockTypeNone,
+ 			paths.AddTrailingSlash(prefix),
+ 			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
++				entries = append(entries, taxonomyEntry{key: s, ordinal: len(entries), term: n.term})
+ 				return false, nil
+ 			},
+ 		)
+@@ -465,15 +466,13 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 			return nil, err
+ 		}
+ 
+-		page.SortByDefault(pas)
+-
+-		return pas, nil
++		return newTaxonomyEntriesBySuffix(entries), nil
+ 	})
+ 	if err != nil {
+ 		panic(err)
+ 	}
+ 
+-	return v
++	return entries.getTerms(path)
+ }
+ 
+ func (m *pageMap) forEachResourceInPage(
+@@ -618,6 +617,95 @@ type weightedContentNode struct {
+ 	term   *pageWithOrdinal
+ }
+ 
++// taxonomyEntry is an entry in the taxonomy entries tree, e.g. "/tags/blue/page1".
++type taxonomyEntry struct {
++	key string
++
++	// The position of this entry when walking the tree.
++	ordinal int
++
++	term *pageWithOrdinal
++}
++
++// taxonomyEntriesBySuffix holds a set of taxonomy entries
++// that can be searched by key suffix, e.g. "/page1".
++type taxonomyEntriesBySuffix struct {
++	// Sorted by the key read backwards, which means that
++	// all the entries sharing a given key suffix are adjacent.
++	entries []taxonomyEntry
++
++	// The sorted terms for the key suffixes already looked up.
++	terms *maps.Cache[string, page.Pages]
++}
++
++func newTaxonomyEntriesBySuffix(entries []taxonomyEntry) *taxonomyEntriesBySuffix {
++	sort.Slice(entries, func(i, j int) bool {
++		return compareStringsBackwards(entries[i].key, entries[j].key) < 0
++	})
++	return &taxonomyEntriesBySuffix{
++		entries: entries,
++		terms:   maps.NewCache[string, page.Pages](),
++	}
++}
++
++// getTerms returns the terms of all the entries with a key ending with the given suffix.
++func (t *taxonomyEntriesBySuffix) getTerms(suffix string) page.Pages {
++	if pas, found := t.terms.Get(suffix); found {
++		return pas
++	}
++
++	return t.terms.GetOrCreate(suffix, func() page.Pages {
++		// The matching entries start at the first key that,
++		// read backwards, is not less than the suffix.
++		start := sort.Search(len(t.entries), func(i int) bool {
++			return compareStringsBackwards(t.entries[i].key, suffix) >= 0
++		})
++		end := start
++		for end < len(t.entries) && strings.HasSuffix(t.entries[end].key, suffix) {
++			end++
++		}
++		if start == end {
++			return nil
++		}
++
++		// Restore the order of the tree before applying the default sort,
++		// which is stable.
++		entries := make([]taxonomyEntry, end-start)
++		copy(entries, t.entries[start:end])
++		sort.Slice(entries, func(i, j int) bool {
++			return entries[i].ordinal < entries[j].ordinal
++		})
++
++		pas := make(page.Pages, len(entries))
++		for i, e := range entries {
++			pas[i] = e.term
++		}
++
++		page.SortByDefault(pas)
++
++		return pas
++	})
++}
++
++// compareStringsBackwards compares a and b byte by byte starting from the end of the strings.
++// It returns an integer less than, equal to or greater than zero
++// if a read backwards sorts before, equal to or after b read backwards.
++func compareStringsBackwards(a, b string) int {
++	i, j := len(a)-1, len(b)-1
++	for i >= 0 && j >= 0 {
++		if a[i] != b[j] {
++			if a[i] < b[j] {
++				return -1
++			}
++			return 1
++		}
++		i--
++		j--
++	}
++	// One is a suffix of the other, or they're equal.
++	return len(a) - len(b)
++}
++
+ type buildStateReseter interface {
+ 	resetBuildState()
+ }
+@@ -898,6 +986,7 @@ func newPageMap(i int, s *Site, mcache *dynacache.Cache, pageTrees *pageTrees) *
+ 		pageTrees:              pageTrees.Shape(0, i),
+ 		cachePages1:            dynacache.GetOrCreatePartition[string, page.Pages](mcache, fmt.Sprintf("/pag1/%d", i), dynacache.OptionsPartition{Weight: 10, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cachePages2:            dynacache.GetOrCreatePartition[string, page.Pages](mcache, fmt.Sprintf("/pag2/%d", i), dynacache.OptionsPartition{Weight: 10, ClearWhen: dynacache.ClearOnRebuild}),
++		cacheTaxonomyEntries:   dynacache.GetOrCreatePartition[string, *taxonomyEntriesBySuffix](mcache, fmt.Sprintf("/taxe/%d", i), dynacache.OptionsPartition{Weight: 5, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cacheResources:         dynacache.GetOrCreatePartition[string, resource.Resources](mcache, fmt.Sprintf("/ress/%d", i), dynacache.OptionsPartition{Weight: 60, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cacheContentRendered:   dynacache.GetOrCreatePartition[string, *resources.StaleValue[contentSummary]](mcache, fmt.Sprintf("/cont/ren/%d", i), dynacache.OptionsPartition{Weight: 70, ClearWhen: dynacache.ClearOnChange}),
+ 		cacheContentPlain:      dynacache.GetOrCreatePartition[string, *resources.StaleValue[contentPlainPlainWords]](mcache, fmt.Sprintf("/cont/pla/%d", i), dynacache.OptionsPartition{Weight: 70, ClearWhen: dynacache.ClearOnChange}),
+diff --git a/hugolib/doctree/support.go b/hugolib/doctree/support.go
+index adcc3b0..52e213a 100644
+--- a/hugolib/doctree/support.go
++++ b/hugolib/doctree/support.go
+@@ -15,6 +15,7 @@ package doctree
+ 
+ import (
+ 	"fmt"
++	"sort"
+ 	"strings"
+ 	"sync"
+ 
+@@ -35,8 +36,10 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 	if ctx.eventHandlers == nil {
+ 		ctx.eventHandlers = make(eventHandlers[T])
+ 	}
+-	if ctx.eventHandlers[event] == nil {
+-		ctx.eventHandlers[event] = make([]func(*Event[T]), 0)
++	handlers := ctx.eventHandlers[event]
++	if handlers == nil {
++		handlers = &pathEventHandlers[T]{byPath: make(map[string][]eventHandler[T])}
++		ctx.eventHandlers[event] = handlers
+ 	}
+ 
+ 	// We want to match all above the path, so we need to exclude any similar named siblings.
+@@ -44,14 +47,8 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 		path += "/"
+ 	}
+ 
+-	ctx.eventHandlers[event] = append(
+-		ctx.eventHandlers[event], func(e *Event[T]) {
+-			// Propagate events up the tree only.
+-			if strings.HasPrefix(e.Path, path) {
+-				handler(e)
+-			}
+-		},
+-	)
++	handlers.byPath[path] = append(handlers.byPath[path], eventHandler[T]{ordinal: handlers.count, handle: handler})
++	handlers.count++
+ }
+ 
+ // AddPostHook adds a post hook to the tree.
+@@ -199,7 +196,53 @@ type WalkContext[T any] struct {
+ 	HooksPost []func() error
+ }
+ 
+-type eventHandlers[T any] map[string][]func(*Event[T])
++type eventHandlers[T any] map[string]*pathEventHandlers[T]
++
++// pathEventHandlers holds the handlers for a given event.
++type pathEventHandlers[T any] struct {
++	// The handlers by the path they're listening to, with a trailing slash.
++	// A handler receives the events sent from below its path, so by keying
++	// the handlers by path we can look up the receivers of an event
++	// from its path's ancestors instead of asking every handler.
++	byPath map[string][]eventHandler[T]
++
++	// The number of handlers added.
++	count int
++}
++
++type eventHandler[T any] struct {
++	// The position in the order the handlers were added.
++	ordinal int
++	handle  func(*Event[T])
++}
++
++// appendHandlersFor appends the handlers listening to events sent from path to handlers,
++// sorted in the order they were added.
++func (h *pathEventHandlers[T]) appendHandlersFor(handlers []eventHandler[T], path string) []eventHandler[T] {
++	if h == nil {
++		return handlers
++	}
++	n := len(handlers)
++	for i := 0; i < len(path); i++ {
++		if path[i] == '/' {
++			handlers = append(handlers, h.byPath[path[:i+1]]...)
++		}
++	}
++
++	// The handlers are usually added while walking down the tree,
++	// which means that they're already sorted.
++	added := handlers[n:]
++	for i := 1; i < len(added); i++ {
++		if added[i].ordinal < added[i-1].ordinal {
++			sort.Slice(added, func(i, j int) bool {
++				return added[i].ordinal < added[j].ordinal
++			})
++			break
++		}
++	}
++
++	return handlers
++}
+ 
+ func cleanKey(key string) string {
+ 	if key == "/" {
+@@ -213,18 +256,26 @@ func cleanKey(key string) string {
+ }
+ 
+ func (ctx *WalkContext[T]) HandleEvents() error {
++	var handlers []eventHandler[T]
++
+ 	for len(ctx.events) > 0 {
+ 		event := ctx.events[0]
+ 		ctx.events = ctx.events[1:]
+ 
++		all := ctx.eventHandlers[event.Name]
++		handlers = all.appendHandlersFor(handlers[:0], event.Path)
++
+ 		// Loop the event handlers in reverse order so
+ 		// that events created by the handlers themselves will
+ 		// be picked up further up the tree.
+-		for i := len(ctx.eventHandlers[event.Name]) - 1; i >= 0; i-- {
+-			ctx.eventHandlers[event.Name][i](event)
+-			if event.stopPropagation {
++		for i := len(handlers) - 1; i >= 0; i-- {
++			if event.stopPropagation && handlers[i].ordinal < all.count-1 {
++				// Stopped by one of the handlers added after this one,
++				// or before the event got here, in which case only
++				// the last handler added gets to see it.
+ 				break
+ 			}
++			handlers[i].handle(event)
+ 		}
+ 	}
+ 	return nil

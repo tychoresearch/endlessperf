@@ -1,0 +1,1070 @@
+diff --git a/src/uu/ls/src/ls.rs b/src/uu/ls/src/ls.rs
+index 3feee0f..ef450c0 100644
+--- a/src/uu/ls/src/ls.rs
++++ b/src/uu/ls/src/ls.rs
+@@ -20,10 +20,17 @@ use clap::{App, Arg};
+ use globset::{self, Glob, GlobSet, GlobSetBuilder};
+ use lscolors::LsColors;
+ use number_prefix::NumberPrefix;
+-use quoting_style::{escape_name, QuotingStyle};
++use quoting_style::{can_passthrough, escape_name, QuotingStyle};
+ #[cfg(unix)]
+ use std::collections::HashMap;
+-use std::fs::{self, DirEntry, FileType, Metadata};
++use std::cmp::Ordering;
++use std::ffi::{OsStr, OsString};
++use std::fs::{File, FileType, Metadata};
++#[cfg(not(target_os = "linux"))]
++use std::fs::{self, DirEntry};
++use std::io::{self, Write};
++#[cfg(unix)]
++use std::os::unix::io::{AsRawFd, FromRawFd};
+ #[cfg(any(unix, target_os = "redox"))]
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+ #[cfg(windows)]
+@@ -505,6 +512,37 @@ impl Config {
+             indicator_style,
+         }
+     }
++
++    /// Whether every listed entry must be `stat`ed. For a plain `ls -R` this
++    /// is false: Linux `readdir` already provides `d_type`, so we can detect
++    /// directories without a syscall per file.
++    fn requires_metadata(&self) -> bool {
++        if self.format == Format::Long {
++            return true;
++        }
++        #[cfg(unix)]
++        if self.inode {
++            return true;
++        }
++        if self.color.is_some() {
++            return true;
++        }
++        // Classify needs the execute bit (stat). Slash / file-type can use d_type.
++        if self.indicator_style == IndicatorStyle::Classify {
++            return true;
++        }
++        if matches!(self.sort, Sort::Time | Sort::Size) {
++            return true;
++        }
++        if matches!(self.dereference, Dereference::All) {
++            return true;
++        }
++        false
++    }
++
++    fn requires_path_for_version_sort(&self) -> bool {
++        matches!(self.sort, Sort::Version)
++    }
+ }
+ 
+ pub fn uumain(args: impl uucore::Args) -> i32 {
+@@ -1013,37 +1051,179 @@ pub fn uumain(args: impl uucore::Args) -> i32 {
+     list(locs, Config::from(matches))
+ }
+ 
++#[derive(Clone, Copy)]
++enum DType {
++    Dir,
++    File,
++    Symlink,
++    Fifo,
++    Socket,
++    Other,
++    Unknown,
++}
++
++impl DType {
++    fn from_std(ft: FileType) -> Self {
++        if ft.is_dir() {
++            DType::Dir
++        } else if ft.is_symlink() {
++            DType::Symlink
++        } else if ft.is_file() {
++            DType::File
++        } else {
++            #[cfg(unix)]
++            {
++                if ft.is_socket() {
++                    DType::Socket
++                } else if ft.is_fifo() {
++                    DType::Fifo
++                } else {
++                    DType::Other
++                }
++            }
++            #[cfg(not(unix))]
++            {
++                DType::Other
++            }
++        }
++    }
++
++    #[cfg(unix)]
++    fn from_d_type(t: u8) -> Self {
++        // DT_* values from libc (linux dirent.d_type).
++        match t {
++            x if x == uucore::libc::DT_DIR => DType::Dir,
++            x if x == uucore::libc::DT_REG => DType::File,
++            x if x == uucore::libc::DT_LNK => DType::Symlink,
++            x if x == uucore::libc::DT_FIFO => DType::Fifo,
++            x if x == uucore::libc::DT_SOCK => DType::Socket,
++            x if x == uucore::libc::DT_UNKNOWN => DType::Unknown,
++            _ => DType::Other,
++        }
++    }
++
++    fn is_dir(self) -> bool {
++        matches!(self, DType::Dir)
++    }
++
++    fn is_symlink(self) -> bool {
++        matches!(self, DType::Symlink)
++    }
++}
++
+ /// Represents a Path along with it's associated data
+ /// Any data that will be reused several times makes sense to be added to this structure
+ /// Caching data here helps eliminate redundant syscalls to fetch same information
+ struct PathData {
+-    // Result<MetaData> got from symlink_metadata() or metadata() based on config
+-    md: std::io::Result<Metadata>,
+-    // String formed from get_lossy_string() for the path
+-    lossy_string: String,
+-    // Name of the file - will be empty for . or ..
++    // Result<MetaData> got from symlink_metadata() or metadata() based on config.
++    // None when we skipped the stat (plain listing / recursion using d_type).
++    // Boxed so PathData stays small when we don't stat.
++    md: Option<Box<io::Result<Metadata>>>,
++    // File type from readdir(d_type) when available; avoids a stat for is_dir().
++    ft: Option<DType>,
++    // Name of the file - "." / ".." for those entries
+     file_name: String,
+-    // PathBuf that all above data corresponds to
++    // PathBuf; may be empty for plain files that we will only print by name
+     p_buf: PathBuf,
+ }
+ 
++fn os_to_owned_string(name: OsString) -> String {
++    match name.into_string() {
++        Ok(s) => s,
++        Err(orig) => orig.to_string_lossy().into_owned(),
++    }
++}
++
+ impl PathData {
+     fn new(p_buf: PathBuf, config: &Config, command_line: bool) -> Self {
+-        let md = get_metadata(&p_buf, config, command_line);
+-        let lossy_string = p_buf.to_string_lossy().into_owned();
++        let md = Some(Box::new(get_metadata(&p_buf, config, command_line)));
+         let name = p_buf
+             .file_name()
+             .map_or(String::new(), |s| s.to_string_lossy().into_owned());
+         Self {
+             md,
+-            lossy_string,
++            ft: None,
+             file_name: name,
+             p_buf,
+         }
+     }
++
++    #[cfg(not(target_os = "linux"))]
++    fn from_dir_entry(parent: &Path, entry: DirEntry, os_name: OsString, config: &Config) -> Self {
++        let ft = entry.file_type().ok().map(DType::from_std);
++        Self::from_name_and_type(parent, os_name, ft, config)
++    }
++
++    fn from_name_and_type(
++        parent: &Path,
++        os_name: OsString,
++        ft: Option<DType>,
++        config: &Config,
++    ) -> Self {
++        let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
++        let unknown = matches!(ft, Some(DType::Unknown) | None);
++        let need_path = config.requires_metadata()
++            || config.requires_path_for_version_sort()
++            || (config.recursive && (is_dir || unknown))
++            || unknown;
++        let p_buf = if need_path {
++            parent.join(&os_name)
++        } else {
++            PathBuf::new()
++        };
++        let file_name = os_to_owned_string(os_name);
++        let md = if config.requires_metadata() || (unknown && config.recursive) {
++            Some(Box::new(get_metadata(&p_buf, config, false)))
++        } else {
++            None
++        };
++        Self {
++            md,
++            ft,
++            file_name,
++            p_buf,
++        }
++    }
++
++    fn from_special(parent: &Path, name: &str, config: &Config) -> Self {
++        let p_buf = parent.join(name);
++        let md = if config.requires_metadata() {
++            Some(Box::new(get_metadata(&p_buf, config, false)))
++        } else {
++            None
++        };
++        Self {
++            md,
++            ft: None,
++            file_name: name.to_string(),
++            p_buf,
++        }
++    }
++
++    fn is_directory(&self) -> bool {
++        if let Some(md_res) = self.md.as_deref() {
++            return md_res.as_ref().map(|m| m.is_dir()).unwrap_or(false);
++        }
++        if let Some(ft) = self.ft {
++            return ft.is_dir();
++        }
++        // `.` and `..` are directories; we avoid statting them for plain listings.
++        self.file_name == "." || self.file_name == ".."
++    }
++
++    fn name_for_display(&self, in_directory: bool) -> &str {
++        if in_directory {
++            &self.file_name
++        } else {
++            self.p_buf.to_str().unwrap_or(&self.file_name)
++        }
++    }
+ }
+ 
+ fn list(locs: Vec<String>, config: Config) -> i32 {
++    let stdout = io::stdout();
++    let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
++
+     let number_of_locs = locs.len();
+ 
+     let mut files = Vec::<PathData>::new();
+@@ -1062,7 +1242,7 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+ 
+         let path_data = PathData::new(p, &config, true);
+ 
+-        let show_dir_contents = if let Ok(md) = path_data.md.as_ref() {
++        let show_dir_contents = if let Some(Ok(md)) = path_data.md.as_deref() {
+             !config.directory && md.is_dir()
+         } else {
+             has_failed = true;
+@@ -1076,15 +1256,16 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+         }
+     }
+     sort_entries(&mut files, &config);
+-    display_items(&files, None, &config);
++    display_items(&files, None, &config, &mut out);
+ 
+     sort_entries(&mut dirs, &config);
+     for dir in dirs {
+         if number_of_locs > 1 {
+-            println!("\n{}:", dir.lossy_string);
++            let _ = writeln!(out, "\n{}:", dir.p_buf.to_string_lossy());
+         }
+-        enter_directory(&dir, &config);
++        enter_directory(&dir, &config, &mut out);
+     }
++    let _ = out.flush();
+     if has_failed {
+         1
+     } else {
+@@ -1092,21 +1273,38 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+     }
+ }
+ 
++/// Case-insensitive name comparison matching `a.to_lowercase().cmp(&b.to_lowercase())`,
++/// with an allocation-free fast path for ASCII names.
++fn cmp_name_insensitive(a: &str, b: &str) -> Ordering {
++    if a.is_ascii() && b.is_ascii() {
++        a.bytes()
++            .map(|c| c.to_ascii_lowercase())
++            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
++    } else {
++        a.to_lowercase().cmp(&b.to_lowercase())
++    }
++}
++
+ fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
+     match config.sort {
+         Sort::Time => entries.sort_by_key(|k| {
+             Reverse(
+-                k.md.as_ref()
+-                    .ok()
++                k.md.as_deref()
++                    .and_then(|r| r.as_ref().ok())
+                     .and_then(|md| get_system_time(&md, config))
+                     .unwrap_or(UNIX_EPOCH),
+             )
+         }),
+-        Sort::Size => {
+-            entries.sort_by_key(|k| Reverse(k.md.as_ref().map(|md| md.len()).unwrap_or(0)))
+-        }
++        Sort::Size => entries.sort_by_key(|k| {
++            Reverse(
++                k.md.as_deref()
++                    .and_then(|r| r.as_ref().ok())
++                    .map(|md| md.len())
++                    .unwrap_or(0),
++            )
++        }),
+         // The default sort in GNU ls is case insensitive
+-        Sort::Name => entries.sort_by_key(|k| k.file_name.to_lowercase()),
++        Sort::Name => entries.sort_by(|a, b| cmp_name_insensitive(&a.file_name, &b.file_name)),
+         Sort::Version => entries.sort_by(|k, j| version_cmp::version_cmp(&k.p_buf, &j.p_buf)),
+         Sort::None => {}
+     }
+@@ -1117,60 +1315,203 @@ fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
+ }
+ 
+ #[cfg(windows)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
+-    let metadata = fs::metadata(file_path.path()).unwrap();
+-    let attr = metadata.file_attributes();
+-    ((attr & 0x2) > 0) || file_path.file_name().to_string_lossy().starts_with('.')
++fn is_hidden_name(name: &OsStr) -> bool {
++    name.to_string_lossy().starts_with('.')
+ }
+ 
+ #[cfg(unix)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
+-    file_path.file_name().to_string_lossy().starts_with('.')
++fn is_hidden_name(name: &OsStr) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++    name.as_bytes().first() == Some(&b'.')
+ }
+ 
+-fn should_display(entry: &DirEntry, config: &Config) -> bool {
+-    let ffi_name = entry.file_name();
+-
+-    if config.files == Files::Normal && is_hidden(entry) {
++fn should_display_name(ffi_name: &OsStr, config: &Config) -> bool {
++    if config.files == Files::Normal && is_hidden_name(ffi_name) {
+         return false;
+     }
+ 
+-    if config.ignore_patterns.is_match(&ffi_name) {
++    if !config.ignore_patterns.is_empty() && config.ignore_patterns.is_match(ffi_name) {
+         return false;
+     }
+     true
+ }
+ 
+-fn enter_directory(dir: &PathData, config: &Config) {
++fn enter_directory(dir: &PathData, config: &Config, out: &mut impl Write) {
++    #[cfg(target_os = "linux")]
++    {
++        linux_list_dir(&dir.p_buf, None, config, out);
++        return;
++    }
++    #[cfg(not(target_os = "linux"))]
++    portable_list_dir(&dir.p_buf, config, out);
++}
++
++#[cfg(not(target_os = "linux"))]
++fn portable_list_dir(logical: &Path, config: &Config, out: &mut impl Write) {
+     let mut entries: Vec<_> = if config.files == Files::All {
+         vec![
+-            PathData::new(dir.p_buf.join("."), config, false),
+-            PathData::new(dir.p_buf.join(".."), config, false),
++            PathData::from_special(logical, ".", config),
++            PathData::from_special(logical, "..", config),
+         ]
+     } else {
+         vec![]
+     };
+ 
+-    let mut temp: Vec<_> = safe_unwrap!(fs::read_dir(&dir.p_buf))
++    let mut temp: Vec<_> = safe_unwrap!(fs::read_dir(logical))
+         .map(|res| safe_unwrap!(res))
+-        .filter(|e| should_display(e, config))
+-        .map(|e| PathData::new(DirEntry::path(&e), config, false))
++        .filter_map(|e| {
++            let os_name = e.file_name();
++            if should_display_name(&os_name, config) {
++                Some(PathData::from_dir_entry(logical, e, os_name, config))
++            } else {
++                None
++            }
++        })
+         .collect();
+ 
+     sort_entries(&mut temp, config);
+ 
+     entries.append(&mut temp);
+ 
+-    display_items(&entries, Some(&dir.p_buf), config);
++    display_items(&entries, Some(logical), config, out);
+ 
+     if config.recursive {
+-        for e in entries
+-            .iter()
+-            .skip(if config.files == Files::All { 2 } else { 0 })
+-            .filter(|p| p.md.as_ref().map(|md| md.is_dir()).unwrap_or(false))
+-        {
+-            println!("\n{}:", e.lossy_string);
+-            enter_directory(&e, config);
++        for e in entries.iter() {
++            if e.file_name == "." || e.file_name == ".." {
++                continue;
++            }
++            if e.is_directory() {
++                let _ = writeln!(out, "\n{}:", e.p_buf.to_string_lossy());
++                portable_list_dir(&e.p_buf, config, out);
++            }
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn openat_dir(parent: &File, name: &OsStr, follow: bool) -> io::Result<File> {
++    use std::ffi::CString;
++    use std::os::unix::ffi::OsStrExt;
++    let cname = CString::new(name.as_bytes())
++        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains NUL"))?;
++    let mut flags = uucore::libc::O_RDONLY | uucore::libc::O_DIRECTORY | uucore::libc::O_CLOEXEC;
++    if !follow {
++        flags |= uucore::libc::O_NOFOLLOW;
++    }
++    let fd = unsafe { uucore::libc::openat(parent.as_raw_fd(), cname.as_ptr(), flags) };
++    if fd < 0 {
++        Err(io::Error::last_os_error())
++    } else {
++        Ok(unsafe { File::from_raw_fd(fd) })
++    }
++}
++
++/// Read directory entries from an already-open directory file descriptor.
++/// Uses getdents via fdopendir/readdir so we don't re-walk the path.
++#[cfg(target_os = "linux")]
++fn read_dir_fd(file: &File) -> io::Result<Vec<(OsString, u8)>> {
++    use std::ffi::CStr;
++    use std::os::unix::ffi::OsStrExt;
++
++    let fd = unsafe { uucore::libc::dup(file.as_raw_fd()) };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    unsafe {
++        let fl = uucore::libc::fcntl(fd, uucore::libc::F_GETFD);
++        if fl >= 0 {
++            uucore::libc::fcntl(fd, uucore::libc::F_SETFD, fl | uucore::libc::FD_CLOEXEC);
++        }
++    }
++    let dirp = unsafe { uucore::libc::fdopendir(fd) };
++    if dirp.is_null() {
++        let e = io::Error::last_os_error();
++        unsafe {
++            uucore::libc::close(fd);
++        }
++        return Err(e);
++    }
++    let mut out = Vec::new();
++    loop {
++        unsafe {
++            *uucore::libc::__errno_location() = 0;
++        }
++        let entry = unsafe { uucore::libc::readdir(dirp) };
++        if entry.is_null() {
++            break;
++        }
++        let cname = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
++        let bytes = cname.to_bytes();
++        if bytes == b"." || bytes == b".." {
++            continue;
++        }
++        let name = OsStr::from_bytes(bytes).to_os_string();
++        let dtype = unsafe { (*entry).d_type };
++        out.push((name, dtype));
++    }
++    unsafe {
++        uucore::libc::closedir(dirp);
++    }
++    Ok(out)
++}
++
++#[cfg(target_os = "linux")]
++fn linux_list_dir(logical: &Path, parent: Option<&File>, config: &Config, out: &mut impl Write) {
++    let follow = matches!(config.dereference, Dereference::All);
++    let dir_file = if let Some(p) = parent {
++        match logical.file_name().and_then(|n| openat_dir(p, n, follow).ok()) {
++            Some(f) => f,
++            None => match File::open(logical) {
++                Ok(f) => f,
++                Err(e) => crash!(1, "{}", e),
++            },
++        }
++    } else {
++        match File::open(logical) {
++            Ok(f) => f,
++            Err(e) => crash!(1, "{}", e),
++        }
++    };
++
++    let mut entries: Vec<_> = if config.files == Files::All {
++        vec![
++            PathData::from_special(logical, ".", config),
++            PathData::from_special(logical, "..", config),
++        ]
++    } else {
++        vec![]
++    };
++
++    let mut temp: Vec<_> = safe_unwrap!(read_dir_fd(&dir_file))
++        .into_iter()
++        .filter_map(|(os_name, dtype)| {
++            if should_display_name(&os_name, config) {
++                Some(PathData::from_name_and_type(
++                    logical,
++                    os_name,
++                    Some(DType::from_d_type(dtype)),
++                    config,
++                ))
++            } else {
++                None
++            }
++        })
++        .collect();
++
++    sort_entries(&mut temp, config);
++    entries.append(&mut temp);
++
++    display_items(&entries, Some(logical), config, out);
++
++    if config.recursive {
++        for e in entries.iter() {
++            if e.file_name == "." || e.file_name == ".." {
++                continue;
++            }
++            if e.is_directory() {
++                let _ = writeln!(out, "\n{}:", e.p_buf.to_string_lossy());
++                linux_list_dir(&e.p_buf, Some(&dir_file), config, out);
++            }
+         }
+     }
+ }
+@@ -1200,7 +1541,7 @@ fn get_metadata(entry: &Path, config: &Config, command_line: bool) -> std::io::R
+ }
+ 
+ fn display_dir_entry_size(entry: &PathData, config: &Config) -> (usize, usize) {
+-    if let Ok(md) = entry.md.as_ref() {
++    if let Some(Ok(md)) = entry.md.as_deref() {
+         (
+             display_symlink_count(&md).len(),
+             display_file_size(&md, config).len(),
+@@ -1214,7 +1555,8 @@ fn pad_left(string: String, count: usize) -> String {
+     format!("{:>width$}", string, width = count)
+ }
+ 
+-fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
++fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config, out: &mut impl Write) {
++    let in_directory = strip.is_some();
+     if config.format == Format::Long {
+         let (mut max_links, mut max_size) = (1, 1);
+         for item in items {
+@@ -1223,58 +1565,110 @@ fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
+             max_size = size.max(max_size);
+         }
+         for item in items {
+-            display_item_long(item, strip, max_links, max_size, config);
++            display_item_long(item, in_directory, max_links, max_size, config, out);
+         }
+     } else {
+-        let names = items.iter().filter_map(|i| {
+-            let md = i.md.as_ref();
+-            match md {
+-                Err(e) => {
+-                    let filename = get_file_name(&i.p_buf, strip);
+-                    show_error!("'{}': {}", filename, e);
+-                    None
+-                }
+-                Ok(md) => Some(display_file_name(&i.p_buf, strip, &md, config)),
+-            }
+-        });
+-
+         match (&config.format, config.width) {
+-            (Format::Columns, Some(width)) => display_grid(names, width, Direction::TopToBottom),
+-            (Format::Across, Some(width)) => display_grid(names, width, Direction::LeftToRight),
++            (Format::Columns, Some(width)) => {
++                display_grid(
++                    item_cells(items, in_directory, config, out),
++                    width,
++                    Direction::TopToBottom,
++                    out,
++                );
++            }
++            (Format::Across, Some(width)) => {
++                display_grid(
++                    item_cells(items, in_directory, config, out),
++                    width,
++                    Direction::LeftToRight,
++                    out,
++                );
++            }
+             (Format::Commas, width_opt) => {
+                 let term_width = width_opt.unwrap_or(1);
+                 let mut current_col = 0;
+-                let mut names = names;
++                let mut names = item_cells(items, in_directory, config, out).into_iter();
+                 if let Some(name) = names.next() {
+-                    print!("{}", name.contents);
++                    let _ = write!(out, "{}", name.contents);
+                     current_col = name.width as u16 + 2;
+                 }
+                 for name in names {
+                     let name_width = name.width as u16;
+                     if current_col + name_width + 1 > term_width {
+                         current_col = name_width + 2;
+-                        print!(",\n{}", name.contents);
++                        let _ = write!(out, ",\n{}", name.contents);
+                     } else {
+                         current_col += name_width + 2;
+-                        print!(", {}", name.contents);
++                        let _ = write!(out, ", {}", name.contents);
+                     }
+                 }
+                 // Current col is never zero again if names have been printed.
+                 // So we print a newline.
+                 if current_col > 0 {
+-                    println!();
++                    let _ = writeln!(out);
+                 }
+             }
+             _ => {
+-                for name in names {
+-                    println!("{}", name.contents);
+-                }
++                write_items_oneline(items, in_directory, config, out);
++            }
++        }
++    }
++}
++
++fn item_cells(
++    items: &[PathData],
++    in_directory: bool,
++    config: &Config,
++    out: &mut impl Write,
++) -> Vec<Cell> {
++    items
++        .iter()
++        .filter_map(|i| {
++            if let Some(Err(e)) = i.md.as_deref() {
++                let _ = out.flush();
++                show_error!("'{}': {}", i.name_for_display(in_directory), e);
++                None
++            } else {
++                Some(display_file_name(i, in_directory, config))
+             }
++        })
++        .collect()
++}
++
++fn write_items_oneline(
++    items: &[PathData],
++    in_directory: bool,
++    config: &Config,
++    out: &mut impl Write,
++) {
++    let decorate = needs_name_decoration(config);
++    for i in items {
++        if let Some(Err(e)) = i.md.as_deref() {
++            let _ = out.flush();
++            show_error!("'{}': {}", i.name_for_display(in_directory), e);
++            continue;
++        }
++        let name = i.name_for_display(in_directory);
++        if !decorate && can_passthrough(name, &config.quoting_style) {
++            let _ = out.write_all(name.as_bytes());
++            let _ = out.write_all(b"\n");
++        } else {
++            let cell = display_file_name(i, in_directory, config);
++            let _ = writeln!(out, "{}", cell.contents);
+         }
+     }
+ }
+ 
+-fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direction) {
++fn needs_name_decoration(config: &Config) -> bool {
++    #[cfg(unix)]
++    if config.inode && config.format != Format::Long {
++        return true;
++    }
++    config.color.is_some() || config.indicator_style != IndicatorStyle::None
++}
++
++fn display_grid(names: Vec<Cell>, width: u16, direction: Direction, out: &mut impl Write) {
+     let mut grid = Grid::new(GridOptions {
+         filling: Filling::Spaces(2),
+         direction,
+@@ -1285,9 +1679,13 @@ fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direct
+     }
+ 
+     match grid.fit_into_width(width as usize) {
+-        Some(output) => print!("{}", output),
++        Some(output) => {
++            let _ = write!(out, "{}", output);
++        }
+         // Width is too small for the grid, so we fit it in one column
+-        None => print!("{}", grid.fit_into_columns(1)),
++        None => {
++            let _ = write!(out, "{}", grid.fit_into_columns(1));
++        }
+     }
+ }
+ 
+@@ -1295,28 +1693,31 @@ use uucore::fs::display_permissions;
+ 
+ fn display_item_long(
+     item: &PathData,
+-    strip: Option<&Path>,
++    in_directory: bool,
+     max_links: usize,
+     max_size: usize,
+     config: &Config,
++    out: &mut impl Write,
+ ) {
+-    let md = match &item.md {
+-        Err(e) => {
+-            let filename = get_file_name(&item.p_buf, strip);
+-            show_error!("{}: {}", filename, e);
++    let md = match item.md.as_deref() {
++        Some(Err(e)) => {
++            let _ = out.flush();
++            show_error!("{}: {}", item.name_for_display(in_directory), e);
+             return;
+         }
+-        Ok(md) => md,
++        Some(Ok(md)) => md,
++        None => return,
+     };
+ 
+     #[cfg(unix)]
+     {
+         if config.inode {
+-            print!("{} ", get_inode(&md));
++            let _ = write!(out, "{} ", get_inode(&md));
+         }
+     }
+ 
+-    print!(
++    let _ = write!(
++        out,
+         "{}{} {}",
+         display_file_type(md.file_type()),
+         display_permissions(&md),
+@@ -1324,24 +1725,25 @@ fn display_item_long(
+     );
+ 
+     if config.long.owner {
+-        print!(" {}", display_uname(&md, config));
++        let _ = write!(out, " {}", display_uname(&md, config));
+     }
+ 
+     if config.long.group {
+-        print!(" {}", display_group(&md, config));
++        let _ = write!(out, " {}", display_group(&md, config));
+     }
+ 
+     // Author is only different from owner on GNU/Hurd, so we reuse
+     // the owner, since GNU/Hurd is not currently supported by Rust.
+     if config.long.author {
+-        print!(" {}", display_uname(&md, config));
++        let _ = write!(out, " {}", display_uname(&md, config));
+     }
+ 
+-    println!(
++    let _ = writeln!(
++        out,
+         " {} {} {}",
+         pad_left(display_file_size(&md, config), max_size),
+         display_date(&md, config),
+-        display_file_name(&item.p_buf, strip, &md, config).contents,
++        display_file_name(item, in_directory, config).contents,
+     );
+ }
+ 
+@@ -1500,17 +1902,6 @@ fn display_file_type(file_type: FileType) -> String {
+     }
+ }
+ 
+-fn get_file_name(name: &Path, strip: Option<&Path>) -> String {
+-    let mut name = match strip {
+-        Some(prefix) => name.strip_prefix(prefix).unwrap_or(name),
+-        None => name,
+-    };
+-    if name.as_os_str().is_empty() {
+-        name = Path::new(".");
+-    }
+-    name.to_string_lossy().into_owned()
+-}
+-
+ #[cfg(unix)]
+ fn file_is_executable(md: &Metadata) -> bool {
+     // Mode always returns u32, but the flags might not be, based on the platform
+@@ -1521,53 +1912,73 @@ fn file_is_executable(md: &Metadata) -> bool {
+     md.mode() & ((S_IXUSR | S_IXGRP | S_IXOTH) as u32) != 0
+ }
+ 
+-#[allow(clippy::clippy::collapsible_else_if)]
+-fn classify_file(md: &Metadata) -> Option<char> {
+-    let file_type = md.file_type();
+-
+-    if file_type.is_dir() {
+-        Some('/')
+-    } else if file_type.is_symlink() {
+-        Some('@')
+-    } else {
+-        #[cfg(unix)]
+-        {
+-            if file_type.is_socket() {
+-                Some('=')
+-            } else if file_type.is_fifo() {
+-                Some('|')
+-            } else if file_type.is_file() && file_is_executable(&md) {
+-                Some('*')
+-            } else {
++fn classify_file_type(file_type: DType, md: Option<&Metadata>) -> Option<char> {
++    match file_type {
++        DType::Dir => Some('/'),
++        DType::Symlink => Some('@'),
++        DType::Socket => Some('='),
++        DType::Fifo => Some('|'),
++        DType::File => {
++            #[cfg(unix)]
++            {
++                if md.map(file_is_executable).unwrap_or(false) {
++                    Some('*')
++                } else {
++                    None
++                }
++            }
++            #[cfg(not(unix))]
++            {
++                let _ = md;
+                 None
+             }
+         }
+-        #[cfg(not(unix))]
+-        None
++        DType::Other | DType::Unknown => None,
+     }
+ }
+ 
+-fn display_file_name(
+-    path: &Path,
+-    strip: Option<&Path>,
+-    metadata: &Metadata,
+-    config: &Config,
+-) -> Cell {
+-    let mut name = escape_name(get_file_name(path, strip), &config.quoting_style);
++fn file_type_of(item: &PathData) -> Option<DType> {
++    if let Some(ft) = item.ft {
++        return Some(ft);
++    }
++    item.md
++        .as_deref()
++        .and_then(|r| r.as_ref().ok())
++        .map(|m| DType::from_std(m.file_type()))
++}
++
++fn display_file_name(item: &PathData, in_directory: bool, config: &Config) -> Cell {
++    let raw = item.name_for_display(in_directory);
++    let mut name = escape_name(raw, &config.quoting_style);
++
++    let md_ref = item.md.as_deref().and_then(|r| r.as_ref().ok());
+ 
+     #[cfg(unix)]
+     {
+         if config.format != Format::Long && config.inode {
+-            name = get_inode(metadata) + " " + &name;
++            if let Some(metadata) = md_ref {
++                name = get_inode(metadata) + " " + &name;
++            }
+         }
+     }
+ 
+     if let Some(ls_colors) = &config.color {
+-        name = color_name(&ls_colors, path, name, metadata);
++        if let Some(metadata) = md_ref {
++            name = color_name(&ls_colors, &item.p_buf, name, metadata);
++        }
+     }
+ 
+     if config.indicator_style != IndicatorStyle::None {
+-        let sym = classify_file(metadata);
++        let ft = file_type_of(item);
++        let sym = ft
++            .and_then(|ft| classify_file_type(ft, md_ref))
++            .or_else(|| {
++                if item.file_name == "." || item.file_name == ".." {
++                    Some('/')
++                } else {
++                    None
++                }
++            });
+ 
+         let char_opt = match config.indicator_style {
+             IndicatorStyle::Classify => sym,
+@@ -1593,11 +2004,17 @@ fn display_file_name(
+         }
+     }
+ 
+-    if config.format == Format::Long && metadata.file_type().is_symlink() {
+-        if let Ok(target) = path.read_link() {
+-            // We don't bother updating width here because it's not used for long
+-            name.push_str(" -> ");
+-            name.push_str(&target.to_string_lossy());
++    if config.format == Format::Long {
++        let is_symlink = md_ref
++            .map(|m| m.file_type().is_symlink())
++            .or_else(|| item.ft.map(|ft| ft.is_symlink()))
++            .unwrap_or(false);
++        if is_symlink {
++            if let Ok(target) = item.p_buf.read_link() {
++                // We don't bother updating width here because it's not used for long
++                name.push_str(" -> ");
++                name.push_str(&target.to_string_lossy());
++            }
+         }
+     }
+ 
+diff --git a/src/uu/ls/src/quoting_style.rs b/src/uu/ls/src/quoting_style.rs
+index 49456fc..a432209 100644
+--- a/src/uu/ls/src/quoting_style.rs
++++ b/src/uu/ls/src/quoting_style.rs
+@@ -1,6 +1,65 @@
+ use std::char::from_digit;
+ 
+-const SPECIAL_SHELL_CHARS: &str = "~`#$&*()|[]{};\\'\"<>?! ";
++/// Bytes that require quoting or escaping in shell quoting styles, plus
++/// C0 controls and DEL. Matching GNU `ls` / the original SPECIAL_SHELL_CHARS
++/// set: `~`#$&*()|[]{};\'"<>?! ` and whitespace/controls.
++#[inline]
++fn byte_needs_shell_quote(b: u8) -> bool {
++    matches!(
++        b,
++        0..=32
++            | 127
++            | b'!'
++            | b'"'
++            | b'#'
++            | b'$'
++            | b'&'
++            | b'\''
++            | b'('
++            | b')'
++            | b'*'
++            | b';'
++            | b'<'
++            | b'>'
++            | b'?'
++            | b'['
++            | b'\\'
++            | b']'
++            | b'`'
++            | b'{'
++            | b'|'
++            | b'}'
++            | b'~'
++    )
++}
++
++#[inline]
++fn is_shell_special_char(c: char) -> bool {
++    c.is_ascii() && byte_needs_shell_quote(c as u8) && c != '\t' && !c.is_ascii_control()
++}
++
++/// True when `name` contains a character that shell quoting would escape or
++/// wrap in quotes.
++#[inline]
++pub(super) fn name_needs_shell_quoting(name: &str) -> bool {
++    name.bytes().any(byte_needs_shell_quote)
++}
++
++/// True when `escape_name` would return `name` unchanged. Used to write
++/// names directly without an intermediate String.
++pub(super) fn can_passthrough(name: &str, style: &QuotingStyle) -> bool {
++    match style {
++        QuotingStyle::Literal { show_control: true } => true,
++        QuotingStyle::Literal { show_control: false } => {
++            !name.bytes().any(|b| b < 32 || b == 127)
++        }
++        QuotingStyle::Shell {
++            always_quote: false,
++            ..
++        } => !name_needs_shell_quoting(name),
++        _ => false,
++    }
++}
+ 
+ pub(super) enum QuotingStyle {
+     Shell {
+@@ -136,7 +195,7 @@ impl EscapedChar {
+                 Quotes::Single => Backslash('\''),
+                 _ => Char('\''),
+             },
+-            _ if SPECIAL_SHELL_CHARS.contains(c) => ForceQuote(c),
++            _ if is_shell_special_char(c) => ForceQuote(c),
+             _ => Char(c),
+         };
+         Self { state: init_state }
+@@ -171,7 +230,7 @@ impl Iterator for EscapedChar {
+     }
+ }
+ 
+-fn shell_without_escape(name: String, quotes: Quotes, show_control_chars: bool) -> (String, bool) {
++fn shell_without_escape(name: &str, quotes: Quotes, show_control_chars: bool) -> (String, bool) {
+     let mut must_quote = false;
+     let mut escaped_str = String::with_capacity(name.len());
+ 
+@@ -201,7 +260,7 @@ fn shell_without_escape(name: String, quotes: Quotes, show_control_chars: bool)
+     (escaped_str, must_quote)
+ }
+ 
+-fn shell_with_escape(name: String, quotes: Quotes) -> (String, bool) {
++fn shell_with_escape(name: &str, quotes: Quotes) -> (String, bool) {
+     // We need to keep track of whether we are in a dollar expression
+     // because e.g. \b\n is escaped as $'\b\n' and not like $'b'$'n'
+     let mut in_dollar = false;
+@@ -249,15 +308,16 @@ fn shell_with_escape(name: String, quotes: Quotes) -> (String, bool) {
+     (escaped_str, must_quote)
+ }
+ 
+-pub(super) fn escape_name(name: String, style: &QuotingStyle) -> String {
++pub(super) fn escape_name(name: impl AsRef<str>, style: &QuotingStyle) -> String {
++    let name = name.as_ref();
+     match style {
+         QuotingStyle::Literal { show_control } => {
+-            if !show_control {
++            if *show_control || !name.bytes().any(|b| b < 32 || b == 127) {
++                name.to_string()
++            } else {
+                 name.chars()
+                     .flat_map(|c| EscapedChar::new_literal(c).hide_control())
+                     .collect()
+-            } else {
+-                name
+             }
+         }
+         QuotingStyle::C { quotes } => {
+@@ -277,6 +337,10 @@ pub(super) fn escape_name(name: String, style: &QuotingStyle) -> String {
+             always_quote,
+             show_control,
+         } => {
++            if !*always_quote && !name_needs_shell_quoting(name) {
++                return name.to_string();
++            }
++
+             let (quotes, must_quote) = if name.contains('"') {
+                 (Quotes::Single, true)
+             } else if name.contains('\'') {

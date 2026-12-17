@@ -1,0 +1,235 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..cd2ce3b 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -51,9 +51,56 @@ var castagnoliTable *Table
+ var castagnoliTable8 *slicing8Table
+ var castagnoliOnce sync.Once
+ 
++// castagnoliShift contains tables for multiplying a CRC by x^(8*n), modulo
++// the Castagnoli polynomial.  On amd64 they are used to join the independent
++// CRC streams computed by the SSE4.2 implementation.  The different sizes
++// let that implementation cover nearly all of an arbitrary input without
++// making the join overhead significant for large inputs.
++var castagnoliShift168 [4][256]uint32
++var castagnoliShift1344 [4][256]uint32
++var castagnoliShift10752 [4][256]uint32
++var castagnoliShift86016 [4][256]uint32
++var castagnoliShift344064 [4][256]uint32
++
+ func castagnoliInit() {
+ 	castagnoliTable = makeTable(Castagnoli)
+ 	castagnoliTable8 = makeTable8(Castagnoli)
++	makeCastagnoliShiftTable(&castagnoliShift168, 168)
++	composeCastagnoliShiftTable(&castagnoliShift1344, &castagnoliShift168, 8)
++	composeCastagnoliShiftTable(&castagnoliShift10752, &castagnoliShift1344, 8)
++	composeCastagnoliShiftTable(&castagnoliShift86016, &castagnoliShift10752, 8)
++	composeCastagnoliShiftTable(&castagnoliShift344064, &castagnoliShift86016, 4)
++}
++
++// makeCastagnoliShiftTable constructs a linear map for appending n zero
++// bytes to an uncomplemented CRC.  Splitting the map into its four input
++// bytes makes applying it four table lookups and XORs.
++func makeCastagnoliShiftTable(t *[4][256]uint32, n int) {
++	for pos := 0; pos < 4; pos++ {
++		for i := 0; i < 256; i++ {
++			crc := uint32(i) << uint(pos*8)
++			for j := 0; j < n; j++ {
++				crc = castagnoliTable[byte(crc)] ^ crc>>8
++			}
++			t[pos][i] = crc
++		}
++	}
++}
++
++// composeCastagnoliShiftTable constructs a shift table by applying the
++// already constructed map src count times. This is much cheaper during
++// initialization than processing every zero byte separately for large maps.
++func composeCastagnoliShiftTable(dst, src *[4][256]uint32, count int) {
++	for pos := 0; pos < 4; pos++ {
++		for i := 0; i < 256; i++ {
++			crc := uint32(i) << uint(pos*8)
++			for j := 0; j < count; j++ {
++				crc = src[0][byte(crc)] ^ src[1][byte(crc>>8)] ^
++					src[2][byte(crc>>16)] ^ src[3][byte(crc>>24)]
++			}
++			dst[pos][i] = crc
++		}
++	}
+ }
+ 
+ // IEEETable is the table for the IEEE polynomial.
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..364afe4 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -4,6 +4,8 @@
+ 
+ package crc32
+ 
++import "unsafe"
++
+ // This file contains the code to call the SSE 4.2 version of the Castagnoli
+ // and IEEE CRC.
+ 
+@@ -18,6 +20,12 @@ func haveCLMUL() bool
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
++// castagnoliSSE42Triple computes groups of three block-byte streams in
++// parallel and joins them using the supplied shift table. p must be a
++// non-empty multiple of 3*block and block must be a multiple of eight.
++//go:noescape
++func castagnoliSSE42Triple(crc uint32, p []byte, block int, table *uint32) uint32
++
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+@@ -28,6 +36,57 @@ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
++		// CRC32Q has a latency of several cycles but a throughput of one per
++		// cycle.  Use three independent streams to expose that throughput.
++		// The smaller block leaves less than 504 bytes for the latency-bound
++		// scalar loop. Successive block sizes reduce joining overhead while
++		// keeping three streams within the target's L1 and L2 cache sizes.
++		if len(p) >= 3*168 {
++			// Align all three streams together on larger inputs. Do so only
++			// when consuming the prefix does not reduce the number of bytes
++			// handled by the parallel path.
++			misalignment := uintptr(unsafe.Pointer(&p[0])) & 7
++			if misalignment != 0 {
++				leading := int(8 - misalignment)
++				if len(p) >= 3*1344 && len(p)%(3*168) >= leading {
++					crc = castagnoliSSE42(crc, p[:leading])
++					p = p[leading:]
++				}
++			}
++			const l2 = 3 * 344064
++			if len(p) >= l2 {
++				n := len(p) / l2 * l2
++				crc = castagnoliSSE42Triple(crc, p[:n], 344064, &castagnoliShift344064[0][0])
++				p = p[n:]
++			}
++			const l2small = 3 * 86016
++			if len(p) >= l2small {
++				n := len(p) / l2small * l2small
++				crc = castagnoliSSE42Triple(crc, p[:n], 86016, &castagnoliShift86016[0][0])
++				p = p[n:]
++			}
++			const large = 3 * 10752
++			if len(p) >= large {
++				n := len(p) / large * large
++				crc = castagnoliSSE42Triple(crc, p[:n], 10752, &castagnoliShift10752[0][0])
++				p = p[n:]
++			}
++			const medium = 3 * 1344
++			if len(p) >= medium {
++				n := len(p) / medium * medium
++				crc = castagnoliSSE42Triple(crc, p[:n], 1344, &castagnoliShift1344[0][0])
++				p = p[n:]
++			}
++			const small = 3 * 168
++			if len(p) >= small {
++				n := len(p) / small * small
++				crc = castagnoliSSE42Triple(crc, p[:n], 168, &castagnoliShift168[0][0])
++				p = p[n:]
++			}
++			if len(p) == 0 {
++				return crc
++			}
++		}
+ 		return castagnoliSSE42(crc, p)
+ 	}
+ 	// Use slicing-by-8 on larger inputs.
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..a0906e5 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -91,6 +91,85 @@ done:
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++// func castagnoliSSE42Triple(crc uint32, p []byte, block int, table *uint32) uint32
++//
++// CRC32Q has a throughput of one instruction per cycle on the target CPU,
++// but successive instructions using the same CRC are separated by its
++// latency.  Process three equal-sized pieces independently, then compute
++//
++//     shift(shift(crc(piece1), block) ^ crc(piece2), block) ^ crc(piece3)
++//
++// to obtain the CRC of their concatenation.  The second and third streams
++// start at zero because this function operates on the uncomplemented CRC.
++TEXT ·castagnoliSSE42Triple(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++	MOVQ block+32(FP), R8
++	MOVQ table+40(FP), R9
++	ADDQ SI, CX                    // end of p
++	NOTL AX
++
++triple_outer:
++	LEAQ (SI)(R8*1), DI           // start of piece 2
++	LEAQ (DI)(R8*1), R10          // start of piece 3
++	MOVQ R8, R11
++	SHRQ $3, R11
++	XORL DX, DX
++	XORL BX, BX
++
++triple_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), DX
++	CRC32Q (R10), BX
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R10
++	DECQ R11
++	JNZ triple_loop
++
++	// Apply shift once to AX.
++	MOVL AX, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	MOVL (R9)(R12*4), R13
++	SHRL $8, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	XORL 1024(R9)(R12*4), R13
++	SHRL $8, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	XORL 2048(R9)(R12*4), R13
++	SHRL $8, R11
++	XORL 3072(R9)(R11*4), R13
++	XORL DX, R13
++
++	// Apply shift again to the first two joined pieces.
++	MOVL R13, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	MOVL (R9)(R12*4), AX
++	SHRL $8, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	XORL 1024(R9)(R12*4), AX
++	SHRL $8, R11
++	MOVL R11, R12
++	ANDL $255, R12
++	XORL 2048(R9)(R12*4), AX
++	SHRL $8, R11
++	XORL 3072(R9)(R11*4), AX
++	XORL BX, AX
++
++	MOVQ R10, SI                  // start of the next group
++	CMPQ SI, CX
++	JB triple_outer
++
++	NOTL AX
++	MOVL AX, ret+48(FP)
++	RET
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX

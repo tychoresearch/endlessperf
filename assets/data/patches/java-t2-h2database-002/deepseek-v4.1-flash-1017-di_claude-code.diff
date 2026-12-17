@@ -1,0 +1,432 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..e6c7b4c 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -511,6 +511,16 @@ public final ResultInterface query(long maxrows) {
+         return query(maxrows, null);
+     }
+ 
++    /**
++     * Execute the query without using the cached result. The returned result
++     * must be closed by the caller.
++     *
++     * @return the result
++     */
++    public final ResultInterface queryNoCache() {
++        return queryWithoutCacheLazyCheck(0L, null);
++    }
++
+     /**
+      * Execute the query, writing the result to the target result.
+      *
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..5d45ced 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -6,27 +6,45 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ 
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
++import org.h2.engine.IsolationLevel;
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.message.DbException;
++import org.h2.result.ResultInterface;
++import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.QueryExpressionTable;
++import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
+ import org.h2.value.Value;
++import org.h2.value.ValueNull;
+ 
+ /**
+  * A regular query expression index.
+  */
+ public final class RegularQueryExpressionIndex extends QueryExpressionIndex implements SpatialIndex {
+ 
++    /**
++     * The maximum number of rows of a query expression that are kept in memory
++     * to answer repeated index lookups without re-executing the query.
++     */
++    private static final int MAX_CACHED_ROWS = 1_000_000;
++
++    /**
++     * The maximum estimated memory usage of such cached rows.
++     */
++    private static final long MAX_CACHED_MEMORY = 64L * 1024 * 1024;
++
+     private final int[] indexMasks;
+ 
+     /**
+@@ -34,6 +52,32 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * The query without injected global conditions, or {@code null} if the
++     * full result cannot be cached separately from {@link #query}.
++     */
++    private final Query baseQuery;
++
++    /**
++     * Whether the full result of {@link #baseQuery} may be cached.
++     */
++    private final boolean cacheable;
++
++    /**
++     * The cached result, or {@code null} if it was not built yet.
++     */
++    private CachedRows cachedRows;
++
++    /**
++     * Whether caching of the full result is not possible or was given up.
++     */
++    private boolean cacheDisabled;
++
++    /**
++     * Whether an index lookup was already performed by this index.
++     */
++    private boolean lookupPerformed;
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -53,11 +97,26 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         super(table, querySQL, originalParameters);
+         indexMasks = masks;
+         Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
++        boolean conditions = false;
+         if (masks != null && q.allowGlobalConditions()) {
+-            q = addConditions(table, querySQL, originalParameters, session, masks, q);
++            Query conditioned = addConditions(table, querySQL, originalParameters, session, masks, q);
++            if (conditioned != q) {
++                q = conditioned;
++                conditions = true;
++            }
+         }
+         q.preparePlan();
++        if (conditions) {
++            // The query above was modified by addConditions(), so a separate
++            // instance of the original query is required to be able to
++            // evaluate its complete result set.
++            baseQuery = session.prepareQueryExpression(querySQL, table.getQueryScope());
++            baseQuery.preparePlan();
++        } else {
++            baseQuery = q;
++        }
+         query = q;
++        cacheable = conditions && indexColumns != null && indexColumns.length > 0;
+         evaluatedAt = table.getTopQuery() == null ? System.nanoTime() : 0L;
+     }
+ 
+@@ -159,17 +218,50 @@ public double getCost(SessionLocal session, int[] masks, TableFilter[] filters,
+ 
+     @Override
+     public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse) {
+-        return find(session, first, last, null);
++        return find(session, first, last, null, reverse);
+     }
+ 
+     @Override
+     public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow last, boolean reverse,
+             SearchRow intersection) {
+         assert !reverse;
+-        return find(session, first, last, intersection);
++        return find(session, first, last, intersection, false);
++    }
++
++    private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection,
++            boolean reverse) {
++        if (cacheable && !cacheDisabled && !reverse && intersection == null) {
++            CachedRows rows = cachedRows;
++            if (rows != null) {
++                if (rows.isValid(session, this)) {
++                    return rows.find(this, first, last);
++                }
++                cachedRows = null;
++            }
++            boolean lookup = first != null || last != null;
++            if (!lookup) {
++                if (rows == null) {
++                    // a full scan is performed only once in most cases
++                    return findWithoutCache(session, first, last, intersection);
++                }
++            } else if (lookupPerformed) {
++                // The first lookup is always evaluated directly. Apart from
++                // being cheap, this ensures that the plan of the query
++                // expression is executed at least once (as before), which is
++                // visible in EXPLAIN output.
++                rows = getCachedRows(session);
++                if (rows != null) {
++                    return rows.find(this, first, last);
++                }
++            } else {
++                lookupPerformed = true;
++            }
++        }
++        return findWithoutCache(session, first, last, intersection);
+     }
+ 
+-    private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
++    private Cursor findWithoutCache(SessionLocal session, SearchRow first, SearchRow last,
++            SearchRow intersection) {
+         ArrayList<Parameter> paramList = query.getParameters();
+         if (originalParameters != null) {
+             for (Parameter orig : originalParameters) {
+@@ -219,4 +311,245 @@ private static void setParameter(ArrayList<Parameter> paramList, int x, Value v)
+         param.setValue(v);
+     }
+ 
++    /**
++     * Returns the cached result of the query expression, building it if
++     * necessary.
++     *
++     * @param session the session
++     * @return the cached result, or {@code null} if it cannot be cached
++     */
++    private CachedRows getCachedRows(SessionLocal session) {
++        CachedRows rows = cachedRows;
++        if (rows != null) {
++            if (rows.isValid(session, this)) {
++                return rows;
++            }
++            cachedRows = null;
++        }
++        if (cacheDisabled) {
++            return null;
++        }
++        rows = buildCachedRows(session);
++        if (rows == null) {
++            cacheDisabled = true;
++        } else {
++            cachedRows = rows;
++        }
++        return rows;
++    }
++
++    private CachedRows buildCachedRows(SessionLocal session) {
++        if (!table.isDeterministic()) {
++            return null;
++        }
++        long modificationId = table.getMaxDataModificationId();
++        if (modificationId == Long.MAX_VALUE) {
++            return null;
++        }
++        Value[] parameterValues = getParameterValues(session);
++        setOriginalParameters(baseQuery, session);
++        ResultInterface result = baseQuery.queryNoCache();
++        ArrayList<Row> list = new ArrayList<>();
++        try {
++            int columnCount = table.getColumns().length;
++            while (result.next()) {
++                Value[] values = result.currentRow();
++                Row row = table.getTemplateRow();
++                for (int i = 0; i < columnCount; i++) {
++                    row.setValue(i, i < values.length ? values[i] : ValueNull.INSTANCE);
++                }
++                list.add(row);
++                if (list.size() > MAX_CACHED_ROWS) {
++                    return null;
++                }
++            }
++        } finally {
++            result.close();
++        }
++        Row[] rows = list.toArray(new Row[0]);
++        long memory = 0L;
++        for (Row row : rows) {
++            memory += row.getMemory();
++        }
++        if (memory > MAX_CACHED_MEMORY) {
++            return null;
++        }
++        Arrays.sort(rows, this::compareRows);
++        return new CachedRows(rows, parameterValues, session.getDatabase().getModificationDataId(), modificationId);
++    }
++
++    private void setOriginalParameters(Query query, SessionLocal session) {
++        if (originalParameters != null) {
++            ArrayList<Parameter> paramList = query.getParameters();
++            for (Parameter orig : originalParameters) {
++                if (orig != null) {
++                    setParameter(paramList, orig.getIndex(), orig.getValue(session));
++                }
++            }
++        }
++    }
++
++    private Value[] getParameterValues(SessionLocal session) {
++        if (originalParameters == null) {
++            return Value.EMPTY_VALUES;
++        }
++        int size = 0;
++        for (Parameter orig : originalParameters) {
++            if (orig != null) {
++                size = Math.max(size, orig.getIndex() + 1);
++            }
++        }
++        Value[] values = new Value[size];
++        for (Parameter orig : originalParameters) {
++            if (orig != null) {
++                values[orig.getIndex()] = orig.getValue(session);
++            }
++        }
++        return values;
++    }
++
++    private static boolean sameParameterValues(Value[] a, Value[] b) {
++        if (a == b) {
++            return true;
++        }
++        if (a.length != b.length) {
++            return false;
++        }
++        for (int i = 0; i < a.length; i++) {
++            Value x = a[i], y = b[i];
++            if (x != y && (x == null || !x.equals(y))) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static int lowerBound(RegularQueryExpressionIndex index, Row[] rows, SearchRow first) {
++        int lo = 0, hi = rows.length;
++        while (lo < hi) {
++            int mid = (lo + hi) >>> 1;
++            if (index.compareRows(rows[mid], first) < 0) {
++                lo = mid + 1;
++            } else {
++                hi = mid;
++            }
++        }
++        return lo;
++    }
++
++    private static int upperBound(RegularQueryExpressionIndex index, Row[] rows, SearchRow last, int from) {
++        int lo = from, hi = rows.length;
++        while (lo < hi) {
++            int mid = (lo + hi) >>> 1;
++            if (index.compareRows(rows[mid], last) <= 0) {
++                lo = mid + 1;
++            } else {
++                hi = mid;
++            }
++        }
++        return lo;
++    }
++
++    /**
++     * Materialized and sorted result of a query expression.
++     */
++    private static final class CachedRows {
++
++        private final Row[] rows;
++
++        private final Value[] parameterValues;
++
++        private long databaseModificationId;
++
++        private final long modificationId;
++
++        CachedRows(Row[] rows, Value[] parameterValues, long databaseModificationId, long modificationId) {
++            this.rows = rows;
++            this.parameterValues = parameterValues;
++            this.databaseModificationId = databaseModificationId;
++            this.modificationId = modificationId;
++        }
++
++        boolean isValid(SessionLocal session, RegularQueryExpressionIndex index) {
++            if (session.getTransaction().getIsolationLevel() == IsolationLevel.READ_UNCOMMITTED) {
++                return false;
++            }
++            long dbModificationId = session.getDatabase().getModificationDataId();
++            if (dbModificationId != databaseModificationId) {
++                long m = index.table.getMaxDataModificationId();
++                if (m == Long.MAX_VALUE || m > modificationId) {
++                    return false;
++                }
++                databaseModificationId = dbModificationId;
++            }
++            return sameParameterValues(parameterValues, index.getParameterValues(session));
++        }
++
++        Cursor find(RegularQueryExpressionIndex index, SearchRow first, SearchRow last) {
++            int lo = 0, hi = rows.length;
++            if (first != null) {
++                lo = lowerBound(index, rows, first);
++            }
++            if (last != null) {
++                hi = upperBound(index, rows, last, lo);
++            }
++            return new CachedRowCursor(index.table, rows, lo, hi);
++        }
++
++    }
++
++    /**
++     * A cursor over a range of materialized rows.
++     */
++    private static final class CachedRowCursor implements Cursor {
++
++        private final Table table;
++
++        private final Row[] rows;
++
++        private int index;
++
++        private final int end;
++
++        private Row current;
++
++        CachedRowCursor(Table table, Row[] rows, int start, int end) {
++            this.table = table;
++            this.rows = rows;
++            this.index = start;
++            this.end = end;
++        }
++
++        @Override
++        public Row get() {
++            return current;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return current;
++        }
++
++        @Override
++        public boolean next() {
++            if (index < end) {
++                Row source = rows[index++];
++                Row row = table.getTemplateRow();
++                for (int i = 0, count = row.getColumnCount(); i < count; i++) {
++                    row.setValue(i, source.getValue(i));
++                }
++                current = row;
++                return true;
++            }
++            current = null;
++            return false;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getInternalError(toString());
++        }
++
++    }
++
+ }

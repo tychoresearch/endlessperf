@@ -1,0 +1,448 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..11c6433 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -22,6 +22,7 @@
+ import java.io.FileFilter;
+ import java.io.FileInputStream;
+ import java.io.FileNotFoundException;
++import java.io.EOFException;
+ import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -32,6 +33,7 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -44,6 +46,7 @@
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -65,12 +68,17 @@
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
+ import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ import java.util.zip.CRC32;
+ import java.util.zip.CheckedInputStream;
+ import java.util.zip.Checksum;
+ 
++import org.apache.commons.io.channels.FileChannels;
+ import org.apache.commons.io.file.AccumulatorPathVisitor;
+ import org.apache.commons.io.file.Counters;
+ import org.apache.commons.io.file.PathFilter;
+@@ -114,6 +122,18 @@
+  */
+ public class FileUtils {
+ 
++    /**
++     * Size of the buffers used by {@link #contentEquals(File, File)} when reading whole files, chosen so that bulk
++     * buffer comparisons need fewer, larger reads than the default copy buffer size.
++     */
++    private static final int CHUNK_SIZE = 256 * 1024;
++
++    /**
++     * Minimum file size for which {@link #contentEquals(File, File)} reads the two files concurrently; below this the
++     * cost of an extra thread outweighs the parallelism gain.
++     */
++    private static final long PARALLEL_THRESHOLD = CHUNK_SIZE;
++
+     /**
+      * The number of bytes in a kilobyte.
+      */
+@@ -394,11 +414,179 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
++        // Reading whole files with FileChannels and comparing whole buffers in bulk is much faster
++        // than comparing byte by byte through InputStreams.
++        final Path path1 = file1.toPath();
++        final Path path2 = file2.toPath();
++        if (isRegularFile(path1) && isRegularFile(path2)) {
++            try (FileChannel input1 = FileChannel.open(path1, StandardOpenOption.READ);
++                 FileChannel input2 = FileChannel.open(path2, StandardOpenOption.READ)) {
++                if (input1.size() != input2.size()) {
++                    // lengths differ, cannot be equal
++                    return false;
++                }
++                return compareFileChannels(input1, input2);
++            }
++        }
++
++        try (InputStream input1 = Files.newInputStream(path1); InputStream input2 = Files.newInputStream(path2)) {
+             return IOUtils.contentEquals(input1, input2);
+         }
+     }
+ 
++    /**
++     * Compares the contents of two positioned file channels of equal size. For large data, reads the second file on a
++     * helper thread concurrently with the first file so that the kernel can prefetch both in parallel, and compares
++     * whole buffers in bulk; the comparison of one buffer overlaps the reading of the next.
++     *
++     * @param input1 the first channel, positioned at the start.
++     * @param input2 the second channel, positioned at the start.
++     * @return true if the contents of both channels are equal, false otherwise.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean compareFileChannels(final FileChannel input1, final FileChannel input2) throws IOException {
++        final long size = input1.size();
++        if (size <= PARALLEL_THRESHOLD) {
++            // Small files: reading them sequentially is cheaper than spinning up a helper thread.
++            return FileChannels.contentEquals(input1, input2, CHUNK_SIZE);
++        }
++        final ExecutorService executor = Executors.newSingleThreadExecutor();
++        // Double-buffer the second file: its next chunk is read on the helper thread while the current
++        // chunk is compared, keeping both files' reads and the comparison busy at the same time.
++        final ByteBuffer buffer1 = ByteBuffer.allocateDirect(CHUNK_SIZE);
++        final ByteBuffer[] buffers2 = { ByteBuffer.allocateDirect(CHUNK_SIZE), ByteBuffer.allocateDirect(CHUNK_SIZE) };
++        Future<?> pendingRead2 = null;
++        try {
++            pendingRead2 = submitRead(executor, input2, buffers2[0], 0, (int) Math.min(CHUNK_SIZE, size));
++            for (long offset = 0; offset < size; offset += CHUNK_SIZE) {
++                final int chunk = (int) Math.min(CHUNK_SIZE, size - offset);
++                // Read the first file while the second one is still being read on the helper thread.
++                readFully(input1, buffer1, chunk);
++                awaitRead(pendingRead2);
++                final long nextOffset = offset + CHUNK_SIZE;
++                final Future<?> nextRead2;
++                final ByteBuffer buffer2;
++                if (nextOffset < size) {
++                    // Start reading the next chunk into the other buffer, then compare this chunk
++                    // while that read is in flight.
++                    nextRead2 = submitRead(executor, input2, buffers2[1], nextOffset,
++                        (int) Math.min(CHUNK_SIZE, size - nextOffset));
++                    buffer2 = buffers2[0];
++                    buffers2[0] = buffers2[1];
++                    buffers2[1] = buffer2;
++                } else {
++                    nextRead2 = null;
++                    buffer2 = buffers2[0];
++                }
++                buffer1.flip();
++                buffer2.flip();
++                if (!buffer1.equals(buffer2)) {
++                    return false;
++                }
++                pendingRead2 = nextRead2;
++            }
++            return true;
++        } catch (final EOFException e) {
++            // A file was truncated while being read; its content no longer matches.
++            return false;
++        } finally {
++            if (pendingRead2 != null) {
++                pendingRead2.cancel(true);
++            }
++            executor.shutdownNow();
++        }
++    }
++
++    /**
++     * Waits for the given read to complete, rethrowing any I/O error it failed with.
++     *
++     * @param read the future of the read, may be null.
++     * @throws IOException if the read failed or the waiting thread was interrupted.
++     */
++    private static void awaitRead(final Future<?> read) throws IOException {
++        if (read == null) {
++            return;
++        }
++        try {
++            read.get();
++        } catch (final InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("Interrupted while comparing files", e);
++        } catch (final ExecutionException e) {
++            final Throwable cause = e.getCause();
++            if (cause instanceof UncheckedIOException) {
++                throw ((UncheckedIOException) cause).getCause();
++            }
++            throw new IOException("I/O error while comparing files", cause);
++        }
++    }
++
++    /**
++     * Reads the given buffer completely from the current position of the given channel.
++     *
++     * @param channel the source channel.
++     * @param buffer the buffer to fill completely.
++     * @param limit the number of bytes to read into the buffer.
++     * @throws IOException if an I/O error occurs or the channel ends before the requested bytes were read.
++     */
++    private static void readFully(final FileChannel channel, final ByteBuffer buffer, final int limit) throws IOException {
++        buffer.clear().limit(limit);
++        while (buffer.hasRemaining()) {
++            final int count = channel.read(buffer);
++            if (count == IOUtils.EOF) {
++                // The file was truncated while being read; treat it as different content.
++                throw new EOFException("Unexpected end of file while reading");
++            }
++        }
++    }
++
++    /**
++     * Reads the given number of bytes at the given position of the given channel on the given executor, into a buffer
++     * cleared and limited for that purpose.
++     *
++     * @param executor the executor to run the read on.
++     * @param channel the source channel, read positionally so that its position is not changed.
++     * @param buffer the buffer to fill completely.
++     * @param offset the position in the channel to read from.
++     * @param limit the number of bytes to read into the buffer.
++     * @return the future completing the read.
++     */
++    private static Future<?> submitRead(final ExecutorService executor, final FileChannel channel, final ByteBuffer buffer,
++            final long offset, final int limit) {
++        return executor.submit(() -> {
++            try {
++                buffer.clear().limit(limit);
++                while (buffer.hasRemaining()) {
++                    final int count = channel.read(buffer, offset + buffer.position());
++                    if (count == IOUtils.EOF) {
++                        // The file was truncated while being read; treat it as different content.
++                        throw new EOFException("Unexpected end of file while reading");
++                    }
++                }
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
++        });
++    }
++
++    /**
++     * Tests whether a path refers to a regular file (following symbolic links), which can be read positionally and
++     * whose size is known in advance.
++     *
++     * @param path the path to test.
++     * @return true if the path refers to a regular file, false otherwise (including on I/O errors, where the caller
++     *         falls back to stream reading).
++     */
++    private static boolean isRegularFile(final Path path) {
++        try {
++            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isRegularFile()
++                // The path may be a symbolic link to a regular file.
++                || Files.readAttributes(path, BasicFileAttributes.class).isRegularFile();
++        } catch (final IOException e) {
++            return false;
++        }
++    }
++
+     /**
+      * Compares the contents of two files to determine if they are equal or not.
+      * <p>
+diff --git a/src/main/java/org/apache/commons/io/IOUtils.java b/src/main/java/org/apache/commons/io/IOUtils.java
+index 8c8a915..01615eb 100644
+--- a/src/main/java/org/apache/commons/io/IOUtils.java
++++ b/src/main/java/org/apache/commons/io/IOUtils.java
+@@ -139,6 +139,12 @@ public class IOUtils {
+      */
+     public static final int DEFAULT_BUFFER_SIZE = 8192;
+ 
++    /**
++     * The buffer size ({@value}) used by {@link #contentEquals(InputStream, InputStream)}, which compares whole
++     * buffers in bulk and benefits from fewer, larger read calls than the default copy buffer size.
++     */
++    private static final int CONTENT_EQUALS_BUFFER_SIZE = 64 * 1024;
++
+     /**
+      * The system directory separator character.
+      */
+@@ -907,40 +913,67 @@ public static boolean contentEquals(final InputStream input1, final InputStream
+             return false;
+         }
+ 
+-        // reuse one
+-        final byte[] array1 = getScratchByteArray();
+-        // allocate another
+-        final byte[] array2 = byteArray();
+-        int pos1;
+-        int pos2;
+-        int count1;
+-        int count2;
++        // Comparing whole buffers in bulk (see Arrays#equals) is much faster than comparing byte by
++        // byte, and larger buffers reduce the number of read calls for large data. Start small so
++        // that comparing small streams stays cheap, and grow once both streams have proven that they
++        // can deliver whole buffers.
++        byte[] array1 = getScratchByteArray();
++        byte[] array2 = byteArray();
++        int capacity = DEFAULT_BUFFER_SIZE;
++        int pos1 = 0;
++        int pos2 = 0;
+         while (true) {
+-            pos1 = 0;
+-            pos2 = 0;
+-            for (int index = 0; index < DEFAULT_BUFFER_SIZE; index++) {
+-                if (pos1 == index) {
+-                    do {
+-                        count1 = input1.read(array1, pos1, DEFAULT_BUFFER_SIZE - pos1);
+-                    } while (count1 == 0);
+-                    if (count1 == EOF) {
+-                        return pos2 == index && input2.read() == EOF;
+-                    }
+-                    pos1 += count1;
++            // Fill the first buffer completely; a short read only means more data may follow, so keep
++            // reading until the buffer is full or the stream is exhausted.
++            while (pos1 < capacity) {
++                final int count = input1.read(array1, pos1, capacity - pos1);
++                if (count == EOF) {
++                    break;
+                 }
+-                if (pos2 == index) {
+-                    do {
+-                        count2 = input2.read(array2, pos2, DEFAULT_BUFFER_SIZE - pos2);
+-                    } while (count2 == 0);
+-                    if (count2 == EOF) {
+-                        return pos1 == index && input1.read() == EOF;
+-                    }
+-                    pos2 += count2;
++                if (count == 0) {
++                    continue;
+                 }
+-                if (array1[index] != array2[index]) {
++                pos1 += count;
++            }
++            // Fill the second buffer completely.
++            while (pos2 < capacity) {
++                final int count = input2.read(array2, pos2, capacity - pos2);
++                if (count == EOF) {
++                    break;
++                }
++                if (count == 0) {
++                    continue;
++                }
++                pos2 += count;
++            }
++            if (pos1 == capacity && pos2 == capacity) {
++                // Whole buffers were read: compare them in one bulk operation, which the JVM
++                // implements with a vectorized mismatch intrinsic, far faster than byte by byte.
++                if (!Arrays.equals(array1, array2)) {
++                    return false;
++                }
++                if (capacity < CONTENT_EQUALS_BUFFER_SIZE) {
++                    // Both streams deliver whole buffers: grow the buffers to cut the number of read
++                    // calls for the (likely large) remainder.
++                    capacity = CONTENT_EQUALS_BUFFER_SIZE;
++                    array1 = new byte[capacity];
++                    array2 = new byte[capacity];
++                }
++                pos1 = 0;
++                pos2 = 0;
++                continue;
++            }
++            // At least one stream is exhausted; compare the data both have in common.
++            // A buffer that is not full can only mean that its stream hit EOF above.
++            // This runs only once per comparison, so a simple loop suffices here.
++            final int limit = Math.min(pos1, pos2);
++            for (int i = 0; i < limit; i++) {
++                if (array1[i] != array2[i]) {
+                     return false;
+                 }
+             }
++            // The streams are equal if and only if both are exhausted with the same amount of data.
++            return pos1 == pos2;
+         }
+     }
+ 
+diff --git a/src/main/java/org/apache/commons/io/RandomAccessFiles.java b/src/main/java/org/apache/commons/io/RandomAccessFiles.java
+index 0e0140b..1b6d87c 100644
+--- a/src/main/java/org/apache/commons/io/RandomAccessFiles.java
++++ b/src/main/java/org/apache/commons/io/RandomAccessFiles.java
+@@ -31,6 +31,12 @@
+  */
+ public class RandomAccessFiles {
+ 
++    /**
++     * Buffer size used when comparing file contents, chosen so that bulk buffer comparisons need fewer, larger reads
++     * than the default copy buffer size.
++     */
++    private static final int FILE_CHANNEL_BUFFER_SIZE = 256 * 1024;
++
+     /**
+      * Tests if two RandomAccessFile contents are equal.
+      *
+@@ -60,7 +66,8 @@ public static boolean contentEquals(final RandomAccessFile raf1, final RandomAcc
+         // Instead, the caller is assumed to manage the given RandomAccessFile objects.
+         final FileChannel channel1 = raf1.getChannel();
+         final FileChannel channel2 = raf2.getChannel();
+-        return FileChannels.contentEquals(channel1, channel2, IOUtils.DEFAULT_BUFFER_SIZE);
++        // Comparing whole buffers in bulk benefits from fewer, larger reads than the default copy buffer size.
++        return FileChannels.contentEquals(channel1, channel2, FILE_CHANNEL_BUFFER_SIZE);
+     }
+ 
+     private static long length(final RandomAccessFile raf) throws IOException {
+diff --git a/src/main/java/org/apache/commons/io/channels/FileChannels.java b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+index b6e2811..3adc7ed 100644
+--- a/src/main/java/org/apache/commons/io/channels/FileChannels.java
++++ b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+@@ -62,23 +62,47 @@ public static boolean contentEquals(final FileChannel channel1, final FileChanne
+             return true;
+         }
+         // Dig in and do the work
+-        final ByteBuffer byteBuffer1 = ByteBuffer.allocateDirect(byteBufferSize);
+-        final ByteBuffer byteBuffer2 = ByteBuffer.allocateDirect(byteBufferSize);
++        // There is no point in allocating more than the total size to compare.
++        final int capacity = (int) Math.min(size1, Math.max(1, byteBufferSize));
++        final ByteBuffer byteBuffer1 = ByteBuffer.allocateDirect(capacity);
++        final ByteBuffer byteBuffer2 = ByteBuffer.allocateDirect(capacity);
+         while (true) {
+-            final int read1 = channel1.read(byteBuffer1);
+-            final int read2 = channel2.read(byteBuffer2);
+-            if (read1 == IOUtils.EOF && read2 == IOUtils.EOF) {
+-                return byteBuffer1.equals(byteBuffer2);
+-            }
+-            if (read1 != read2) {
++            byteBuffer1.clear();
++            byteBuffer2.clear();
++            // Fill both buffers completely; a short read only happens when a channel is exhausted.
++            final boolean eof1 = fill(channel1, byteBuffer1);
++            final boolean eof2 = fill(channel2, byteBuffer2);
++            if (eof1 != eof2 || byteBuffer1.position() != byteBuffer2.position()) {
++                // One channel ended before the other: the sizes differ (this can happen for
++                // channels whose reported size() is not authoritative, such as special files).
+                 return false;
+             }
++            byteBuffer1.flip();
++            byteBuffer2.flip();
+             if (!byteBuffer1.equals(byteBuffer2)) {
+                 return false;
+             }
+-            byteBuffer1.clear();
+-            byteBuffer2.clear();
++            if (eof1) {
++                // Both channels are exhausted and their remaining data compared equal.
++                return true;
++            }
++        }
++    }
++
++    /**
++     * Reads the given buffer as far as possible.
++     *
++     * @param channel the source channel.
++     * @param byteBuffer the buffer to fill.
++     * @return whether the channel hit EOF before the buffer was filled.
++     */
++    private static boolean fill(final FileChannel channel, final ByteBuffer byteBuffer) throws IOException {
++        while (byteBuffer.hasRemaining()) {
++            if (channel.read(byteBuffer) == IOUtils.EOF) {
++                return true;
++            }
+         }
++        return false;
+     }
+ 
+     private static long size(final FileChannel channel) throws IOException {

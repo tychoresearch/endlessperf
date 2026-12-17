@@ -1,0 +1,155 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..caf06e0 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -546,12 +546,11 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+ /**
+  * Reads bytes from the ByteReadChannel until a specified sequence of bytes is encountered or the specified limit is reached.
+  *
+- * This uses the KMP algorithm for finding the string match using a partial match table.
++ * Scans buffer segments directly and transfers the bytes preceding a match in bulk.
+  *
+  *
+  * [Report a problem](https://ktor.io/feedback/?fqname=io.ktor.utils.io.readUntil)
+  *
+- * @see [Knuth–Morris–Pratt algorithm](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)
+  * @param matchString The sequence of bytes to look for.
+  * @param writeChannel The channel to write the read bytes to.
+  * @param limit The maximum number of bytes to read before throwing an exception.
+@@ -559,6 +558,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,48 +568,44 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
++    val matchBytes = matchString.toByteArray()
+     var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
+     var rc = 0L
+ 
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
+-    }
+-
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
+-        }
+-    }
+-
+     while (!isClosedForRead) {
+-        val byte = readByte()
+-
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
++        val buffer = readBuffer.buffer
++        if (buffer.exhausted()) {
++            awaitContent()
++            if (readBuffer.exhausted()) throw EOFException("Not enough data available")
++            continue
+         }
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
+-            }
++        val pending = matchIndex
++        val scan = buffer.scanUntil(matchBytes, pending, if (limit < rc) -1L else limit - rc)
++        val scanned = (scan ushr 32).toInt()
++        matchIndex = scan.toInt()
++
++        val count = pending.toLong() + scanned - matchIndex
++        if (count > 0) {
++            if (pending > 0) writeChannel.writeBuffer.write(matchBytes, 0, pending)
++            val fromBuffer = count - pending
++            buffer.readTo(writeChannel.writeBuffer, fromBuffer)
++            buffer.skip(scanned - fromBuffer)
++            writeChannel.flushIfNeeded()
++            rc += count
+         } else {
+-            writeChannel.writeByte(byte)
+-            rc++
++            buffer.skip(scanned.toLong())
+         }
+ 
++        if (matchIndex == matchBytes.size) return rc
+         if (rc > limit) {
+             throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
+         }
+     }
+ 
+     if (ignoreMissing) {
+-        appendPartialMatch()
++        writeChannel.writeFully(matchBytes, 0, matchIndex)
++        rc += matchIndex
+         writeChannel.flush()
+         return rc
+     }
+@@ -618,23 +614,42 @@ public suspend fun ByteReadChannel.readUntil(
+ }
+ 
+ /**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
++ * Returns the scanned byte count in the high 32 bits and the pending prefix length in the low 32 bits.
++ * Keeping the scan outside the suspend function lets the byte loop compile independently of channel I/O.
+  */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
+-
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
+-        }
+-        if (byteString[i] == byteString[j]) {
+-            j++
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.scanUntil(matchBytes: ByteArray, pending: Int, limit: Long): Long {
++    val firstByte = matchBytes[0]
++    var result = 0L
++    UnsafeBufferOperations.readFromHead(this) { bytes, start, end ->
++        var index = start
++        var matched = pending
++        val checkLimit = pending.toLong() + (end - start) > limit
++        while (index < end) {
++            if (matched == 0) {
++                val runStart = index
++                while (index < end && bytes[index] != firstByte) index++
++                if (checkLimit && index > runStart && pending.toLong() + (index - start) > limit) {
++                    val beforeRun = pending.toLong() + (runStart - start)
++                    index = runStart + if (limit < beforeRun) 1 else (limit - beforeRun + 1).toInt()
++                    break
++                }
++                if (index == end) break
++            }
++            val byte = bytes[index++]
++            // A mismatch releases the pending prefix. The current byte may start a new match.
++            if (byte != matchBytes[matched]) matched = 0
++            if (byte == matchBytes[matched]) {
++                matched++
++                if (matched == matchBytes.size) break
++            }
++            if (checkLimit && pending.toLong() + (index - start) - matched > limit) break
+         }
+-        table[i] = j
++        result = ((index - start).toLong() shl 32) or matched.toLong()
++        // Keep the segment intact so its payload can be moved to the output without a copy.
++        0
+     }
+-
+-    return table
++    return result
+ }
+ 
+ // Used in formatting errors

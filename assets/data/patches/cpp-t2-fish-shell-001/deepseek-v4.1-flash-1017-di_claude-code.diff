@@ -1,0 +1,417 @@
+diff --git a/src/builtins/complete.cpp b/src/builtins/complete.cpp
+index 026fab3..28166f4 100644
+--- a/src/builtins/complete.cpp
++++ b/src/builtins/complete.cpp
+@@ -394,12 +394,21 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+             completion_list_t comp = complete(
+                 do_complete_param, completion_request_options_t::normal(), parser.context());
+ 
++            // Buffer the output locally: without this each completion results in one or more
++            // write() syscalls, which dominates for large completion lists.
++            wcstring output_buf;
++
++            // Make a fake commandline, and then apply the completion to it. The command line and
++            // cursor are the same for every completion, so compute the quote state just once.
++            const wcstring faux_cmdline = token;
++            const size_t faux_cursor = faux_cmdline.size();
++            const completion_quote_context_t quote_context =
++                completion_compute_quote_context(faux_cmdline, faux_cursor, false);
++
+             for (const auto &next : comp) {
+-                // Make a fake commandline, and then apply the completion to it.
+-                const wcstring faux_cmdline = token;
+-                size_t tmp_cursor = faux_cmdline.size();
++                size_t tmp_cursor = faux_cursor;
+                 wcstring faux_cmdline_with_completion = completion_apply_to_command_line(
+-                    next.completion, next.flags, faux_cmdline, &tmp_cursor, false);
++                    next.completion, next.flags, faux_cmdline, &tmp_cursor, false, &quote_context);
+ 
+                 // completion_apply_to_command_line will append a space unless COMPLETE_NO_SPACE
+                 // is set. We don't want to set COMPLETE_NO_SPACE because that won't close
+@@ -416,15 +425,16 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+                     // we need to unescape the command line. See #1127.
+                     unescape_string_in_place(&faux_cmdline_with_completion, UNESCAPE_DEFAULT);
+                 }
+-                streams.out.append(faux_cmdline_with_completion);
++                output_buf.append(faux_cmdline_with_completion);
+ 
+                 // Append any description.
+                 if (!next.description.empty()) {
+-                    streams.out.push_back(L'\t');
+-                    streams.out.append(next.description);
++                    output_buf.push_back(L'\t');
++                    output_buf.append(next.description);
+                 }
+-                streams.out.push_back(L'\n');
++                output_buf.push_back(L'\n');
+             }
++            streams.out.append(output_buf);
+ 
+             parser.libdata().builtin_complete_current_commandline = false;
+         }
+diff --git a/src/common.cpp b/src/common.cpp
+index 465f5a8..5c205ca 100644
+--- a/src/common.cpp
++++ b/src/common.cpp
+@@ -877,6 +877,9 @@ static void escape_string_script(const wchar_t *orig_in, size_t in_len, wcstring
+     const bool symbolic = static_cast<bool>(flags & ESCAPE_SYMBOLIC) && (MB_CUR_MAX > 1);
+     assert((!symbolic || !escape_printables) && "symbolic implies escape-no-printables");
+ 
++    // Avoid repeated reallocations while appending character by character.
++    out.reserve(out.size() + in_len);
++
+     bool need_escape = false;
+     bool need_complex_escape = false;
+ 
+@@ -1579,6 +1582,12 @@ static bool unescape_string_internal(const wchar_t *const input, const size_t in
+ 
+ bool unescape_string_in_place(wcstring *str, unescape_flags_t escape_special) {
+     assert(str != nullptr);
++    // Fast path: with default flags, only backslashes and quotes have any special meaning. If the
++    // string contains none of them, unescaping is the identity and we can avoid allocating a copy.
++    if (escape_special == UNESCAPE_DEFAULT &&
++        str->find_first_of(L"\\'\"") == wcstring::npos) {
++        return true;
++    }
+     wcstring output;
+     bool success = unescape_string_internal(str->c_str(), str->size(), &output, escape_special);
+     if (success) {
+diff --git a/src/reader.cpp b/src/reader.cpp
+index 7c1f1d8..693bb8a 100644
+--- a/src/reader.cpp
++++ b/src/reader.cpp
+@@ -1738,9 +1738,42 @@ void reader_data_t::replace_substring(editable_line_t *el, size_t offset, size_t
+ /// characters. This is used to determine whether we go inside a trailing quote.
+ ///
+ /// \return The completed string
++completion_quote_context_t completion_compute_quote_context(const wcstring &command_line,
++                                                            size_t cursor_pos, bool append_only) {
++    completion_quote_context_t context;
++
++    // We need to figure out whether the token we complete has unclosed quotes. Since the token
++    // may be inside a command substitutions we must first determine the extents of the
++    // innermost command substitution.
++    const wchar_t *cmdsub_begin, *cmdsub_end;
++    parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin, &cmdsub_end);
++    size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
++    // Find the last quote in the token to complete. By parsing only the string inside any
++    // command substitution, we prevent the tokenizer from treating the entire command
++    // substitution as one token.
++    context.quote = parse_util_get_quote_type(
++        command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
++        cursor_pos - cmdsub_offset);
++
++    // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
++    // modify the command line, then delete the trailing quote so that we can insert within
++    // the quotes instead of after them. See issue #552.
++    if (context.quote == L'\0' && !append_only && cursor_pos > 0) {
++        // The entire token is reported as unquoted...see if the last character is an
++        // unescaped quote.
++        wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
++        if (trailing_quote != L'\0') {
++            context.quote = trailing_quote;
++            context.back_into_trailing_quote = true;
++        }
++    }
++    return context;
++}
++
+ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t flags,
+                                           const wcstring &command_line, size_t *inout_cursor_pos,
+-                                          bool append_only) {
++                                          bool append_only,
++                                          const completion_quote_context_t *quote_context) {
+     bool add_space = !bool(flags & COMPLETE_NO_SPACE);
+     bool do_replace = bool(flags & COMPLETE_REPLACES_TOKEN);
+     bool do_replace_commandline = bool(flags & COMPLETE_REPLACES_COMMANDLINE);
+@@ -1790,30 +1823,14 @@ wcstring completion_apply_to_command_line(const wcstring &val, complete_flags_t
+     wchar_t quote = L'\0';
+     wcstring replaced;
+     if (do_escape) {
+-        // We need to figure out whether the token we complete has unclosed quotes. Since the token
+-        // may be inside a command substitutions we must first determine the extents of the
+-        // innermost command substitution.
+-        const wchar_t *cmdsub_begin, *cmdsub_end;
+-        parse_util_cmdsubst_extent(command_line.c_str(), cursor_pos, &cmdsub_begin, &cmdsub_end);
+-        size_t cmdsub_offset = cmdsub_begin - command_line.c_str();
+-        // Find the last quote in the token to complete. By parsing only the string inside any
+-        // command substitution, we prevent the tokenizer from treating the entire command
+-        // substitution as one token.
+-        quote = parse_util_get_quote_type(
+-            command_line.substr(cmdsub_offset, (cmdsub_end - cmdsub_begin)),
+-            cursor_pos - cmdsub_offset);
+-
+-        // If the token is reported as unquoted, but ends with a (unescaped) quote, and we can
+-        // modify the command line, then delete the trailing quote so that we can insert within
+-        // the quotes instead of after them. See issue #552.
+-        if (quote == L'\0' && !append_only && cursor_pos > 0) {
+-            // The entire token is reported as unquoted...see if the last character is an
+-            // unescaped quote.
+-            wchar_t trailing_quote = unescaped_quote(command_line, cursor_pos - 1);
+-            if (trailing_quote != L'\0') {
+-                quote = trailing_quote;
+-                back_into_trailing_quote = true;
+-            }
++        if (quote_context) {
++            quote = quote_context->quote;
++            back_into_trailing_quote = quote_context->back_into_trailing_quote;
++        } else {
++            completion_quote_context_t computed =
++                completion_compute_quote_context(command_line, cursor_pos, append_only);
++            quote = computed.quote;
++            back_into_trailing_quote = computed.back_into_trailing_quote;
+         }
+ 
+         replaced = parse_util_escape_string_with_quote(val, quote, no_tilde);
+diff --git a/src/reader.h b/src/reader.h
+index 37e1cca..0c773c8 100644
+--- a/src/reader.h
++++ b/src/reader.h
+@@ -263,10 +263,23 @@ wcstring combine_command_and_autosuggestion(const wcstring &cmdline,
+ maybe_t<edit_t> reader_expand_abbreviation_in_command(const wcstring &cmdline, size_t cursor_pos,
+                                                       const environment_t &vars);
+ 
++/// Quote state needed when applying a completion to a command line. This depends only on the
++/// command line and cursor position, so it can be computed once and reused for many completions.
++struct completion_quote_context_t {
++    wchar_t quote{L'\0'};
++    bool back_into_trailing_quote{false};
++};
++
++/// Compute the quote state for applying completions at \p cursor_pos in \p command_line.
++completion_quote_context_t completion_compute_quote_context(const wcstring &command_line,
++                                                            size_t cursor_pos, bool append_only);
++
+ /// Apply a completion string. Exposed for testing only.
++/// If \p quote_context is provided, it is used instead of recomputing the quote state.
+ wcstring completion_apply_to_command_line(const wcstring &val_str, complete_flags_t flags,
+                                           const wcstring &command_line, size_t *inout_cursor_pos,
+-                                          bool append_only);
++                                          bool append_only,
++                                          const completion_quote_context_t *quote_context = nullptr);
+ 
+ /// Snapshotted state from the reader.
+ struct commandline_state_t {
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..770604e 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -433,43 +433,63 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+ /// up. Note that the filename came from a readdir() call, so we know it exists.
+-static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
+-                                              const wchar_t *wc, expand_flags_t expand_flags,
+-                                              completion_receiver_t *out) {
++static bool wildcard_test_flags_then_complete(const wcstring *filepath,
++                                              const wcstring &filename, const wchar_t *wc,
++                                              expand_flags_t expand_flags,
++                                              completion_receiver_t *out,
++                                              dir_entry_type_t entry_type) {
+     // Check if it will match before stat().
+     if (wildcard_complete(filename, wc, {}, nullptr, expand_flags, 0) != wildcard_result_t::match) {
+         return false;
+     }
+ 
++    const bool need_directory = expand_flags & expand_flag::directories_only;
++    const bool executables_only = expand_flags & expand_flag::executables_only;
++    const bool gen_descriptions = expand_flags & expand_flag::gen_descriptions;
++
++    // If readdir() told us the type, and nothing else needs the stat information, we can skip
++    // stat() entirely. This is a significant win when completing large directories.
++    const bool type_from_readdir = !gen_descriptions && !executables_only &&
++                                    entry_type != dir_entry_type_t::unknown;
++
+     struct stat lstat_buf = {}, stat_buf = {};
+     int stat_res = -1;
+     int stat_errno = 0;
+-    int lstat_res = lwstat(filepath, &lstat_buf);
+-    if (lstat_res >= 0) {
+-        if (S_ISLNK(lstat_buf.st_mode)) {
+-            stat_res = wstat(filepath, &stat_buf);
+-
+-            if (stat_res < 0) {
+-                // In order to differentiate between e.g. broken symlinks and symlink loops, we also
+-                // need to know the error status of wstat.
+-                stat_errno = errno;
++    int lstat_res = -1;
++    long long file_size = 0;
++    bool is_directory = false;
++    bool is_executable = false;
++    if (type_from_readdir) {
++        is_directory = entry_type == dir_entry_type_t::directory;
++        // A directory entry is never a regular file.
++        is_executable = false;
++    } else {
++        assert(filepath != nullptr && "stat information required");
++        lstat_res = lwstat(*filepath, &lstat_buf);
++        if (lstat_res >= 0) {
++            if (S_ISLNK(lstat_buf.st_mode)) {
++                stat_res = wstat(*filepath, &stat_buf);
++
++                if (stat_res < 0) {
++                    // In order to differentiate between e.g. broken symlinks and symlink loops, we
++                    // also need to know the error status of wstat.
++                    stat_errno = errno;
++                }
++            } else {
++                stat_buf = lstat_buf;
++                stat_res = lstat_res;
+             }
+-        } else {
+-            stat_buf = lstat_buf;
+-            stat_res = lstat_res;
+         }
+-    }
+ 
+-    const long long file_size = stat_res == 0 ? stat_buf.st_size : 0;
+-    const bool is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
+-    const bool is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
++        file_size = stat_res == 0 ? stat_buf.st_size : 0;
++        is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
++        is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
++    }
+ 
+-    const bool need_directory = expand_flags & expand_flag::directories_only;
+     if (need_directory && !is_directory) {
+         return false;
+     }
+ 
+-    const bool executables_only = expand_flags & expand_flag::executables_only;
+     if (executables_only && (!is_executable || fast_waccess(stat_buf, X_OK) != 0)) {
+         return false;
+     }
+@@ -618,20 +638,37 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
+-    void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
+-                                   const wcstring &wildcard, const wcstring &prefix) {
++    void try_add_completion_result(const wcstring &base_dir, const wcstring &filename,
++                                   const wcstring &wildcard, const wcstring &prefix,
++                                   dir_entry_type_t entry_type) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
+-
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        // A stat is needed if the entry type is unknown, or if the caller asked for information
++        // which only a stat can provide.
++        const bool need_stat =
++            entry_type == dir_entry_type_t::unknown ||
++            this->flags.get(expand_flag::gen_descriptions) ||
++            this->flags.get(expand_flag::executables_only);
++        // The absolute path is used for the stat, and for the unique-hierarchy descent performed
++        // for cd autosuggestions. Avoid building it (and normalizing it) when it is not needed.
++        const bool need_abs_path =
++            need_stat || (this->flags & expand_flag::special_for_cd_autosuggestion);
++
++        wcstring abs_path;
++        if (need_abs_path) {
++            wcstring filepath = base_dir + filename;
++            abs_path = this->working_directory;
++            append_path_component(abs_path, filepath);
++
++            // We must normalize the path to allow 'cd ..' to operate on logical paths.
++            if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        }
+ 
+         size_t before = this->resolved_completions->size();
+-        if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
+-                                              this->resolved_completions)) {
++        if (wildcard_test_flags_then_complete(need_stat ? &abs_path : nullptr, filename,
++                                              wildcard.c_str(), this->flags,
++                                              this->resolved_completions, entry_type)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+             // Note that prepend_token_prefix is a no-op unless COMPLETE_REPLACES_TOKEN is set
+@@ -719,9 +756,10 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
+             wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
++            dir_entry_type_t entry_type;
++            while (wreaddir_with_type(dir, next, &entry_type) && !interrupted_or_overflowed()) {
+                 if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
++                    this->try_add_completion_result(base_dir, next, L"", prefix, entry_type);
+                 }
+             }
+             closedir(dir);
+@@ -836,9 +874,11 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
+     wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
++    dir_entry_type_t entry_type;
++    while (!interrupted_or_overflowed() &&
++           wreaddir_with_type(base_dir_fp, name_str, &entry_type)) {
+         if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
++            this->try_add_completion_result(base_dir, name_str, wc, prefix, entry_type);
+         } else {
+             // Normal wildcard expansion, not for completions.
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+diff --git a/src/wutil.cpp b/src/wutil.cpp
+index 406dc00..c723e51 100644
+--- a/src/wutil.cpp
++++ b/src/wutil.cpp
+@@ -104,6 +104,30 @@ bool wreaddir(DIR *dir, wcstring &out_name) {
+     return true;
+ }
+ 
++bool wreaddir_with_type(DIR *dir, wcstring &out_name, dir_entry_type_t *out_type) {
++    struct dirent *result = readdir(dir);
++    if (!result) {
++        out_name.clear();
++        if (out_type) *out_type = dir_entry_type_t::unknown;
++        return false;
++    }
++
++    out_name = str2wcstring(result->d_name);
++    if (out_type) {
++        dir_entry_type_t type = dir_entry_type_t::unknown;
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++        // Symlinks and DT_UNKNOWN may still resolve to directories, so they stay unknown.
++        if (result->d_type == DT_DIR) {
++            type = dir_entry_type_t::directory;
++        } else if (result->d_type != DT_LNK && result->d_type != DT_UNKNOWN) {
++            type = dir_entry_type_t::not_directory;
++        }
++#endif
++        *out_type = type;
++    }
++    return true;
++}
++
+ /// Wrapper for readdir that tries to only return directories.
+ /// This is only supported on some (file)systems,
+ /// and includes links,
+diff --git a/src/wutil.h b/src/wutil.h
+index 84a77e6..3c8b5f6 100644
+--- a/src/wutil.h
++++ b/src/wutil.h
+@@ -62,8 +62,20 @@ wcstring normalize_path(const wcstring &path, bool allow_leading_double_slashes
+ /// allowing 'cd' into a directory that may not exist; see #5341.
+ wcstring path_normalize_for_cd(const wcstring &wd, const wcstring &path);
+ 
++/// Classification of a directory entry's type, as reported by readdir().
++/// `unknown` means the type could not be determined without a stat (e.g. a symlink, or a
++/// filesystem which does not populate d_type).
++enum class dir_entry_type_t : unsigned char {
++    unknown,
++    directory,
++    not_directory,
++};
++
+ /// Wide character version of readdir().
+ bool wreaddir(DIR *dir, wcstring &out_name);
++/// Like wreaddir(), but also reports what readdir() tells us about the entry's type. This may
++/// allow callers to avoid a stat().
++bool wreaddir_with_type(DIR *dir, wcstring &out_name, dir_entry_type_t *out_type);
+ bool wreaddir_resolving(DIR *dir, const std::wstring &dir_path, wcstring &out_name,
+                         bool *out_is_dir);
+ 

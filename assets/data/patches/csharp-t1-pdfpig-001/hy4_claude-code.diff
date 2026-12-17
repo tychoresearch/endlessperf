@@ -1,0 +1,387 @@
+diff --git a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+index 239c6bbc..35b06864 100644
+--- a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
++++ b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+@@ -1,64 +1,45 @@
+-﻿namespace UglyToad.PdfPig.Filters.Lzw
++namespace UglyToad.PdfPig.Filters.Lzw
+ {
+     using System;
++    using System.Runtime.CompilerServices;
+ 
+     internal ref struct BitStream
+     {
+         private readonly ReadOnlySpan<byte> data;
+ 
+-        private int currentWithinByteBitOffset;
+-        private int currentByteIndex;
++        // Codes are packed most-significant-bit first. Rather than re-reading whole bytes for
++        // every code, keep a small rolling buffer of pending bits. 'bitCount' is the number of
++        // valid (low) bits in 'bitBuffer'; bytes are appended on the low end as they are needed.
++        private int byteIndex;
++        private uint bitBuffer;
++        private int bitCount;
+ 
+         public BitStream(ReadOnlySpan<byte> data)
+         {
+             this.data = data;
++            byteIndex = 0;
++            bitBuffer = 0;
++            bitCount = 0;
+         }
+ 
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         public int Get(int numberOfBits)
+         {
+-            var endWithinByteBitOffset = (numberOfBits + currentWithinByteBitOffset) % 8;
+-
+-            var numberOfBytesToRead = (numberOfBits + currentWithinByteBitOffset) / 8;
+-
+-            if (endWithinByteBitOffset != 0)
+-            {
+-                numberOfBytesToRead++;
+-            }
+-
+-            var result = 0;
+-            for (var i = 0; i < numberOfBytesToRead; i++)
++            while (bitCount < numberOfBits)
+             {
+-                if (i > 0)
+-                {
+-                    currentByteIndex++;
+-                }
+-
+-                if (currentByteIndex >= data.Length)
++                if (byteIndex >= data.Length)
+                 {
+-                    throw new InvalidOperationException($"Reached the end of the bit stream while trying to read {i} bits.");
++                    throw new InvalidOperationException("Reached the end of the bit stream while trying to read bits.");
+                 }
+ 
+-                result <<= 8;
+-                result |= data[currentByteIndex];
++                bitBuffer = (bitBuffer << 8) | data[byteIndex++];
++                bitCount += 8;
+             }
+ 
+-            // Trim trailing bits.
+-            if (endWithinByteBitOffset > 0)
+-            {
+-                result >>= 8 - endWithinByteBitOffset;
+-            }
+-            else
+-            {
+-                currentByteIndex++;
+-            }
+-
+-            // 'And' out the leading bits.
+-            var firstBitOfDataWithinInt = sizeof(int) * 8 - numberOfBits;
+-            result &= (int)(0xffffffff >> firstBitOfDataWithinInt);
+-
+-            currentWithinByteBitOffset = endWithinByteBitOffset;
+-
+-            return result;
++            bitCount -= numberOfBits;
++            uint result = (bitBuffer >> bitCount) & (uint)((1 << numberOfBits) - 1);
++            bitBuffer &= (uint)((1 << bitCount) - 1);
++            return (int)result;
+         }
+     }
+ }
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..ff4eacdb 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -1,18 +1,16 @@
+-﻿#nullable disable
++#nullable disable
+ 
+ namespace UglyToad.PdfPig.Filters
+ {
+-    using Core;
+     using System;
+-    using System.Collections.Generic;
+-    using Lzw;
+     using System.IO;
++    using Lzw;
+     using Tokens;
+     using Util;
+ 
+     /// <summary>
+     /// The LZW (Lempel-Ziv-Welch) filter is a variable-length, adaptive compression method
+-    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard. 
++    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard.
+     /// </summary>
+     public sealed class LzwFilter : IFilter
+     {
+@@ -23,10 +21,13 @@ namespace UglyToad.PdfPig.Filters
+         private const int ClearTable = 256;
+         private const int EodMarker = 257;
+ 
++        private const int FirstFreeCode = 258;
++        private const int MaxCodes = 4096;
++
+         private const int NineBitBoundary = 511;
+         private const int TenBitBoundary = 1023;
+         private const int ElevenBitBoundary = 2047;
+-        
++
+         /// <inheritdoc />
+         public bool IsSupported { get; } = true;
+ 
+@@ -48,107 +49,182 @@ namespace UglyToad.PdfPig.Filters
+ 
+         private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
+-            using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
+-            {
+-                var table = GetDefaultTable();
++            // A dictionary entry is represented as a (start, length) pair describing a contiguous
++            // run of bytes that has already been written to 'raw'. Every LZW dictionary string is
++            // built from the previous string plus the first byte of the current one, both of which
++            // are already present (adjacently) in the output, so the whole string can be produced
++            // with a single memcpy from 'raw'. This avoids allocating a fresh byte[] for every new
++            // code and the repeated copying of ever-growing sequences that a dictionary of byte
++            // arrays incurs.
++            var raw = new byte[InitialCapacity(input.Length)];
++            var start = new int[MaxCodes];
++            var length = new int[MaxCodes];
++            var rawLength = 0;
+ 
+-                var codeBits = 9;
++            var data = new BitStream(input);
+ 
+-                var data = new BitStream(input);
++            var nextCode = FirstFreeCode;
++            var codeBits = 9;
+ 
+-                var codeOffset = isEarlyChange ? 0 : 1;
++            var codeOffset = isEarlyChange ? 0 : 1;
+ 
+-                var previous = -1;
++            var prevStart = -1;
++            var prevLength = 0;
+ 
+-                while (true)
+-                {
+-                    var next = data.Get(codeBits);
+-
+-                    if (next == EodMarker)
+-                    {
+-                        break;
+-                    }
+-
+-                    if (next == ClearTable)
+-                    {
+-                        table = GetDefaultTable();
+-                        previous = -1;
+-                        codeBits = 9;
+-                        continue;
+-                    }
++            while (true)
++            {
++                var code = data.Get(codeBits);
+ 
+-                    if (table.TryGetValue(next, out var b))
+-                    {
+-                        result.Write(b,0, b.Length);
++                if (code == EodMarker)
++                {
++                    break;
++                }
+ 
+-                        if (previous >= 0)
+-                        {
+-                            var lastSequence = table[previous];
++                if (code == ClearTable)
++                {
++                    nextCode = FirstFreeCode;
++                    codeBits = 9;
++                    prevStart = -1;
++                    prevLength = 0;
++                    continue;
++                }
+ 
+-                            var newSequence = new byte[lastSequence.Length + 1];
++                var curStart = rawLength;
++                int curLength;
++                int src;
+ 
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
++                if (code < 256)
++                {
++                    // A literal byte (and the only kind of code valid immediately after a clear).
++                    curLength = 1;
++                    src = -1;
++                }
++                else if (code < nextCode)
++                {
++                    // A dictionary entry already in the table: copy its bytes out of 'raw'.
++                    curLength = length[code];
++                    src = start[code];
++                }
++                else
++                {
++                    // KwKwK case (code == nextCode): the string is the previous string followed
++                    // by its own first byte, which is the classic LZW special case.
++                    curLength = prevLength + 1;
++                    src = prevStart;
++                }
+ 
+-                            newSequence[lastSequence.Length] = b[0];
++                var needed = curStart + curLength;
++                if (needed > raw.Length)
++                {
++                    Grow(ref raw, needed);
++                }
+ 
+-                            table[table.Count] = newSequence;
+-                        }
+-                    }
+-                    else
++                if (code < 256)
++                {
++                    raw[curStart] = (byte)code;
++                }
++                else
++                {
++                    // source and destination never overlap (the referenced string is always
++                    // entirely before the current write position), so a plain CopyTo is safe.
++                    var copyLength = curLength;
++                    var isKwKwK = code >= nextCode;
++                    if (isKwKwK)
+                     {
+-                        var lastSequence = table[previous];
+-
+-                        var newSequence = new byte[lastSequence.Length + 1];
+-
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
+-
+-                        newSequence[lastSequence.Length] = lastSequence[0];
+-
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
++                        copyLength--;
+                     }
+ 
+-                    previous = next;
++                    raw.AsSpan(src, copyLength).CopyTo(raw.AsSpan(curStart, copyLength));
+ 
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 12;
+-                    }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 11;
+-                    }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
++                    if (isKwKwK)
+                     {
+-                        codeBits = 10;
++                        raw[curStart + curLength - 1] = raw[src];
+                     }
+-                    else
++                }
++
++                rawLength = needed;
++
++                // Add the new dictionary entry: the previous string plus the first byte of the
++                // string just emitted. These bytes are contiguous in 'raw', spanning from the
++                // previous string's start up to and including the current string's first byte.
++                // (The code-width thresholds below use nextCode exactly as the old implementation
++                // used its dictionary's entry count.)
++                if (prevStart >= 0)
++                {
++                    if (nextCode < MaxCodes)
+                     {
+-                        codeBits = 9;
++                        start[nextCode] = prevStart;
++                        length[nextCode] = prevLength + 1;
+                     }
++
++                    nextCode++;
+                 }
+ 
+-                result.Flush();
++                prevStart = curStart;
++                prevLength = curLength;
++
++                if (nextCode >= ElevenBitBoundary + codeOffset)
++                {
++                    codeBits = 12;
++                }
++                else if (nextCode >= TenBitBoundary + codeOffset)
++                {
++                    codeBits = 11;
++                }
++                else if (nextCode >= NineBitBoundary + codeOffset)
++                {
++                    codeBits = 10;
++                }
++                else
++                {
++                    codeBits = 9;
++                }
++            }
+ 
+-                return output.AsMemory();
++            if (predictor > 1)
++            {
++                using (var decoded = new MemoryStream(rawLength))
++                using (var predictorStream = PngPredictor.WrapPredictor(decoded, predictor, colors, bitsPerComponent, columns))
++                {
++                    // The predictor only buffers rows, so feeding it the entire decoded stream at
++                    // once is equivalent to writing it in many small chunks.
++                    predictorStream.Write(raw, 0, rawLength);
++                    predictorStream.Flush();
++                    return decoded.ToArray();
++                }
+             }
++
++            return new Memory<byte>(raw, 0, rawLength);
+         }
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        private static int InitialCapacity(int inputLength)
+         {
+-            var table = new Dictionary<int, byte[]>();
+-
+-            for (var i = 0; i < 256; i++)
++            // A starting guess; the buffer grows geometrically whenever it proves too small.
++            // LZW typically expands text by roughly 3-4x, so 4x avoids a reallocation for the
++            // common case while remaining a single bounded allocation.
++            long guess = (long)inputLength * 4;
++            if (guess < 1024)
++            {
++                guess = 1024;
++            }
++            else if (guess > int.MaxValue)
+             {
+-                table[i] = [(byte)i];
++                guess = int.MaxValue;
+             }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++            return (int)guess;
++        }
++
++        private static void Grow(ref byte[] buffer, int required)
++        {
++            var newSize = buffer.Length;
++            while (newSize < required)
++            {
++                var doubled = (long)newSize * 2;
++                newSize = doubled > int.MaxValue ? int.MaxValue : (int)doubled;
++            }
+ 
+-            return table;
++            Array.Resize(ref buffer, newSize);
+         }
+     }
+-}
+\ No newline at end of file
++}

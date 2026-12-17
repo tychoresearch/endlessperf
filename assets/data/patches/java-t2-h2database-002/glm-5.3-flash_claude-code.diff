@@ -1,0 +1,381 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..4e3d086 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -14,6 +14,7 @@
+ import java.util.HashSet;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
++import java.util.Map;
+ 
+ import org.h2.api.ErrorCode;
+ import org.h2.command.CommandInterface;
+@@ -154,6 +155,77 @@ static final class OffsetFetch {
+     private int[] lastInPredicateSortTypes;
+     private boolean cacheableChecked;
+     private boolean neverLazy;
++    /**
++     * Additional cached results for other parameter values, used when this
++     * query is re-executed with different parameters (for example a subquery
++     * executed by a nested loop join).
++     */
++    private LinkedHashMap<CacheKey, ResultInterface> resultCache;
++
++    /**
++     * The total number of rows held in {@link #resultCache}.
++     */
++    private long cachedRows;
++
++    /**
++     * Maximum number of rows in a single cacheable result.
++     */
++    private static final int MAX_CACHED_RESULT_ROWS = 256;
++
++    /**
++     * Maximum total number of rows kept in the result cache.
++     */
++    private static final int MAX_CACHED_TOTAL_ROWS = 65_536;
++
++    /**
++     * A cache key consisting of the parameter values and the other properties
++     * that affect the cached result.
++     */
++    private static final class CacheKey {
++        final Value[] parameters;
++        final long limit;
++        final int[] inPredicateSortTypes;
++
++        CacheKey(Value[] parameters, long limit, int[] inPredicateSortTypes) {
++            this.parameters = parameters;
++            this.limit = limit;
++            this.inPredicateSortTypes = inPredicateSortTypes;
++        }
++
++        @Override
++        public boolean equals(Object obj) {
++            if (this == obj) {
++                return true;
++            }
++            if (!(obj instanceof CacheKey)) {
++                return false;
++            }
++            CacheKey other = (CacheKey) obj;
++            if (limit != other.limit) {
++                return false;
++            }
++            Value[] a = parameters, b = other.parameters;
++            for (int i = 0; i < a.length; i++) {
++                Value x = a[i], y = b[i];
++                // Derived tables can have gaps in parameters
++                if (x != null && !x.equals(y)) {
++                    return false;
++                }
++            }
++            return Arrays.equals(inPredicateSortTypes, other.inPredicateSortTypes);
++        }
++
++        @Override
++        public int hashCode() {
++            int result = (int) (limit ^ (limit >>> 32));
++            for (Value v : parameters) {
++                if (v != null) {
++                    result = result * 31 + v.hashCode();
++                }
++            }
++            return result;
++        }
++    }
+ 
+     boolean checkInit;
+ 
+@@ -544,23 +616,79 @@ public final ResultInterface query(long limit, ResultTarget target) {
+                 return lastResult;
+             }
+         }
++        if (resultCache != null && isStable && maxDataModificationId <= lastEvaluated) {
++            ResultInterface cached = resultCache.get(new CacheKey(params, limit, inPredicateSortTypes));
++            if (cached != null && !cached.isClosed()) {
++                ResultInterface copy = cached.createShallowCopy(session);
++                if (copy != null) {
++                    copy.reset();
++                    return copy;
++                }
++            }
++        }
+         closeLastResult();
+ 
+         ResultInterface r = queryWithoutCacheLazyCheck(limit, target);
+ 
+         if (isStable && maxDataModificationId <= now) {
++            boolean differs = parameterValuesDiffer(params);
+             lastParameters = params;
+             lastResult = r;
+             lastInPredicateSortTypes = inPredicateSortTypes;
+             lastEvaluated = now;
+             lastLimit = limit;
++            if (lastParameters.length > 0 && differs) {
++                if (resultCache == null) {
++                    resultCache = new LinkedHashMap<>() {
++                        @Override
++                        protected boolean removeEldestEntry(Map.Entry<CacheKey, ResultInterface> eldest) {
++                            if (size() > 4096) {
++                                cachedRows -= eldest.getValue().getRowCount();
++                                eldest.getValue().close();
++                                return true;
++                            }
++                            return false;
++                        }
++                    };
++                }
++                ResultInterface copy = r.createShallowCopy(session);
++                if (copy != null) {
++                    long rows = copy.getRowCount();
++                    // do not cache large results, and keep the total amount of
++                    // cached rows bounded to limit the memory usage
++                    if (rows <= MAX_CACHED_RESULT_ROWS && cachedRows + rows <= MAX_CACHED_TOTAL_ROWS) {
++                        cachedRows += rows;
++                        resultCache.put(new CacheKey(params, limit, inPredicateSortTypes), copy);
++                    } else {
++                        copy.close();
++                    }
++                }
++            }
+         } else {
+             resetLastResult();
++            if (resultCache != null) {
++                for (ResultInterface cached : resultCache.values()) {
++                    cached.close();
++                }
++                resultCache = null;
++            }
+         }
+         lastExists = null;
+         return r;
+     }
+ 
++    /**
++     * Returns whether this query has been executed with more than one distinct
++     * set of parameter values (not counting gaps), which indicates that a
++     * multi-slot result cache may be useful.
++     */
++    private boolean parameterValuesDiffer(Value[] params) {
++        if (lastParameters == null) {
++            return false;
++        }
++        return !sameParameters(params, lastParameters);
++    }
++
+     private void closeLastResult() {
+         if (lastResult != null) {
+             lastResult.close();
+@@ -1198,5 +1326,12 @@ private void resetLastResult() {
+         lastLimit = 0L;
+         lastEvaluated = 0L;
+         lastExists = null;
++        if (resultCache != null) {
++            for (ResultInterface cached : resultCache.values()) {
++                cached.close();
++            }
++            resultCache = null;
++        }
++        cachedRows = 0L;
+     }
+ }
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..e130320 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -55,6 +55,7 @@
+ import org.h2.table.ColumnResolver;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
++import org.h2.table.QueryExpressionTable;
+ import org.h2.table.TableFilter;
+ import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+@@ -898,7 +899,7 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                if (f.getTable() instanceof QueryExpressionTable) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+                     if (idx != null && idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+diff --git a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+index 0b97298..53e0e04 100644
+--- a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
++++ b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+@@ -319,7 +319,7 @@ public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolea
+         if (min != null && max != null && min.longValue() == max.longValue()) {
+             return new SingleRowCursor(setRowKey((Row) map.getFromSnapshot(min), min));
+         }
+-        return new MVStoreCursor(map.entryIterator(min, max, reverse));
++        return new MVStoreCursor(map.valueIterator(min, max, reverse));
+     }
+ 
+     @Override
+@@ -469,11 +469,11 @@ private static Row setRowKey(Row row, long key) {
+      */
+     static final class MVStoreCursor implements Cursor {
+ 
+-        private final TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it;
+-        private Entry<Long, SearchRow> current;
++        private final TMIterator<Long, SearchRow, SearchRow> it;
++        private SearchRow current;
+         private Row row;
+ 
+-        public MVStoreCursor(TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it) {
++        public MVStoreCursor(TMIterator<Long, SearchRow, SearchRow> it) {
+             this.it = it;
+         }
+ 
+@@ -481,9 +481,9 @@ public MVStoreCursor(TMIterator<Long, SearchRow, Entry<Long, SearchRow>> it) {
+         public Row get() {
+             if (row == null) {
+                 if (current != null) {
+-                    row = (Row)current.getValue();
++                    row = (Row)current;
+                     if (row.getKey() == 0) {
+-                        row.setKey(current.getKey());
++                        row.setKey(it.getCurrentKey());
+                     }
+                 }
+             }
+diff --git a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+index 47d105b..e5f0670 100644
+--- a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
++++ b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+@@ -859,6 +859,19 @@ public TMIterator<K, V, K> keyIteratorUncommitted(K from, K to) {
+         return new ValidationIterator<>(this, from, to);
+     }
+ 
++    /**
++     * Iterate over the values, optionally remembering the key of the current
++     * entry (see {@link TMIterator#getCurrentKey()}).
++     *
++     * @param from the first key to return
++     * @param to the last key to return
++     * @param reverse if true, iterate in reverse (descending) order
++     * @return the iterator
++     */
++    public TMIterator<K, V, V> valueIterator(K from, K to, boolean reverse) {
++        return chooseIterator(from, to, reverse, false, true);
++    }
++
+     /**
+      * Iterate over entries.
+      *
+@@ -883,19 +896,24 @@ public TMIterator<K, V, Map.Entry<K, V>> entryIterator(K from, K to, boolean rev
+     }
+ 
+     private <X> TMIterator<K, V, X> chooseIterator(K from, K to, boolean reverse, boolean forEntries) {
++        return chooseIterator(from, to, reverse, forEntries, false);
++    }
++
++    private <X> TMIterator<K, V, X> chooseIterator(K from, K to, boolean reverse, boolean forEntries,
++            boolean forValues) {
+         switch (transaction.isolationLevel) {
+             case READ_UNCOMMITTED:
+-                return new UncommittedIterator<>(this, from, to, reverse, forEntries);
++                return new UncommittedIterator<>(this, from, to, reverse, forEntries, forValues);
+             case REPEATABLE_READ:
+             case SNAPSHOT:
+             case SERIALIZABLE:
+                 if (hasChanges) {
+-                    return new RepeatableIterator<>(this, from, to, reverse, forEntries);
++                    return new RepeatableIterator<>(this, from, to, reverse, forEntries, forValues);
+                 }
+                 //$FALL-THROUGH$
+             case READ_COMMITTED:
+             default:
+-                return new CommittedIterator<>(this, from, to, reverse, forEntries);
++                return new CommittedIterator<>(this, from, to, reverse, forEntries, forValues);
+         }
+     }
+ 
+@@ -918,7 +936,12 @@ public DataType<K> getKeyType() {
+      */
+     private static class UncommittedIterator<K,V,X> extends TMIterator<K,V,X> {
+         UncommittedIterator(TransactionMap<K, V> transactionMap, K from, K to, boolean reverse, boolean forEntries) {
+-            super(transactionMap, from, to, transactionMap.createSnapshot(), reverse, forEntries);
++            this(transactionMap, from, to, reverse, forEntries, false);
++        }
++
++        UncommittedIterator(TransactionMap<K, V> transactionMap, K from, K to, boolean reverse, boolean forEntries,
++                boolean forValues) {
++            super(transactionMap, from, to, transactionMap.createSnapshot(), reverse, forEntries, forValues);
+         }
+ 
+         UncommittedIterator(TransactionMap<K, V> transactionMap, K from, K to, Snapshot<K, VersionedValue<V>> snapshot,
+@@ -978,7 +1001,12 @@ boolean shouldIgnoreRemoval(VersionedValue<?> data) {
+      */
+     private static final class CommittedIterator<K,V,X> extends TMIterator<K,V,X> {
+         CommittedIterator(TransactionMap<K, V> transactionMap, K from, K to, boolean reverse, boolean forEntries) {
+-            super(transactionMap, from, to, transactionMap.getSnapshot(), reverse, forEntries);
++            this(transactionMap, from, to, reverse, forEntries, false);
++        }
++
++        CommittedIterator(TransactionMap<K, V> transactionMap, K from, K to, boolean reverse, boolean forEntries,
++                boolean forValues) {
++            super(transactionMap, from, to, transactionMap.getSnapshot(), reverse, forEntries, forValues);
+         }
+ 
+         @Override
+@@ -1021,6 +1049,14 @@ public X fetchNext() {
+      *            the type of elements
+      */
+     private static final class RepeatableIterator<K,V,X> extends TMIterator<K,V,X> {
++        RepeatableIterator(TransactionMap<K, V> transactionMap, K from, K to, boolean reverse, boolean forEntries,
++                boolean forValues) {
++            super(transactionMap, from, to, transactionMap.getSnapshot(), reverse, forEntries, forValues);
++            keyType = transactionMap.map.getKeyType();
++            Snapshot<K,VersionedValue<V>> snapshot = transactionMap.getStatementSnapshot();
++            uncommittedCursor = transactionMap.map.cursor(snapshot.root, from, to, reverse);
++        }
++
+         private final DataType<K> keyType;
+ 
+         private K snapshotKey;
+@@ -1124,22 +1160,41 @@ public abstract static class TMIterator<K,V,X> implements Iterator<X> {
+ 
+         private final boolean forEntries;
+ 
++        private final boolean forValues;
++
+         X current;
+ 
+         TMIterator(TransactionMap<K, V> transactionMap, K from, K to, Snapshot<K, VersionedValue<V>> snapshot,
+                 boolean reverse, boolean forEntries) {
++            this(transactionMap, from, to, snapshot, reverse, forEntries, false);
++        }
++
++        TMIterator(TransactionMap<K, V> transactionMap, K from, K to, Snapshot<K, VersionedValue<V>> snapshot,
++                boolean reverse, boolean forEntries, boolean forValues) {
+             Transaction transaction = transactionMap.getTransaction();
+             this.transactionId = transaction.transactionId;
+             this.forEntries = forEntries;
++            this.forValues = forValues;
+             this.cursor = transactionMap.map.cursor(snapshot.root, from, to, reverse);
+             this.committingTransactions = snapshot.committingTransactions;
+         }
+ 
+         @SuppressWarnings("unchecked")
+         final X toElement(K key, Object value) {
++            if (forValues) {
++                return (X) value;
++            }
+             return (X) (forEntries ? new AbstractMap.SimpleImmutableEntry<>(key, value) : key);
+         }
+ 
++        /**
++         * Returns the key of the last fetched entry, to be used together with
++         * a value iterator.
++         */
++        public final K getCurrentKey() {
++            return cursor.getKey();
++        }
++
+         /**
+          * Fetches a next entry.
+          * This method cannot be used together with {@link #hasNext()} and

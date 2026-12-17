@@ -1,0 +1,878 @@
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..dd20b952 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -1,18 +1,25 @@
+-﻿#nullable disable
++#nullable disable
+ 
+ namespace UglyToad.PdfPig.Filters
+ {
+     using Core;
+     using System;
+     using System.Collections.Generic;
+-    using Lzw;
+     using System.IO;
++    using System.Numerics;
++    using System.Buffers.Binary;
++    using System.Runtime.CompilerServices;
++    using System.Runtime.InteropServices;
++#if NET5_0_OR_GREATER
++    using System.Runtime.Intrinsics;
++    using System.Runtime.Intrinsics.X86;
++#endif
+     using Tokens;
+     using Util;
+ 
+     /// <summary>
+     /// The LZW (Lempel-Ziv-Welch) filter is a variable-length, adaptive compression method
+-    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard. 
++    /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard.
+     /// </summary>
+     public sealed class LzwFilter : IFilter
+     {
+@@ -20,13 +27,35 @@ namespace UglyToad.PdfPig.Filters
+         private const int DefaultBitsPerComponent = 8;
+         private const int DefaultColumns = 1;
+ 
+-        private const int ClearTable = 256;
+-        private const int EodMarker = 257;
++        private const int ClearCode = 256;
++        private const int EodCode = 257;
++        private const int FirstCode = 258;
++        private const int TableSize = 4096;
+ 
+         private const int NineBitBoundary = 511;
+-        private const int TenBitBoundary = 1023;
+-        private const int ElevenBitBoundary = 2047;
+-        
++
++        // Each code >= 258 is the previous phrase plus one byte, and that byte is the first
++        // byte of the phrase just written, so the new phrase is a contiguous slice of the
++        // output buffer. Packed as (position << 32) | length. Rewritten before reuse after a clear.
++        [ThreadStatic]
++        private static ulong[] phraseTable;
++
++        private struct DecState
++        {
++            public byte[] Output;
++            public ulong Acc;
++            public int Length;
++            public int Pos;
++            public int AccBits;
++            public int Next;
++            public int PrevLen;
++            public int CodeBits;
++            public int BumpAt;
++            public int Cap;
++            public int Code;
++            public int Kind;
++        }
++
+         /// <inheritdoc />
+         public bool IsSupported { get; } = true;
+ 
+@@ -43,112 +72,737 @@ namespace UglyToad.PdfPig.Filters
+             var bitsPerComponent = parameters.GetIntOrDefault(NameToken.BitsPerComponent, DefaultBitsPerComponent);
+             var columns = parameters.GetIntOrDefault(NameToken.Columns, DefaultColumns);
+ 
+-            return Decode(input.Span, earlyChange == 1, predictor, colors, bitsPerComponent, columns);
++            byte[] output = DecodeLzw(input.Span, earlyChange == 1, out int outLen);
++
++            if (predictor > 1)
++            {
++                return ApplyPredictor(output, outLen, predictor, colors, bitsPerComponent, columns);
++            }
++
++            if (outLen == output.Length)
++            {
++                return output;
++            }
++
++            return new Memory<byte>(output, 0, outLen);
+         }
+ 
+-        private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
++        private const int KindPending = 0;
++        private const int KindDone = 1;
++        private const int KindTruncated = 2;
++        private const int KindRestart = 3;
++
++        private static byte[] DecodeLzw(ReadOnlySpan<byte> input, bool isEarlyChange, out int outLen)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
+-            using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
++            ulong[] table = phraseTable;
++            if (table == null)
+             {
+-                var table = GetDefaultTable();
++                table = phraseTable = new ulong[TableSize];
++            }
+ 
+-                var codeBits = 9;
++            int inLen = input.Length;
++            if (inLen == 0)
++            {
++                throw new InvalidOperationException("Reached the end of the bit stream while trying to read 9 bits.");
++            }
+ 
+-                var data = new BitStream(input);
++            int codeOffset = isEarlyChange ? 0 : 1;
++            int capacity = inLen * 4;
++            if (capacity < 256)
++            {
++                capacity = 256;
++            }
+ 
+-                var codeOffset = isEarlyChange ? 0 : 1;
++            var state = new DecState
++            {
++                Output = Alloc(capacity),
++                CodeBits = 9,
++                BumpAt = NineBitBoundary + codeOffset,
++                Next = FirstCode,
++                Cap = capacity
++            };
++
++            int bump0 = state.BumpAt;
++            while (true)
++            {
++                int bits = state.CodeBits;
++                state = bits >= 12
++                    ? Decode12(input, state, table, bump0)
++                    : bits >= 11
++                        ? Decode11(input, state, table, codeOffset, bump0)
++                        : bits >= 10
++                            ? Decode10(input, state, table, codeOffset, bump0)
++                            : Decode9(input, state, table, codeOffset, bump0);
++                if (state.Kind == KindDone)
++                {
++                    break;
++                }
+ 
+-                var previous = -1;
++                if (state.Kind == KindTruncated)
++                {
++                    ThrowTruncated(state.CodeBits);
++                }
+ 
+-                while (true)
++                if (state.Kind == KindPending)
+                 {
+-                    var next = data.Get(codeBits);
++                    ApplySlow(ref state, table, codeOffset);
++                }
++            }
++
++            outLen = state.Length;
++            return state.Output;
++        }
++
++        // One method per code width. Each entry point inlines DecodeWidth so the width,
++        // the bit mask and the "am I at 12 bits yet" test are constants in the hot loop.
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static DecState Decode9(ReadOnlySpan<byte> input, DecState state, ulong[] table, int codeOffset, int bump0)
++        {
++            return DecodeWidth(input, state, table, codeOffset, bump0, 9, true);
++        }
+ 
+-                    if (next == EodMarker)
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static DecState Decode10(ReadOnlySpan<byte> input, DecState state, ulong[] table, int codeOffset, int bump0)
++        {
++            return DecodeWidth(input, state, table, codeOffset, bump0, 10, false);
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static DecState Decode11(ReadOnlySpan<byte> input, DecState state, ulong[] table, int codeOffset, int bump0)
++        {
++            return DecodeWidth(input, state, table, codeOffset, bump0, 11, false);
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static DecState Decode12(ReadOnlySpan<byte> input, DecState state, ulong[] table, int bump0)
++        {
++            return DecodeWidth(input, state, table, 0, bump0, 12, false);
++        }
++
++        // No calls on the hot path, so the bit buffer and the output cursor stay in registers.
++        // Returns when a code needs a grow, a long copy, KwKwK, a width change, or the stream ends.
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static DecState DecodeWidth(ReadOnlySpan<byte> input, DecState state, ulong[] table, int codeOffset, int bump0, int codeBits, bool checkPrev)
++        {
++            int inLen = input.Length;
++            byte[] output = state.Output;
++            int length = state.Length;
++            int pos = state.Pos;
++            int accBits = state.AccBits;
++            int next = state.Next;
++            int prevLen = state.PrevLen;
++            int bumpAt = state.BumpAt;
++            int cap = state.Cap;
++            ulong acc = state.Acc;
++            int mask = (1 << codeBits) - 1;
++
++            ref byte inputRef = ref MemoryMarshal.GetReference(input);
++            ref byte outRef = ref MemoryMarshal.GetReference(output.AsSpan());
++#if NET5_0_OR_GREATER
++            ref ulong tab = ref MemoryMarshal.GetArrayDataReference(table);
++#else
++            ref ulong tab = ref table[0];
++#endif
++
++            while (true)
++            {
++                if (accBits < codeBits)
++                {
++                    if ((uint)(pos + 3) < (uint)inLen)
++                    {
++                        uint w = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref inputRef, pos));
++                        acc = (acc << 32) | BinaryPrimitives.ReverseEndianness(w);
++                        pos += 4;
++                        accBits += 32;
++                    }
++                    else if ((uint)(pos + 1) < (uint)inLen)
++                    {
++                        ushort w = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref inputRef, pos));
++                        acc = (acc << 16) | BinaryPrimitives.ReverseEndianness(w);
++                        pos += 2;
++                        accBits += 16;
++                    }
++                    else if ((uint)pos < (uint)inLen && accBits + 8 >= codeBits)
+                     {
++                        acc = (acc << 8) | Unsafe.Add(ref inputRef, pos);
++                        pos++;
++                        accBits += 8;
++                    }
++                    else
++                    {
++                        state.Kind = KindTruncated;
++                        state.CodeBits = codeBits;
+                         break;
+                     }
++                }
+ 
+-                    if (next == ClearTable)
++                accBits -= codeBits;
++                int code = (int)(acc >> accBits) & mask;
++
++                if ((uint)(code - FirstCode) < (uint)(next - FirstCode))
++                {
++                    ulong entry = Unsafe.Add(ref tab, code);
++                    int len = (int)entry;
++                    int src = (int)(entry >> 32);
++                    if ((uint)(len - 1) < 32 && (uint)(length + 32) <= (uint)cap)
+                     {
+-                        table = GetDefaultTable();
+-                        previous = -1;
+-                        codeBits = 9;
++                        ref byte s = ref Unsafe.Add(ref outRef, src);
++                        ref byte d = ref Unsafe.Add(ref outRef, length);
++                        if ((uint)len <= 8)
++                        {
++                            Unsafe.WriteUnaligned(ref d, Unsafe.ReadUnaligned<ulong>(ref s));
++                        }
++                        else if ((uint)len <= 16)
++                        {
++                            ulong a = Unsafe.ReadUnaligned<ulong>(ref s);
++                            ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 8));
++                            Unsafe.WriteUnaligned(ref d, a);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 8), b);
++                        }
++                        else if ((uint)len <= 24)
++                        {
++                            ulong a = Unsafe.ReadUnaligned<ulong>(ref s);
++                            ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 8));
++                            ulong c = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 16));
++                            Unsafe.WriteUnaligned(ref d, a);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 8), b);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 16), c);
++                        }
++                        else
++                        {
++                            ulong a = Unsafe.ReadUnaligned<ulong>(ref s);
++                            ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 8));
++                            ulong c = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 16));
++                            ulong e = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, 24));
++                            Unsafe.WriteUnaligned(ref d, a);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 8), b);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 16), c);
++                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, 24), e);
++                        }
++
++                        int oldOut = length;
++                        length += len;
++                        if (next < TableSize && (!checkPrev || prevLen != 0))
++                        {
++                            Unsafe.Add(ref tab, next) = ((ulong)(uint)(oldOut - prevLen) << 32) | (uint)(prevLen + 1);
++                            next++;
++                            if (codeBits < 12 && next >= bumpAt)
++                            {
++                                state.Kind = KindRestart;
++                                state.CodeBits = codeBits + 1;
++                                state.BumpAt = codeBits >= 11 ? int.MaxValue : ((1 << (codeBits + 1)) - 1 + codeOffset);
++                                prevLen = len;
++                                break;
++                            }
++                        }
++
++                        prevLen = len;
+                         continue;
+                     }
+-
+-                    if (table.TryGetValue(next, out var b))
++                }
++                else if ((uint)code < 256)
++                {
++                    if ((uint)length < (uint)cap)
+                     {
+-                        result.Write(b,0, b.Length);
+-
+-                        if (previous >= 0)
++                        Unsafe.Add(ref outRef, length) = (byte)code;
++                        int oldOut = length;
++                        length = oldOut + 1;
++                        if (next < TableSize && (!checkPrev || prevLen != 0))
+                         {
+-                            var lastSequence = table[previous];
++                            Unsafe.Add(ref tab, next) = ((ulong)(uint)(oldOut - prevLen) << 32) | (uint)(prevLen + 1);
++                            next++;
++                            if (codeBits < 12 && next >= bumpAt)
++                            {
++                                state.Kind = KindRestart;
++                                state.CodeBits = codeBits + 1;
++                                state.BumpAt = codeBits >= 11 ? int.MaxValue : ((1 << (codeBits + 1)) - 1 + codeOffset);
++                                prevLen = 1;
++                                break;
++                            }
++                        }
+ 
+-                            var newSequence = new byte[lastSequence.Length + 1];
++                        prevLen = 1;
++                        continue;
++                    }
++                }
++                else if (code == ClearCode)
++                {
++                    state.Kind = KindRestart;
++                    state.CodeBits = 9;
++                    state.BumpAt = bump0;
++                    next = FirstCode;
++                    prevLen = 0;
++                    break;
++                }
++                else if (code == EodCode)
++                {
++                    state.Kind = KindDone;
++                    break;
++                }
+ 
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
++                state.Kind = KindPending;
++                state.Code = code;
++                state.CodeBits = codeBits;
++                break;
++            }
+ 
+-                            newSequence[lastSequence.Length] = b[0];
++            state.Output = output;
++            state.Acc = acc;
++            state.Length = length;
++            state.Pos = pos;
++            state.AccBits = accBits;
++            state.Next = next;
++            state.PrevLen = prevLen;
++            state.Cap = cap;
++            return state;
++        }
+ 
+-                            table[table.Count] = newSequence;
+-                        }
+-                    }
+-                    else
+-                    {
+-                        var lastSequence = table[previous];
+ 
+-                        var newSequence = new byte[lastSequence.Length + 1];
++        private static void ApplySlow(ref DecState state, ulong[] table, int codeOffset)
++        {
++            int code = state.Code;
++            int oldOut = state.Length;
++            int prevLen = state.PrevLen;
++            int next = state.Next;
++            int emitted;
+ 
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
++            if ((uint)code < 256)
++            {
++                if ((uint)oldOut >= (uint)state.Cap)
++                {
++                    state.Output = Grow(state.Output, oldOut, 1);
++                    state.Cap = state.Output.Length;
++                }
+ 
+-                        newSequence[lastSequence.Length] = lastSequence[0];
++                state.Output[oldOut] = (byte)code;
++                emitted = 1;
++            }
++            else if (code < next)
++            {
++                ulong entry = table[code];
++                emitted = (int)entry;
++                int src = (int)(entry >> 32);
++                if ((uint)(oldOut + emitted) > (uint)state.Cap)
++                {
++                    state.Output = Grow(state.Output, oldOut, emitted);
++                    state.Cap = state.Output.Length;
++                }
+ 
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
+-                    }
++                Copy(state.Output, src, oldOut, emitted);
++            }
++            else
++            {
++                if (prevLen == 0 || code != next || next >= TableSize)
++                {
++                    ThrowInvalid();
++                }
+ 
+-                    previous = next;
++                emitted = prevLen + 1;
++                int src = oldOut - prevLen;
++                if ((uint)(oldOut + emitted) > (uint)state.Cap)
++                {
++                    state.Output = Grow(state.Output, oldOut, emitted);
++                    state.Cap = state.Output.Length;
++                }
+ 
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 12;
+-                    }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 11;
+-                    }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
+-                    {
+-                        codeBits = 10;
+-                    }
+-                    else
+-                    {
+-                        codeBits = 9;
+-                    }
++                Copy(state.Output, src, oldOut, prevLen);
++                state.Output[oldOut + prevLen] = state.Output[src];
++            }
++
++            state.Length = oldOut + emitted;
++            if (prevLen != 0 && next < TableSize)
++            {
++                table[next] = ((ulong)(uint)(oldOut - prevLen) << 32) | (uint)(prevLen + 1);
++                next++;
++                if (next >= state.BumpAt && state.CodeBits < 12)
++                {
++                    int bits = state.CodeBits + 1;
++                    state.CodeBits = bits;
++                    state.BumpAt = bits >= 12 ? int.MaxValue : ((1 << bits) - 1 + codeOffset);
++                }
++            }
++
++            state.Next = next;
++            state.PrevLen = emitted;
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void Copy(byte[] buffer, int src, int dst, int len)
++        {
++            if (len <= 0)
++            {
++                return;
++            }
++
++            ref byte start = ref MemoryMarshal.GetReference(buffer.AsSpan());
++            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref start, dst), ref Unsafe.Add(ref start, src), (uint)len);
++        }
++
++        private static Memory<byte> ApplyPredictor(byte[] raw, int rawLen, int predictor, int colors, int bitsPerComponent, int columns)
++        {
++            int bitsPerPixel = colors * bitsPerComponent;
++            int rowLength = bitsPerPixel > 0 && columns > 0 ? (columns * bitsPerPixel + 7) / 8 : 0;
++            int bytesPerPixel = bitsPerPixel > 0 ? (bitsPerPixel + 7) / 8 : 0;
++            bool perRow = predictor >= 10;
++            // TIFF predictor 2 is a byte subtract only for 8 bits per component. PNG predictors
++            // (10..15) are always byte filters and carry a filter-type byte in front of every row.
++            bool fast = rowLength > 0 && bytesPerPixel > 0 && (perRow || (predictor == 2 && bitsPerComponent == 8));
++
++            if (!fast)
++            {
++                using (var stream = new MemoryStream(rawLen))
++                using (var predicted = PngPredictor.WrapPredictor(stream, predictor, colors, bitsPerComponent, columns))
++                {
++                    predicted.Write(raw, 0, rawLen);
++                    predicted.Flush();
++                    return stream.AsMemory();
++                }
++            }
++
++            int rows = CountRows(raw, rawLen, rowLength, perRow);
++            if (rows == 0)
++            {
++                return Array.Empty<byte>();
++            }
++
++            int outLen = rows * rowLength;
++            byte[] dst = Alloc(outLen);
++            byte[] zeros = null;
++            int s = 0;
++            int d = 0;
++            int last = -1;
++
++            for (int r = 0; r < rows; r++)
++            {
++                int filter = predictor;
++                if (perRow)
++                {
++                    filter = raw[s++] + 10;
++                }
++
++                int take = Math.Min(rowLength, rawLen - s);
++                if (take > 0)
++                {
++                    raw.AsSpan(s, take).CopyTo(dst.AsSpan(d, take));
++                    s += take;
++                }
++
++                if (take < rowLength)
++                {
++                    dst.AsSpan(d + take, rowLength - take).Clear();
++                }
++
++                Span<byte> row = dst.AsSpan(d, rowLength);
++                Span<byte> prev;
++                if (last < 0)
++                {
++                    zeros ??= new byte[rowLength];
++                    prev = zeros;
++                }
++                else
++                {
++                    prev = dst.AsSpan(last, rowLength);
++                }
++
++                ApplyRow(filter, bytesPerPixel, row, prev);
++                last = d;
++                d += rowLength;
++            }
++
++            return dst;
++        }
++
++        private static int CountRows(byte[] raw, int rawLen, int rowLength, bool perRow)
++        {
++            if (!perRow)
++            {
++                return rawLen == 0 ? 0 : (rawLen + rowLength - 1) / rowLength;
++            }
++
++            int rows = 0;
++            int s = 0;
++            while (s < rawLen)
++            {
++                s++;
++                if (s >= rawLen)
++                {
++                    break;
+                 }
+ 
+-                result.Flush();
++                int take = Math.Min(rowLength, rawLen - s);
++                s += take;
++                rows++;
++            }
++
++            return rows;
++        }
++
++#if NET5_0_OR_GREATER
++        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
++#endif
++        private static void ApplyRow(int predictor, int bytesPerPixel, Span<byte> row, Span<byte> last)
++        {
++            int rowLength = row.Length;
++            if (rowLength == 0)
++            {
++                return;
++            }
+ 
+-                return output.AsMemory();
++            ref byte r = ref MemoryMarshal.GetReference(row);
++            switch (predictor)
++            {
++                case 2:
++                case 11:
++                    AddLeft(ref r, rowLength, bytesPerPixel);
++                    break;
++                case 12:
++                    AddUp(ref r, ref MemoryMarshal.GetReference(last), rowLength);
++                    break;
++                case 13:
++                    AddAverage(ref r, ref MemoryMarshal.GetReference(last), rowLength, bytesPerPixel);
++                    break;
++                case 14:
++                    AddPaeth(ref r, ref MemoryMarshal.GetReference(last), rowLength, bytesPerPixel);
++                    break;
+             }
+         }
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void AddLeft(ref byte row, int rowLength, int bytesPerPixel)
+         {
+-            var table = new Dictionary<int, byte[]>();
++            // One byte per sample is a prefix sum. Wider samples are independent chains.
++            if (bytesPerPixel == 1)
++            {
++                AddLeftBytes(ref row, rowLength);
++                return;
++            }
+ 
+-            for (var i = 0; i < 256; i++)
++            for (int p = bytesPerPixel; p < rowLength; p++)
+             {
+-                table[i] = [(byte)i];
++                Unsafe.Add(ref row, p) = (byte)(Unsafe.Add(ref row, p) + Unsafe.Add(ref row, p - bytesPerPixel));
+             }
++        }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++        private static void AddLeftBytes(ref byte row, int rowLength)
++        {
++            byte carry = 0;
++            int p = 0;
++#if NET5_0_OR_GREATER
++            if (Avx2.IsSupported && rowLength >= 32)
++            {
++                while (p + 32 <= rowLength)
++                {
++                    var v = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref row, p));
++                    v = Avx2.Add(v, Avx2.ShiftLeftLogical128BitLane(v, 1));
++                    v = Avx2.Add(v, Avx2.ShiftLeftLogical128BitLane(v, 2));
++                    v = Avx2.Add(v, Avx2.ShiftLeftLogical128BitLane(v, 4));
++                    v = Avx2.Add(v, Avx2.ShiftLeftLogical128BitLane(v, 8));
++                    // High lane does not see the low lane; fold the low lane's last byte across.
++                    var cross = Avx2.InsertVector128(Vector256<byte>.Zero, Vector128.Create(v.GetElement(15)), 1);
++                    v = Avx2.Add(v, cross);
++                    v = Avx2.Add(v, Vector256.Create(carry));
++                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, p), v);
++                    carry = v.GetElement(31);
++                    p += 32;
++                }
++            }
++            else if (Sse2.IsSupported && rowLength >= 16)
++            {
++                while (p + 16 <= rowLength)
++                {
++                    var v = Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref row, p));
++                    v = Sse2.Add(v, Sse2.ShiftLeftLogical128BitLane(v, 1));
++                    v = Sse2.Add(v, Sse2.ShiftLeftLogical128BitLane(v, 2));
++                    v = Sse2.Add(v, Sse2.ShiftLeftLogical128BitLane(v, 4));
++                    v = Sse2.Add(v, Sse2.ShiftLeftLogical128BitLane(v, 8));
++                    v = Sse2.Add(v, Vector128.Create(carry));
++                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref row, p), v);
++                    carry = v.GetElement(15);
++                    p += 16;
++                }
++            }
++#endif
++            for (; p < rowLength; p++)
++            {
++                carry = (byte)(Unsafe.Add(ref row, p) + carry);
++                Unsafe.Add(ref row, p) = carry;
++            }
++        }
+ 
+-            return table;
++        private static void AddUp(ref byte row, ref byte last, int rowLength)
++        {
++            int p = 0;
++            if (Vector.IsHardwareAccelerated)
++            {
++                int width = Vector<byte>.Count;
++                for (; p + width <= rowLength; p += width)
++                {
++                    ref byte rd = ref Unsafe.Add(ref row, p);
++                    var sum = Unsafe.ReadUnaligned<Vector<byte>>(ref rd) + Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.Add(ref last, p));
++                    Unsafe.WriteUnaligned(ref rd, sum);
++                }
++            }
++
++            for (; p < rowLength; p++)
++            {
++                Unsafe.Add(ref row, p) = (byte)(Unsafe.Add(ref row, p) + Unsafe.Add(ref last, p));
++            }
++        }
++
++#if NET5_0_OR_GREATER
++        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
++#endif
++        private static void AddAverage(ref byte row, ref byte last, int rowLength, int bytesPerPixel)
++        {
++            if (bytesPerPixel == 3 && rowLength >= 3)
++            {
++                Unsafe.Add(ref row, 0) = (byte)(Unsafe.Add(ref row, 0) + (Unsafe.Add(ref last, 0) >> 1));
++                Unsafe.Add(ref row, 1) = (byte)(Unsafe.Add(ref row, 1) + (Unsafe.Add(ref last, 1) >> 1));
++                Unsafe.Add(ref row, 2) = (byte)(Unsafe.Add(ref row, 2) + (Unsafe.Add(ref last, 2) >> 1));
++                int p = 3;
++                int end = rowLength - 2;
++                for (; p < end; p += 3)
++                {
++                    int r0 = Unsafe.Add(ref row, p);
++                    int r1 = Unsafe.Add(ref row, p + 1);
++                    int r2 = Unsafe.Add(ref row, p + 2);
++                    r0 += (Unsafe.Add(ref row, p - 3) + Unsafe.Add(ref last, p)) >> 1;
++                    r1 += (Unsafe.Add(ref row, p - 2) + Unsafe.Add(ref last, p + 1)) >> 1;
++                    r2 += (Unsafe.Add(ref row, p - 1) + Unsafe.Add(ref last, p + 2)) >> 1;
++                    Unsafe.Add(ref row, p) = (byte)r0;
++                    Unsafe.Add(ref row, p + 1) = (byte)r1;
++                    Unsafe.Add(ref row, p + 2) = (byte)r2;
++                }
++
++                for (; p < rowLength; p++)
++                {
++                    int left = Unsafe.Add(ref row, p - 3);
++                    Unsafe.Add(ref row, p) = (byte)(Unsafe.Add(ref row, p) + ((left + Unsafe.Add(ref last, p)) >> 1));
++                }
++
++                return;
++            }
++
++            int i = 0;
++            for (; i < bytesPerPixel && i < rowLength; i++)
++            {
++                Unsafe.Add(ref row, i) = (byte)(Unsafe.Add(ref row, i) + (Unsafe.Add(ref last, i) >> 1));
++            }
++
++            for (; i < rowLength; i++)
++            {
++                int left = Unsafe.Add(ref row, i - bytesPerPixel);
++                int up = Unsafe.Add(ref last, i);
++                Unsafe.Add(ref row, i) = (byte)(Unsafe.Add(ref row, i) + ((left + up) >> 1));
++            }
++        }
++
++#if NET5_0_OR_GREATER
++        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
++#endif
++        private static void AddPaeth(ref byte row, ref byte last, int rowLength, int bytesPerPixel)
++        {
++            if (bytesPerPixel == 3 && rowLength >= 3)
++            {
++                Unsafe.Add(ref row, 0) = (byte)(Unsafe.Add(ref row, 0) + Unsafe.Add(ref last, 0));
++                Unsafe.Add(ref row, 1) = (byte)(Unsafe.Add(ref row, 1) + Unsafe.Add(ref last, 1));
++                Unsafe.Add(ref row, 2) = (byte)(Unsafe.Add(ref row, 2) + Unsafe.Add(ref last, 2));
++                int p = 3;
++                int end = rowLength - 2;
++                for (; p < end; p += 3)
++                {
++                    int pr = PaethPick(Unsafe.Add(ref row, p - 3), Unsafe.Add(ref last, p), Unsafe.Add(ref last, p - 3));
++                    int pg = PaethPick(Unsafe.Add(ref row, p - 2), Unsafe.Add(ref last, p + 1), Unsafe.Add(ref last, p - 2));
++                    int pb = PaethPick(Unsafe.Add(ref row, p - 1), Unsafe.Add(ref last, p + 2), Unsafe.Add(ref last, p - 1));
++                    Unsafe.Add(ref row, p) = (byte)(Unsafe.Add(ref row, p) + pr);
++                    Unsafe.Add(ref row, p + 1) = (byte)(Unsafe.Add(ref row, p + 1) + pg);
++                    Unsafe.Add(ref row, p + 2) = (byte)(Unsafe.Add(ref row, p + 2) + pb);
++                }
++
++                for (; p < rowLength; p++)
++                {
++                    int pick = PaethPick(Unsafe.Add(ref row, p - 3), Unsafe.Add(ref last, p), Unsafe.Add(ref last, p - 3));
++                    Unsafe.Add(ref row, p) = (byte)(Unsafe.Add(ref row, p) + pick);
++                }
++
++                return;
++            }
++
++            int i = 0;
++            int bpp = bytesPerPixel;
++            for (; i < bpp && i < rowLength; i++)
++            {
++                Unsafe.Add(ref row, i) = (byte)(Unsafe.Add(ref row, i) + Unsafe.Add(ref last, i));
++            }
++
++            for (; i < rowLength; i++)
++            {
++                int pick = PaethPick(Unsafe.Add(ref row, i - bpp), Unsafe.Add(ref last, i), Unsafe.Add(ref last, i - bpp));
++                Unsafe.Add(ref row, i) = (byte)(Unsafe.Add(ref row, i) + pick);
++            }
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static int PaethPick(int left, int up, int ul)
++        {
++            int value = left + up - ul;
++            int pa = AbsDiff(value, left);
++            int pb = AbsDiff(value, up);
++            int pc = AbsDiff(value, ul);
++            // -1 mask when the comparison holds, so ties prefer left, then up, matching the spec.
++            int useLeft = ((pa - pb - 1) & (pa - pc - 1)) >> 31;
++            int useUp = ((pb - pc - 1) >> 31) & ~useLeft;
++            return (left & useLeft) | (up & useUp) | (ul & ~(useLeft | useUp));
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static int AbsDiff(int value, int other)
++        {
++            int d = value - other;
++            int mask = d >> 31;
++            return (d ^ mask) - mask;
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void ThrowTruncated(int codeBits)
++        {
++            throw new InvalidOperationException("Reached the end of the bit stream while trying to read " + codeBits + " bits.");
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static void ThrowInvalid()
++        {
++            throw new InvalidOperationException("Invalid LZW stream.");
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static byte[] Grow(byte[] buffer, int length, int needed)
++        {
++            long min = (long)length + needed;
++            int cap = buffer.Length;
++            do
++            {
++                cap = cap < int.MaxValue / 2 ? cap * 2 : int.MaxValue;
++            }
++            while (cap < min && cap != int.MaxValue);
++
++            if (cap < min)
++            {
++                throw new InvalidOperationException("LZW decoded output is too large.");
++            }
++
++            var next = Alloc(cap);
++            buffer.AsSpan(0, length).CopyTo(next);
++            return next;
++        }
++
++        private static byte[] Alloc(int size)
++        {
++#if NET5_0_OR_GREATER
++            return GC.AllocateUninitializedArray<byte>(size);
++#else
++            return new byte[size];
++#endif
+         }
+     }
+-}
+\ No newline at end of file
++}

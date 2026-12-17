@@ -1,0 +1,148 @@
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..2de22f1 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -42,6 +42,7 @@ import (
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
++	"unsafe"
+ 
+ 	"github.com/antithesishq/antithesis-sdk-go/assert"
+ 	"github.com/klauspost/compress/s2"
+@@ -277,6 +278,61 @@ type msgBlock struct {
+ 
+ 	// Used to mock write failures.
+ 	mockWriteErr bool
++
++	// Hints for multi-filtered lookups, keyed by sublist. See firstMatchingMulti.
++	fmm  [fmmHints]fmmHint
++	fmmi uint32
++}
++
++// fmmHint records how far ahead of the sequence we were asked to start from we found the
++// matching message the last time we were called with a given sublist. It is only ever used
++// to decide how far a linear walk is worth attempting, never to decide what is returned.
++type fmmHint struct {
++	key uintptr
++	gap uint64
++}
++
++const (
++	// How many sublists we remember walk hints for, per block.
++	fmmHints = 4
++	// How far we walk for a sublist we have no hint for yet.
++	fmmWalkUnknown = 16
++	// Bounds on how far we walk for a sublist we have a hint for.
++	fmmWalkMin = 12
++	fmmWalkMax = 256
++	// If we had to look further than this last time then intersecting with our per-subject
++	// state is cheaper than walking, so don't bother.
++	fmmGapMax = 64
++)
++
++// How far to attempt a linear walk for this sublist before falling back to intersecting with
++// our per-subject state. Zero means go straight to the intersection.
++// Lock should be held.
++func (mb *msgBlock) multiWalkLimit(sl *gsl.SimpleSublist) uint64 {
++	key := uintptr(unsafe.Pointer(sl))
++	for i := range mb.fmm {
++		if h := &mb.fmm[i]; h.key == key {
++			if h.gap > fmmGapMax {
++				return 0
++			}
++			return min(h.gap*4+fmmWalkMin, fmmWalkMax)
++		}
++	}
++	return fmmWalkUnknown
++}
++
++// Record how far ahead of the start sequence we found a matching message for this sublist.
++// Lock should be held.
++func (mb *msgBlock) setMultiWalkGap(sl *gsl.SimpleSublist, gap uint64) {
++	key := uintptr(unsafe.Pointer(sl))
++	for i := range mb.fmm {
++		if h := &mb.fmm[i]; h.key == key {
++			h.gap = gap
++			return
++		}
++	}
++	mb.fmm[mb.fmmi%uint32(len(mb.fmm))] = fmmHint{key: key, gap: gap}
++	mb.fmmi++
+ }
+ 
+ // Write through caching layer that is also used on loading messages.
+@@ -3044,6 +3100,49 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 		start = seq
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
++	// Keep track of where we were asked to start, for our walk hint below.
++	ostart := start
++
++	// Intersecting the sublist with our per-subject state costs roughly the number of subjects
++	// in this block that the filters select, whereas walking the messages costs roughly the
++	// distance to the next message that the filters select. Whenever the filters select a
++	// reasonable proportion of the block the walk is far cheaper, so if we already have the
++	// messages cached then try a short bounded walk first, using how far we had to walk the
++	// last time we were called with this sublist as a guide for how far to look.
++	if limit := mb.multiWalkLimit(sl); limit > 0 && mb.cacheAlreadyLoaded() {
++		if sm == nil {
++			sm = new(StoreMsg)
++		}
++		end := min(lseq, start+limit-1)
++		for seq := start; seq <= end; seq++ {
++			if mb.dmap.Exists(seq) {
++				// Optimisation to avoid calling cacheLookup which hits time.Now().
++				// Instead we will update it only once in a defer.
++				updateLLTS = true
++				continue
++			}
++			llseq := mb.llseq
++			fsm, err := mb.cacheLookup(seq, sm)
++			if err != nil {
++				continue
++			}
++			updateLLTS = false // cacheLookup already updated it.
++			if sl.HasInterest(fsm.subj) {
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++				mb.setMultiWalkGap(sl, seq-start)
++				return fsm, expireOk, nil
++			}
++			// If we are here we did not match, so put the llseq back.
++			mb.llseq = llseq
++		}
++		// Nothing matched within the walk. If we covered the whole block then we are done,
++		// otherwise resume from where we left off using the per-subject state below.
++		if end >= lseq {
++			mb.setMultiWalkGap(sl, lseq-start+1)
++			return nil, didLoad, ErrStoreMsgNotFound
++		}
++		start = end + 1
++	}
+ 
+ 	// If the FSS state has fewer entries than sequences in the linear scan,
+ 	// then use intersection instead as likely going to be cheaper. This will
+@@ -3116,6 +3215,7 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 			return nil, false, ierr
+ 		}
+ 		if hseq < uint64(math.MaxUint64) && sm != nil {
++			mb.setMultiWalkGap(sl, hseq-ostart)
+ 			return sm, didLoad && start == lseq, nil
+ 		}
+ 	} else {
+@@ -3145,12 +3245,15 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+ 			updateLLTS = false // cacheLookup already updated it.
+ 			if sl.HasInterest(fsm.subj) {
++				mb.setMultiWalkGap(sl, seq-ostart)
+ 				return fsm, expireOk, nil
+ 			}
+ 			// If we are here we did not match, so put the llseq back.
+ 			mb.llseq = llseq
+ 		}
+ 	}
++	// Nothing in this block matched, so the filters are sparse here.
++	mb.setMultiWalkGap(sl, lseq-ostart+1)
+ 
+ 	return nil, didLoad, ErrStoreMsgNotFound
+ }

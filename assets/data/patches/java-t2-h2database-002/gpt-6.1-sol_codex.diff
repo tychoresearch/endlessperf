@@ -1,0 +1,477 @@
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..70558a3 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,9 +897,9 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                if (f != top && f.getIndex() instanceof QueryExpressionIndex) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+-                    if (idx != null && idx.getQuery() != null) {
++                    if (idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+                     }
+                 }
+diff --git a/h2/src/main/org/h2/command/query/SelectGroups.java b/h2/src/main/org/h2/command/query/SelectGroups.java
+index 61b3cb3..4a77fa8 100644
+--- a/h2/src/main/org/h2/command/query/SelectGroups.java
++++ b/h2/src/main/org/h2/command/query/SelectGroups.java
+@@ -48,6 +48,8 @@ private static final class Grouped extends SelectGroups {
+ 
+         private final int[] groupIndex;
+ 
++        private final Value[] keyValues;
++
+         /**
+          * Map of group-by key to group-by expression data e.g. AggregateData
+          */
+@@ -67,6 +69,7 @@ private static final class Grouped extends SelectGroups {
+         Grouped(SessionLocal session, ArrayList<Expression> expressions, int[] groupIndex) {
+             super(session, expressions);
+             this.groupIndex = groupIndex;
++            keyValues = groupIndex != null ? new Value[groupIndex.length] : null;
+         }
+ 
+         @Override
+@@ -74,22 +77,39 @@ public void reset() {
+             super.reset();
+             groupByData = new TreeMap<>(session);
+             currentGroupsKey = null;
++            if (keyValues != null) {
++                Arrays.fill(keyValues, null);
++            }
+             cursor = null;
+         }
+ 
+         @Override
+         public void nextSource() {
+             if (groupIndex == null) {
++                if (currentGroupByExprData != null) {
++                    currentGroupRowId++;
++                    return;
++                }
+                 currentGroupsKey = ValueRow.EMPTY;
+             } else {
+-                Value[] keyValues = new Value[groupIndex.length];
++                Value[] previous = currentGroupsKey != null ? currentGroupsKey.getList() : null;
++                boolean same = previous != null && currentGroupByExprData != null;
+                 // update group
+                 for (int i = 0; i < groupIndex.length; i++) {
+                     int idx = groupIndex[i];
+                     Expression expr = expressions.get(idx);
+                     keyValues[i] = expr.getValue(session);
++                    if (same && !session.areEqual(previous[i], keyValues[i])) {
++                        same = false;
++                    }
++                }
++                // Consecutive rows often belong to the same group. Reuse its
++                // data without allocating a key or searching the group tree.
++                if (same) {
++                    currentGroupRowId++;
++                    return;
+                 }
+-                currentGroupsKey = ValueRow.get(keyValues);
++                currentGroupsKey = ValueRow.get(keyValues.clone());
+             }
+             Object[] values = groupByData.get(currentGroupsKey);
+             if (values == null) {
+diff --git a/h2/src/main/org/h2/index/IndexCursor.java b/h2/src/main/org/h2/index/IndexCursor.java
+index ff1a516..f24add6 100644
+--- a/h2/src/main/org/h2/index/IndexCursor.java
++++ b/h2/src/main/org/h2/index/IndexCursor.java
+@@ -41,6 +41,7 @@ public class IndexCursor implements Cursor {
+ 
+     private SearchRow start, end, intersects;
+     private Cursor cursor;
++    private RegularQueryExpressionIndex.Lookup queryLookup;
+     /**
+      * Contains a {@link Column} or {@code Column[]} depending on the condition type.
+      * @see IndexCondition#isCompoundColumns()
+@@ -64,6 +65,8 @@ public boolean isReverse() {
+ 
+     public void setIndex(Index index, boolean reverse) {
+         this.index = index;
++        queryLookup = index instanceof RegularQueryExpressionIndex
++                ? ((RegularQueryExpressionIndex) index).createLookup() : null;
+         this.reverse = reverse;
+         this.table = index.getTable();
+         Column[] columns = table.getColumns();
+@@ -79,6 +82,17 @@ public void setIndex(Index index, boolean reverse) {
+         }
+     }
+ 
++    /**
++     * Reset execution state, keeping it across repeated probes within a join.
++     *
++     * @param allowLookup whether a temporary query lookup may be used
++     */
++    public void startQuery(boolean allowLookup) {
++        if (queryLookup != null) {
++            queryLookup.reset(allowLookup);
++        }
++    }
++
+     /**
+      * Prepare this index cursor to make a lookup in index.
+      *
+@@ -213,7 +227,10 @@ public void find(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+             if (intersects != null && index instanceof SpatialIndex) {
+                 cursor = ((SpatialIndex) index).findByGeometry(session, first, last, reverse, intersects);
+             } else if (index != null) {
+-                cursor = index.find(session, first, last, reverse);
++                cursor = queryLookup != null && intersects == null ? queryLookup.find(session, first, last) : null;
++                if (cursor == null) {
++                    cursor = index.find(session, first, last, reverse);
++                }
+             }
+         }
+     }
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..82f9303 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -6,21 +6,35 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.TreeMap;
+ 
++import org.h2.api.ErrorCode;
++import org.h2.command.Command;
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
++import org.h2.engine.DbObject;
++import org.h2.engine.IsolationLevel;
+ import org.h2.engine.SessionLocal;
++import org.h2.expression.ExpressionVisitor;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.message.DbException;
++import org.h2.result.ResultInterface;
++import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.QueryExpressionTable;
++import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
++import org.h2.value.DataType;
+ import org.h2.value.Value;
++import org.h2.value.ValueNull;
++import org.h2.value.ValueRow;
+ 
+ /**
+  * A regular query expression index.
+@@ -29,6 +43,11 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+ 
+     private final int[] indexMasks;
+ 
++    private final int[] equalityColumns;
++
++    private Query lookupQuery;
++    private boolean lookupQueryChecked;
++
+     /**
+      * The time in nanoseconds when this index (and its cost) was calculated.
+      */
+@@ -52,6 +71,7 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+             ArrayList<Parameter> originalParameters, SessionLocal session, int[] masks) {
+         super(table, querySQL, originalParameters);
+         indexMasks = masks;
++        equalityColumns = getEqualityColumns(masks);
+         Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
+         if (masks != null && q.allowGlobalConditions()) {
+             q = addConditions(table, querySQL, originalParameters, session, masks, q);
+@@ -61,6 +81,36 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         evaluatedAt = table.getTopQuery() == null ? System.nanoTime() : 0L;
+     }
+ 
++    private static int[] getEqualityColumns(int[] masks) {
++        if (masks == null) {
++            return null;
++        }
++        IntArray columns = new IntArray();
++        for (int i = 0; i < masks.length; i++) {
++            int mask = masks[i];
++            if ((mask & ~(IndexCondition.EQUALITY | IndexCondition.START | IndexCondition.END)) != 0) {
++                return null;
++            }
++            if ((mask & IndexCondition.EQUALITY) != 0) {
++                columns.add(i);
++            }
++        }
++        if (columns.size() == 0) {
++            return null;
++        }
++        int[] result = new int[columns.size()];
++        columns.toArray(result);
++        return result;
++    }
++
++    /**
++     * Create execution state for one table filter. View indexes can be shared
++     * by different statements and by multiple references to the same view.
++     */
++    Lookup createLookup() {
++        return equalityColumns != null ? new Lookup() : null;
++    }
++
+     private Query addConditions(QueryExpressionTable table, String querySQL, ArrayList<Parameter> originalParameters,
+             SessionLocal session, int[] masks, Query q) {
+         int firstIndexParam = table.getParameterOffset(originalParameters);
+@@ -209,6 +259,229 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         return new QueryExpressionCursor(this, query.query(0), first, last);
+     }
+ 
++    private Value getLookupKey(SearchRow row) {
++        if (equalityColumns.length == 1) {
++            return row.getValue(equalityColumns[0]);
++        }
++        Value[] values = new Value[equalityColumns.length];
++        for (int i = 0; i < values.length; i++) {
++            Value v = row.getValue(equalityColumns[i]);
++            if (v == null) {
++                return null;
++            }
++            values[i] = v;
++        }
++        return ValueRow.get(values);
++    }
++
++    final class Lookup {
++
++        private boolean lookupAttempted;
++        private Value previousKey;
++        private ArrayList<Row> previousRows;
++        private TreeMap<Value, ArrayList<Row>> lookup;
++        private Command lookupCommand;
++        private long lookupStatementId;
++
++        void reset(boolean allowed) {
++            lookup = null;
++            previousKey = null;
++            previousRows = null;
++            lookupCommand = null;
++            lookupAttempted = !allowed;
++        }
++
++        Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
++            if (lookup != null && (lookupCommand != session.getCurrentCommand()
++                    || lookupStatementId != session.getStatementModificationDataId())) {
++                // Another statement can execute while a lazy result is open.
++                // Its statement snapshot must not be served by this lookup.
++                reset(false);
++            }
++            if (first == null || lookupAttempted && lookup == null) {
++                return null;
++            }
++            Value key = getLookupKey(first);
++            if (key == null) {
++                return null;
++            }
++            if (lookup == null && !lookupAttempted) {
++                // Repeated probes of the same key are already handled by Query's
++                // result reuse. Only build an index when different keys are probed.
++                if (previousKey == null || session.compare(previousKey, key) == 0) {
++                    previousKey = key;
++                    return null;
++                }
++                lookupAttempted = true;
++                try {
++                    if (!createLookup(session)) {
++                        return null;
++                    }
++                } catch (DbException e) {
++                    if (e.getErrorCode() == ErrorCode.STATEMENT_WAS_CANCELED
++                            || e.getErrorCode() == ErrorCode.OUT_OF_MEMORY) {
++                        throw e;
++                    }
++                    // Speculative full evaluation can encounter an error in
++                    // a row that predicate pushdown would exclude. Use the
++                    // original query to evaluate only the requested rows.
++                    return null;
++                }
++            }
++            if (lookup == null) {
++                return null;
++            }
++            ArrayList<Row> rows;
++            if (previousKey != null && session.compare(previousKey, key) == 0) {
++                rows = previousRows;
++            } else {
++                previousKey = key;
++                previousRows = rows = lookup.get(key);
++            }
++            return rows == null ? SingleRowCursor.EMPTY : new LookupCursor(session, rows, first, last);
++        }
++
++        private boolean createLookup(SessionLocal session) {
++            if (!session.getDatabase().getOptimizeReuseResults()
++                    || session.getTransaction().getIsolationLevel() == IsolationLevel.READ_UNCOMMITTED
++                    || session.getCurrentCommand() == null || !session.getCurrentCommand().isReadOnly()
++                    || table.getTopQuery() != null && table.getTopQuery().getForUpdate() != null) {
++                return false;
++            }
++            if (!lookupQueryChecked) {
++                lookupQueryChecked = true;
++                Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
++                q.preparePlan();
++                // Keep predicate pushdown when it provides an efficient access
++                // path. Materialization is useful for repeated scans instead.
++                if (!q.allowGlobalConditions() || query.getCost() < q.getCost() * 0.5
++                        || !q.isReadOnly() || !q.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)) {
++                    return false;
++                }
++                for (Column column : table.getColumns()) {
++                    if (!DataType.isIndexable(column.getType())) {
++                        return false;
++                    }
++                }
++                HashSet<DbObject> dependencies = new HashSet<>();
++                q.collectDependencies(dependencies);
++                for (DbObject dependency : dependencies) {
++                    if (dependency instanceof Table && ((Table) dependency).hasSelectTrigger()) {
++                        return false;
++                    }
++                }
++                q.setNeverLazy(true);
++                q.disableCache();
++                lookupQuery = q;
++            }
++            if (lookupQuery == null) {
++                return false;
++            }
++            if (originalParameters != null) {
++                ArrayList<Parameter> parameters = lookupQuery.getParameters();
++                for (Parameter original : originalParameters) {
++                    if (original != null) {
++                        setParameter(parameters, original.getIndex(), original.getValue(session));
++                    }
++                }
++            }
++            if (!lookupQuery.isEverything(ExpressionVisitor.INDEPENDENT_VISITOR)
++                    || lookupQuery.getMaxDataModificationId() == Long.MAX_VALUE) {
++                return false;
++            }
++            int maxRows = session.getDatabase().getMaxMemoryRows();
++            if (maxRows <= 0) {
++                return false;
++            }
++            TreeMap<Value, ArrayList<Row>> map = new TreeMap<>(session);
++            try (ResultInterface result = lookupQuery.query((long) maxRows + 1)) {
++                if (result.getRowCount() > maxRows) {
++                    return false;
++                }
++                int count = 0;
++                while (result.next()) {
++                    if (++count > maxRows) {
++                        return false;
++                    }
++                    if ((count & 127) == 0) {
++                        session.checkCanceled();
++                    }
++                    Value[] resultValues = result.currentRow();
++                    Row row = table.getTemplateRow();
++                    for (int i = 0, length = row.getColumnCount(); i < length; i++) {
++                        row.setValue(i, i < resultValues.length ? resultValues[i] : ValueNull.INSTANCE);
++                    }
++                    map.computeIfAbsent(getLookupKey(row), k -> new ArrayList<>()).add(row);
++                }
++            }
++            lookup = map;
++            lookupCommand = session.getCurrentCommand();
++            lookupStatementId = session.getStatementModificationDataId();
++            return true;
++        }
++    }
++
++    private final class LookupCursor implements Cursor {
++
++        private final SessionLocal session;
++        private final ArrayList<Row> rows;
++        private final SearchRow first, last;
++        private int position;
++        private Row current;
++
++        LookupCursor(SessionLocal session, ArrayList<Row> rows, SearchRow first, SearchRow last) {
++            this.session = session;
++            this.rows = rows;
++            this.first = first;
++            this.last = last;
++        }
++
++        @Override
++        public Row get() {
++            return current;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return current;
++        }
++
++        @Override
++        public boolean next() {
++            while (position < rows.size()) {
++                Row row = rows.get(position++);
++                if (matches(row, first, IndexCondition.START) && matches(row, last, IndexCondition.END)) {
++                    current = row;
++                    return true;
++                }
++            }
++            current = null;
++            return false;
++        }
++
++        private boolean matches(Row row, SearchRow bound, int mask) {
++            if (bound != null) {
++                for (int i = 0; i < indexMasks.length; i++) {
++                    if ((indexMasks[i] & mask) != 0) {
++                        Value v = bound.getValue(i);
++                        if (v != null) {
++                            int c = session.compareWithNull(row.getValue(i), v, false);
++                            if (c == Integer.MIN_VALUE || (mask == IndexCondition.START ? c < 0 : c > 0)) {
++                                return false;
++                            }
++                        }
++                    }
++                }
++            }
++            return true;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getInternalError(toString());
++        }
++    }
++
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+         if (x >= paramList.size()) {
+             // the parameter may be optimized away as in
+diff --git a/h2/src/main/org/h2/table/TableFilter.java b/h2/src/main/org/h2/table/TableFilter.java
+index e8d52c0..dcab059 100644
+--- a/h2/src/main/org/h2/table/TableFilter.java
++++ b/h2/src/main/org/h2/table/TableFilter.java
+@@ -408,6 +408,7 @@ public void prepare() {
+     public void startQuery(SessionLocal s) {
+         this.session = s;
+         scanCount = 0;
++        cursor.startQuery(select != null && select.getForUpdate() == null);
+         if (nestedJoin != null) {
+             nestedJoin.startQuery(s);
+         }

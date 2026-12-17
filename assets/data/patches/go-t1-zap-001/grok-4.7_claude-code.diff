@@ -1,0 +1,1935 @@
+diff --git a/buffer/buffer.go b/buffer/buffer.go
+index 9e929cd..5d5a080 100644
+--- a/buffer/buffer.go
++++ b/buffer/buffer.go
+@@ -49,9 +49,48 @@ func (b *Buffer) AppendString(s string) {
+ 
+ // AppendInt appends an integer to the underlying buffer (assuming base 10).
+ func (b *Buffer) AppendInt(i int64) {
++	if i >= 0 && i < 1000000 {
++		b.appendPos(uint64(i))
++		return
++	}
++	if i > -1000000 && i < 0 {
++		b.bs = append(b.bs, '-')
++		b.appendPos(uint64(-i))
++		return
++	}
+ 	b.bs = strconv.AppendInt(b.bs, i, 10)
+ }
+ 
++// appendPos writes v in base 10 with no leading zeros. v must be < 1e6.
++func (b *Buffer) appendPos(v uint64) {
++	n := 1
++	switch {
++	case v >= 100000:
++		n = 6
++	case v >= 10000:
++		n = 5
++	case v >= 1000:
++		n = 4
++	case v >= 100:
++		n = 3
++	case v >= 10:
++		n = 2
++	}
++	dst := b.Reserve(n)
++	i := n
++	for i >= 2 {
++		i -= 2
++		q := v / 100
++		r := v - q*100
++		dst[i] = smalls[2*r]
++		dst[i+1] = smalls[2*r+1]
++		v = q
++	}
++	if i == 1 {
++		dst[0] = byte(v) + '0'
++	}
++}
++
+ // AppendTime appends the time formatted using the specified layout.
+ func (b *Buffer) AppendTime(t time.Time, layout string) {
+ 	b.bs = t.AppendFormat(b.bs, layout)
+@@ -71,6 +110,12 @@ func (b *Buffer) AppendBool(v bool) {
+ // AppendFloat appends a float to the underlying buffer. It doesn't quote NaN
+ // or +/- Inf.
+ func (b *Buffer) AppendFloat(f float64, bitSize int) {
++	if bitSize == 64 {
++		if out, ok := appendFtoa64(b.bs, f); ok {
++			b.bs = out
++			return
++		}
++	}
+ 	b.bs = strconv.AppendFloat(b.bs, f, 'f', -1, bitSize)
+ }
+ 
+@@ -89,6 +134,30 @@ func (b *Buffer) Bytes() []byte {
+ 	return b.bs
+ }
+ 
++// SetBytes replaces the underlying slice. The previous slice is discarded.
++// Callers typically pass the result of appending to Bytes.
++func (b *Buffer) SetBytes(bs []byte) {
++	b.bs = bs
++}
++
++// Reserve extends the buffer by n bytes and returns that tail. The caller
++// must overwrite every returned byte: when the buffer already has capacity
++// the tail is not cleared. n must be >= 0.
++func (b *Buffer) Reserve(n int) []byte {
++	l := len(b.bs)
++	if cap(b.bs)-l < n {
++		b.bs = append(b.bs, make([]byte, n)...)
++		return b.bs[l:]
++	}
++	b.bs = b.bs[:l+n]
++	return b.bs[l:]
++}
++
++// Truncate shrinks the buffer to n bytes. n must be between 0 and Len.
++func (b *Buffer) Truncate(n int) {
++	b.bs = b.bs[:n]
++}
++
+ // String returns a string copy of the underlying byte slice.
+ func (b *Buffer) String() string {
+ 	return string(b.bs)
+diff --git a/buffer/ftoa.go b/buffer/ftoa.go
+new file mode 100644
+index 0000000..078a2ee
+--- /dev/null
++++ b/buffer/ftoa.go
+@@ -0,0 +1,475 @@
++package buffer
++
++import (
++	"math"
++	"math/bits"
++)
++
++// Two-digit decimal table, same layout strconv uses for digit emission.
++const smalls = "00010203040506070809" +
++	"10111213141516171819" +
++	"20212223242526272829" +
++	"30313233343536373839" +
++	"40414243444546474849" +
++	"50515253545556575859" +
++	"60616263646566676869" +
++	"70717273747576777879" +
++	"80818283848586878889" +
++	"90919293949596979899"
++
++// dec holds the significant digits of a formatted float. d[0:nd] are digits,
++// dp is the number of digits to the left of the decimal point.
++type dec struct {
++	d  []byte
++	nd int
++	dp int
++}
++
++func mulByLog2Log10(x int) int { return (x * 78913) >> 18 }
++func mulByLog10Log2(x int) int { return (x * 108853) >> 15 }
++
++// pow1 is the high 64 bits of the 128-bit power-of-ten used by Ryu for a
++// handful of exponents whose low limb is zero (so the multiply collapses).
++func pow1(q int) (uint64, bool) {
++	switch q {
++	case 4:
++		return 0x9C40000000000000, true
++	case 5:
++		return 0xC350000000000000, true
++	case 6:
++		return 0xF424000000000000, true
++	case 7:
++		return 0x9896800000000000, true
++	case 8:
++		return 0xBEBC200000000000, true
++	case 9:
++		return 0xEE6B280000000000, true
++	case 10:
++		return 0x9502F90000000000, true
++	case 11:
++		return 0xBA43B74000000000, true
++	default:
++		return 0, false
++	}
++}
++
++func mult128(m uint64, e2, q int) (uint64, int, bool) {
++	p, _ := pow1(q)
++	e2 += mulByLog10Log2(q) - 127 + 119
++	h1, h0 := bits.Mul64(m, p)
++	return h1<<9 | h0>>55, e2, h0<<9 == 0
++}
++
++func ryuDigits32(d *dec, lower, central, upper uint32, c0, cup bool, endindex int) {
++	if upper == 0 {
++		d.dp = endindex + 1
++		return
++	}
++	trimmed := 0
++	cNextDigit := 0
++	for upper > 0 {
++		l := (lower + 9) / 10
++		c, cdigit := central/10, central%10
++		u := upper / 10
++		if l > u {
++			break
++		}
++		if l == c+1 && c < u {
++			c++
++			cdigit = 0
++			cup = false
++		}
++		trimmed++
++		c0 = c0 && cNextDigit == 0
++		cNextDigit = int(cdigit)
++		lower, central, upper = l, c, u
++	}
++	if trimmed > 0 {
++		cup = cNextDigit > 5 ||
++			(cNextDigit == 5 && !c0) ||
++			(cNextDigit == 5 && c0 && central&1 == 1)
++	}
++	if central < upper && cup {
++		central++
++	}
++	endindex -= trimmed
++	v := central
++	n := endindex
++	for n > d.nd {
++		v1, v2 := v/100, v%100
++		d.d[n] = smalls[2*v2+1]
++		d.d[n-1] = smalls[2*v2]
++		n -= 2
++		v = v1
++	}
++	if n == d.nd {
++		d.d[n] = byte(v + '0')
++	}
++	d.nd = endindex + 1
++	d.dp = d.nd + trimmed
++}
++
++func ryuDigits(d *dec, lower, central, upper uint64, c0, cup bool) {
++	lhi, llo := uint32(lower/1e9), uint32(lower%1e9)
++	chi, clo := uint32(central/1e9), uint32(central%1e9)
++	uhi, ulo := uint32(upper/1e9), uint32(upper%1e9)
++	if uhi == 0 {
++		ryuDigits32(d, llo, clo, ulo, c0, cup, 8)
++	} else if lhi < uhi {
++		if llo != 0 {
++			lhi++
++		}
++		c0 = c0 && clo == 0
++		cup = (clo > 5e8) || (clo == 5e8 && cup)
++		ryuDigits32(d, lhi, chi, uhi, c0, cup, 8)
++		d.dp += 9
++	} else {
++		d.nd = 0
++		n := uint(9)
++		for v := chi; v > 0; {
++			v1, v2 := v/10, v%10
++			v = v1
++			n--
++			d.d[n] = byte(v2 + '0')
++		}
++		d.d = d.d[n:]
++		d.nd = int(9 - n)
++		ryuDigits32(d, llo, clo, ulo, c0, cup, d.nd+8)
++	}
++	for d.nd > 0 && d.d[d.nd-1] == '0' {
++		d.nd--
++	}
++	for d.nd > 0 && d.d[0] == '0' {
++		d.nd--
++		d.dp--
++		d.d = d.d[1:]
++	}
++}
++
++// fmtF appends the 'f' form of d. It returns false, leaving dst untouched,
++// when the result would not fit in the stack scratch.
++func fmtF(dst []byte, neg bool, d dec, prec int) ([]byte, bool) {
++	size := d.dp
++	if size < 1 {
++		size = 1
++	}
++	if neg {
++		size++
++	}
++	if prec > 0 {
++		size += 1 + prec
++	}
++	if size > 32 || size < 0 {
++		return dst, false
++	}
++	var tmp [32]byte
++	n := 0
++	if neg {
++		tmp[0] = '-'
++		n = 1
++	}
++	if d.dp > 0 {
++		m := d.nd
++		if d.dp < m {
++			m = d.dp
++		}
++		copy(tmp[n:], d.d[:m])
++		n += m
++		for ; m < d.dp; m++ {
++			tmp[n] = '0'
++			n++
++		}
++	} else {
++		tmp[n] = '0'
++		n++
++	}
++	if prec > 0 {
++		tmp[n] = '.'
++		n++
++		for i := 0; i < prec; i++ {
++			ch := byte('0')
++			j := d.dp + i
++			if 0 <= j && j < d.nd {
++				ch = d.d[j]
++			}
++			tmp[n] = ch
++			n++
++		}
++	}
++	return append(dst, tmp[:n]...), true
++}
++
++// pow10u is 10^i for i in 0..9.
++var pow10u = [10]uint32{1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000}
++
++// appendFtoa64 appends the shortest 'f' form of f, matching
++// strconv.AppendFloat(dst, f, 'f', -1, 64). ok is false for values this
++// routine does not handle (NaN, Inf, subnormals, and uncommon binades);
++// dst is unchanged in that case.
++func appendFtoa64(dst []byte, f float64) ([]byte, bool) {
++	b := math.Float64bits(f)
++	neg := b>>63 != 0
++	exp := int(b>>52) & 0x7ff
++	// Binade [2^30, 2^31): the common range for Unix-epoch seconds
++	// (about years 2004–2038). q and the residual shift are constant there.
++	if exp == 1023+30 {
++		mant := b & (1<<52 - 1)
++		if mant != 0 {
++			if out, ok := appendFtoaExp30(dst, neg, mant|(1<<52)); ok {
++				return out, true
++			}
++		}
++	}
++	if exp == 0 || exp == 0x7ff {
++		return dst, false
++	}
++	mant := b&(1<<52-1) | 1<<52
++	e := exp - 1023 - 52
++
++	var buf [32]byte
++	d := dec{d: buf[:]}
++
++	// Exact integer: previous and next integers are not admissible.
++	if e <= 0 && -e < 64 && bits.TrailingZeros64(mant) >= -e {
++		mant >>= uint(-e)
++		if mant >= 1000000000000000000 {
++			return dst, false
++		}
++		ryuDigits(&d, mant, mant, mant, true, false)
++		prec := d.nd - d.dp
++		if prec < 0 {
++			prec = 0
++		}
++		return fmtF(dst, neg, d, prec)
++	}
++
++	var lower, central, upper uint64
++	var e2 int
++	if mant != 1<<52 {
++		lower, central, upper = 2*mant-1, 2*mant, 2*mant+1
++		e2 = e - 1
++	} else {
++		lower, central, upper = 4*mant-1, 4*mant, 4*mant+2
++		e2 = e - 2
++	}
++	q := mulByLog2Log10(-e2) + 1
++	if _, ok := pow1(q); !ok {
++		return dst, false
++	}
++	dl, _, dl0 := mult128(lower, e2, q)
++	dc, _, dc0 := mult128(central, e2, q)
++	du, e2, du0 := mult128(upper, e2, q)
++	if e2 >= 0 {
++		return dst, false
++	}
++	extra := uint(-e2)
++	if extra == 0 || extra >= 64 {
++		return dst, false
++	}
++	extraMask := uint64(1)<<extra - 1
++	dl, fracl := dl>>extra, dl&extraMask
++	dc, fracc := dc>>extra, dc&extraMask
++	du, fracu := du>>extra, du&extraMask
++	uok := !du0 || fracu > 0
++	if du0 && fracu == 0 {
++		uok = mant&1 == 0
++	}
++	if !uok {
++		du--
++	}
++	var cup bool
++	if dc0 {
++		cup = fracc > 1<<(extra-1) || (fracc == 1<<(extra-1) && dc&1 == 1)
++	} else {
++		cup = fracc>>(extra-1) == 1
++	}
++	lok := dl0 && fracl == 0 && (mant&1 == 0)
++	if !lok {
++		dl++
++	}
++	c0 := dc0 && fracc == 0
++	if du >= 1000000000000000000 {
++		return dst, false
++	}
++	ryuDigits(&d, dl, dc, du, c0, cup)
++	d.dp -= q
++	prec := d.nd - d.dp
++	if prec < 0 {
++		prec = 0
++	}
++	return fmtF(dst, neg, d, prec)
++}
++
++// mulQ7 multiplies m by the q=7 power-of-ten (low limb zero) and keeps the
++// top bits the same way mult128 does. The bool is true when the product is exact.
++func mulQ7(m uint64) (uint64, bool) {
++	h1, h0 := bits.Mul64(m, 0x9896800000000000)
++	return h1<<9 | h0>>55, h0<<9 == 0
++}
++
++// appendFtoaExp30 formats a normal float in the [2^30, 2^31) binade.
++// mant includes the implicit 1 and is not a pure power of two.
++// Returns false, with dst unchanged, when the digit pattern is easier to
++// leave to the general Ryu path.
++func appendFtoaExp30(dst []byte, neg bool, mant uint64) ([]byte, bool) {
++	lower, central, upper := 2*mant-1, 2*mant, 2*mant+1
++	dl, dl0 := mulQ7(lower)
++	dc, dc0 := mulQ7(central)
++	du, du0 := mulQ7(upper)
++
++	// Residual exponent after the q=7 multiply is -8 for this whole binade.
++	const extra = 8
++	const extraMask = uint64(1<<extra - 1)
++	fracl := dl & extraMask
++	fracc := dc & extraMask
++	fracu := du & extraMask
++	dl >>= extra
++	dc >>= extra
++	du >>= extra
++
++	uok := !du0 || fracu > 0
++	if du0 && fracu == 0 {
++		uok = mant&1 == 0
++	}
++	if !uok {
++		du--
++	}
++	var cup bool
++	if dc0 {
++		cup = fracc > 1<<(extra-1) || (fracc == 1<<(extra-1) && dc&1 == 1)
++	} else {
++		cup = fracc>>(extra-1) == 1
++	}
++	lok := dl0 && fracl == 0 && (mant&1 == 0)
++	if !lok {
++		dl++
++	}
++	c0 := dc0 && fracc == 0
++	if du >= 1000000000000000000 || dl > du {
++		return dst, false
++	}
++
++	const e9 = 1000000000
++	lhi, llo := uint32(dl/e9), uint32(dl%e9)
++	chi, clo := uint32(dc/e9), uint32(dc%e9)
++	uhi, ulo := uint32(du/e9), uint32(du%e9)
++	// 8-digit high half, interval stays inside one 1e9 bucket.
++	if uhi == 0 || lhi != uhi || chi < 10000000 || chi > 99999999 {
++		return dst, false
++	}
++
++	var digs [24]byte
++	writeFixed(digs[:8], chi)
++	nd := 8
++	if ulo != 0 {
++		central32, lowDigits, ok := trimLow32(llo, clo, ulo, c0, cup)
++		if !ok {
++			return dst, false
++		}
++		if lowDigits > 0 {
++			writeFixed(digs[8:8+lowDigits], central32)
++			nd = 8 + lowDigits
++		}
++	}
++	return finishExp30(dst, neg, digs[:], nd)
++}
++
++// trimLow32 is ryuDigits32 on the low 9 digits. lowDigits is how many of
++// those digits remain (zero-padded). ok is false if rounding would spill
++// into the high half; the caller falls back.
++func trimLow32(lower, central, upper uint32, c0, cup bool) (uint32, int, bool) {
++	trimmed := 0
++	cNext := 0
++	for upper > 0 {
++		l := (lower + 9) / 10
++		c, cdigit := central/10, central%10
++		u := upper / 10
++		if l > u {
++			break
++		}
++		if l == c+1 && c < u {
++			c++
++			cdigit = 0
++			cup = false
++		}
++		trimmed++
++		c0 = c0 && cNext == 0
++		cNext = int(cdigit)
++		lower, central, upper = l, c, u
++	}
++	if trimmed > 0 {
++		cup = cNext > 5 ||
++			(cNext == 5 && !c0) ||
++			(cNext == 5 && c0 && central&1 == 1)
++	}
++	if central < upper && cup {
++		central++
++	}
++	lowDigits := 9 - trimmed
++	if lowDigits < 0 || (lowDigits < 10 && central >= pow10u[lowDigits]) {
++		return 0, 0, false
++	}
++	return central, lowDigits, true
++}
++
++// writeFixed writes v as exactly len(dst) decimal digits, zero-padded.
++func writeFixed(dst []byte, v uint32) {
++	i := len(dst)
++	for i >= 2 {
++		i -= 2
++		v2 := v % 100
++		v /= 100
++		dst[i] = smalls[2*v2]
++		dst[i+1] = smalls[2*v2+1]
++	}
++	if i == 1 {
++		dst[0] = byte(v%10) + '0'
++	}
++}
++
++// finishExp30 places a decimal point after 10 digits. Fractional trailing
++// zeros are dropped; integer trailing zeros stay, matching strconv's 'f' form.
++func finishExp30(dst []byte, neg bool, digs []byte, nd int) ([]byte, bool) {
++	for nd > 10 && digs[nd-1] == '0' {
++		nd--
++	}
++	n := 10
++	if nd > 10 {
++		n += 1 + (nd - 10)
++	}
++	if neg {
++		n++
++	}
++	if n > 24 || nd > len(digs) {
++		return dst, false
++	}
++	old := len(dst)
++	if cap(dst)-old < n {
++		dst = append(dst, make([]byte, n)...)
++	} else {
++		dst = dst[:old+n]
++	}
++	out := dst[old:]
++	p := 0
++	if neg {
++		out[0] = '-'
++		p = 1
++	}
++	if nd >= 10 {
++		copy(out[p:], digs[:10])
++		p += 10
++		if nd > 10 {
++			out[p] = '.'
++			p++
++			copy(out[p:], digs[10:nd])
++		}
++	} else {
++		copy(out[p:], digs[:nd])
++		p += nd
++		for i := nd; i < 10; i++ {
++			out[p] = '0'
++			p++
++		}
++	}
++	return dst, true
++}
+diff --git a/logger.go b/logger.go
+index e9b49cc..4fedb96 100644
+--- a/logger.go
++++ b/logger.go
+@@ -212,6 +212,9 @@ func (log *Logger) Log(lvl zapcore.Level, msg string, fields ...Field) {
+ // Debug logs a message at DebugLevel. The message includes any fields passed
+ // at the log site, as well as any fields accumulated on the logger.
+ func (log *Logger) Debug(msg string, fields ...Field) {
++	if log.writeDirect(DebugLevel, msg, fields) {
++		return
++	}
+ 	if ce := log.check(DebugLevel, msg); ce != nil {
+ 		ce.Write(fields...)
+ 	}
+@@ -220,6 +223,9 @@ func (log *Logger) Debug(msg string, fields ...Field) {
+ // Info logs a message at InfoLevel. The message includes any fields passed
+ // at the log site, as well as any fields accumulated on the logger.
+ func (log *Logger) Info(msg string, fields ...Field) {
++	if log.writeDirect(InfoLevel, msg, fields) {
++		return
++	}
+ 	if ce := log.check(InfoLevel, msg); ce != nil {
+ 		ce.Write(fields...)
+ 	}
+@@ -228,6 +234,9 @@ func (log *Logger) Info(msg string, fields ...Field) {
+ // Warn logs a message at WarnLevel. The message includes any fields passed
+ // at the log site, as well as any fields accumulated on the logger.
+ func (log *Logger) Warn(msg string, fields ...Field) {
++	if log.writeDirect(WarnLevel, msg, fields) {
++		return
++	}
+ 	if ce := log.check(WarnLevel, msg); ce != nil {
+ 		ce.Write(fields...)
+ 	}
+@@ -236,11 +245,24 @@ func (log *Logger) Warn(msg string, fields ...Field) {
+ // Error logs a message at ErrorLevel. The message includes any fields passed
+ // at the log site, as well as any fields accumulated on the logger.
+ func (log *Logger) Error(msg string, fields ...Field) {
++	if log.writeDirect(ErrorLevel, msg, fields) {
++		return
++	}
+ 	if ce := log.check(ErrorLevel, msg); ce != nil {
+ 		ce.Write(fields...)
+ 	}
+ }
+ 
++// writeDirect logs without a CheckedEntry when the core is a plain JSON or
++// console ioCore and the caller/stack don't need to be captured. Terminal
++// levels must not use it: those hooks live in check.
++func (log *Logger) writeDirect(lvl zapcore.Level, msg string, fields []zapcore.Field) bool {
++	if log.addCaller || log.addStack.Enabled(lvl) {
++		return false
++	}
++	return zapcore.TryDirectWrite(log.core, lvl, log.name, msg, log.clock, fields, log.errorOutput)
++}
++
+ // DPanic logs a message at DPanicLevel. The message includes any fields
+ // passed at the log site, as well as any fields accumulated on the logger.
+ //
+diff --git a/zapcore/entry.go b/zapcore/entry.go
+index 459a5d7..2c1599d 100644
+--- a/zapcore/entry.go
++++ b/zapcore/entry.go
+@@ -234,6 +234,12 @@ func (ce *CheckedEntry) Write(fields ...Field) {
+ 	if ce == nil {
+ 		return
+ 	}
++	// Concrete JSON core: encode without letting fields escape to the heap.
++	// Any other shape falls through to the interface path, which must copy
++	// first so this parameter itself does not escape.
++	if ce.writeIOJSON(fields) {
++		return
++	}
+ 
+ 	if ce.dirty {
+ 		if ce.ErrorOutput != nil {
+@@ -248,9 +254,12 @@ func (ce *CheckedEntry) Write(fields ...Field) {
+ 	}
+ 	ce.dirty = true
+ 
++	// Heap copy: cores[i].Write may retain the slice. Copying here keeps the
++	// caller's variadic slice from escaping on the JSON fast path above.
++	copied := append([]Field(nil), fields...)
+ 	var err error
+ 	for i := range ce.cores {
+-		err = multierr.Append(err, ce.cores[i].Write(ce.Entry, fields))
++		err = multierr.Append(err, ce.cores[i].Write(ce.Entry, copied))
+ 	}
+ 	if err != nil && ce.ErrorOutput != nil {
+ 		fmt.Fprintf(ce.ErrorOutput, "%v write error: %v\n", ce.Time, err)
+@@ -259,9 +268,92 @@ func (ce *CheckedEntry) Write(fields ...Field) {
+ 
+ 	hook := ce.after
+ 	if hook != nil {
+-		hook.OnWrite(ce, fields)
++		hook.OnWrite(ce, copied)
++	}
++	putCheckedEntry(ce)
++}
++
++// TryDirectWrite logs ent on a plain JSON or console ioCore, skipping the
++// CheckedEntry pool. handled is false when core is some other implementation
++// (sampler, tee, custom); the caller should use Check/Write. A disabled level
++// is handled and writes nothing. fields is not retained.
++func TryDirectWrite(core Core, lvl Level, name, msg string, clock Clock, fields []Field, errOut WriteSyncer) bool {
++	c, ok := core.(*ioCore)
++	if !ok {
++		return false
++	}
++	if !c.Enabled(lvl) {
++		return true
++	}
++	je, ok := c.enc.(*jsonEncoder)
++	if !ok {
++		return false
++	}
++	ent := Entry{
++		LoggerName: name,
++		Time:       clock.Now(),
++		Level:      lvl,
++		Message:    msg,
++	}
++	buf, err := je.EncodeEntry(ent, fields)
++	if err != nil {
++		if errOut != nil {
++			fmt.Fprintf(errOut, "%v write error: %v\n", ent.Time, err)
++			_ = errOut.Sync()
++		}
++		return true
++	}
++	_, err = c.out.Write(buf.Bytes())
++	buf.Free()
++	if err != nil {
++		if errOut != nil {
++			fmt.Fprintf(errOut, "%v write error: %v\n", ent.Time, err)
++			_ = errOut.Sync()
++		}
++	} else if ent.Level > ErrorLevel {
++		_ = c.Sync()
++	}
++	return true
++}
++
++// writeIOJSON encodes a single un-hooked JSON/console ioCore without storing
++// fields. It reports whether it handled the entry (including putting it back
++// in the pool).
++func (ce *CheckedEntry) writeIOJSON(fields []Field) bool {
++	if ce.dirty || ce.after != nil || len(ce.cores) != 1 {
++		return false
++	}
++	c, ok := ce.cores[0].(*ioCore)
++	if !ok {
++		return false
++	}
++	je, ok := c.enc.(*jsonEncoder)
++	if !ok {
++		return false
++	}
++	ce.dirty = true
++
++	buf, err := je.EncodeEntry(ce.Entry, fields)
++	if err != nil {
++		if ce.ErrorOutput != nil {
++			fmt.Fprintf(ce.ErrorOutput, "%v write error: %v\n", ce.Time, err)
++			_ = ce.ErrorOutput.Sync()
++		}
++		putCheckedEntry(ce)
++		return true
++	}
++	_, err = c.out.Write(buf.Bytes())
++	buf.Free()
++	if err != nil {
++		if ce.ErrorOutput != nil {
++			fmt.Fprintf(ce.ErrorOutput, "%v write error: %v\n", ce.Time, err)
++			_ = ce.ErrorOutput.Sync()
++		}
++	} else if ce.Level > ErrorLevel {
++		_ = c.Sync()
+ 	}
+ 	putCheckedEntry(ce)
++	return true
+ }
+ 
+ // AddCore adds a Core that has agreed to log this CheckedEntry. It's intended to be
+diff --git a/zapcore/field.go b/zapcore/field.go
+index 95bdb0a..e0dd467 100644
+--- a/zapcore/field.go
++++ b/zapcore/field.go
+@@ -206,6 +206,10 @@ func (f Field) Equals(other Field) bool {
+ }
+ 
+ func addFields(enc ObjectEncoder, fields []Field) {
++	if je, ok := enc.(*jsonEncoder); ok {
++		je.appendFields(fields)
++		return
++	}
+ 	for i := range fields {
+ 		fields[i].AddTo(enc)
+ 	}
+diff --git a/zapcore/json_encoder.go b/zapcore/json_encoder.go
+index ce6838d..945b503 100644
+--- a/zapcore/json_encoder.go
++++ b/zapcore/json_encoder.go
+@@ -24,7 +24,7 @@ import (
+ 	"encoding/base64"
+ 	"math"
+ 	"time"
+-	"unicode/utf8"
++	"unsafe"
+ 
+ 	"go.uber.org/zap/buffer"
+ 	"go.uber.org/zap/internal/bufferpool"
+@@ -112,6 +112,18 @@ func (enc *jsonEncoder) AddBinary(key string, val []byte) {
+ }
+ 
+ func (enc *jsonEncoder) AddByteString(key string, val []byte) {
++	if !enc.spaced {
++		var s string
++		if len(val) > 0 {
++			// Slice header is (data, len, cap); the string header is the first
++			// two words. Empty slices are handled above so a nil pointer is
++			// never re-read.
++			s = *(*string)(unsafe.Pointer(&val))
++		}
++		if enc.appendSafeKV(key, s) {
++			return
++		}
++	}
+ 	enc.addKey(key)
+ 	enc.AppendByteString(val)
+ }
+@@ -193,6 +205,11 @@ func (enc *jsonEncoder) OpenNamespace(key string) {
+ }
+ 
+ func (enc *jsonEncoder) AddString(key, val string) {
++	// JSON (not console): validate and copy in one pass. Escapes and the
++	// spaced console encoder stay on the slow path.
++	if !enc.spaced && enc.appendSafeKV(key, val) {
++		return
++	}
+ 	enc.addKey(key)
+ 	enc.AppendString(val)
+ }
+@@ -235,6 +252,15 @@ func (enc *jsonEncoder) AppendBool(val bool) {
+ }
+ 
+ func (enc *jsonEncoder) AppendByteString(val []byte) {
++	if !enc.spaced {
++		var s string
++		if len(val) > 0 {
++			s = *(*string)(unsafe.Pointer(&val))
++		}
++		if enc.appendSafeQuoted(s) {
++			return
++		}
++	}
+ 	enc.addElementSeparator()
+ 	enc.buf.AppendByte('"')
+ 	enc.safeAddByteString(val)
+@@ -290,6 +316,9 @@ func (enc *jsonEncoder) AppendReflected(val interface{}) error {
+ }
+ 
+ func (enc *jsonEncoder) AppendString(val string) {
++	if !enc.spaced && enc.appendSafeQuoted(val) {
++		return
++	}
+ 	enc.addElementSeparator()
+ 	enc.buf.AppendByte('"')
+ 	enc.safeAddString(val)
+@@ -358,7 +387,122 @@ func (enc *jsonEncoder) clone() *jsonEncoder {
+ 	return clone
+ }
+ 
++func timeEncoderPC(e TimeEncoder) uintptr {
++	return *(*uintptr)(unsafe.Pointer(&e))
++}
++
++func levelEncoderPC(e LevelEncoder) uintptr {
++	return *(*uintptr)(unsafe.Pointer(&e))
++}
++
++// Package-level function pointers. Func values can't be compared with ==,
++// but the code pointer distinguishes the stock encoders from user hooks.
++var (
++	epochTimePC  = timeEncoderPC(EpochTimeEncoder)
++	lowerLevelPC = levelEncoderPC(LowercaseLevelEncoder)
++)
++
++// prodPrefix is the fixed {"level":"<lvl>","ts": head used by the production
++// JSON config (lowercase level, epoch seconds). Empty when lvl is not one of
++// the seven standard levels.
++func prodPrefix(lvl Level) (string, bool) {
++	switch lvl {
++	case DebugLevel:
++		return `{"level":"debug","ts":`, true
++	case InfoLevel:
++		return `{"level":"info","ts":`, true
++	case WarnLevel:
++		return `{"level":"warn","ts":`, true
++	case ErrorLevel:
++		return `{"level":"error","ts":`, true
++	case DPanicLevel:
++		return `{"level":"dpanic","ts":`, true
++	case PanicLevel:
++		return `{"level":"panic","ts":`, true
++	case FatalLevel:
++		return `{"level":"fatal","ts":`, true
++	default:
++		return "", false
++	}
++}
++
++// encodeProd writes a production-shaped JSON object without the indirect
++// level/time encoders. ok is false when the config or entry doesn't match
++// that shape; nothing has been allocated in that case.
++func (enc *jsonEncoder) encodeProd(ent Entry, fields []Field) (*buffer.Buffer, bool) {
++	if enc.spaced || enc.openNamespaces != 0 {
++		return nil, false
++	}
++	if enc.LevelKey != "level" || enc.TimeKey != "ts" || enc.MessageKey != "msg" {
++		return nil, false
++	}
++	if enc.EncodeLevel == nil || enc.EncodeTime == nil {
++		return nil, false
++	}
++	if timeEncoderPC(enc.EncodeTime) != epochTimePC || levelEncoderPC(enc.EncodeLevel) != lowerLevelPC {
++		return nil, false
++	}
++	if ent.LoggerName != "" && enc.NameKey != "" {
++		return nil, false
++	}
++	if ent.Caller.Defined || (ent.Stack != "" && enc.StacktraceKey != "") {
++		return nil, false
++	}
++	prefix, ok := prodPrefix(ent.Level)
++	if !ok {
++		return nil, false
++	}
++
++	final := enc.clone()
++	if !final.writeProdHead(prefix, ent.Time, ent.Message) {
++		final.buf.Free()
++		putJSONEncoder(final)
++		return nil, false
++	}
++	if enc.buf.Len() > 0 {
++		final.addElementSeparator()
++		final.buf.Write(enc.buf.Bytes())
++	}
++	final.appendFields(fields)
++	final.buf.AppendByte('}')
++	if final.LineEnding != "" {
++		final.buf.AppendString(final.LineEnding)
++	}
++	ret := final.buf
++	putJSONEncoder(final)
++	return ret, true
++}
++
++// writeProdHead writes prefix + epoch seconds + ,"msg":"...".
++// On failure the buffer is cleared and the caller discards it.
++func (enc *jsonEncoder) writeProdHead(prefix string, t time.Time, msg string) bool {
++	// The production prefix is a short ASCII constant. Word stores avoid the
++	// memmove call AppendString makes for a runtime-length string.
++	copyRaw(enc.buf.Reserve(len(prefix)), prefix)
++	sec := float64(t.UnixNano()) / float64(time.Second)
++	enc.buf.AppendFloat(sec, 64)
++
++	const mpre = `,"msg":"`
++	dst := enc.buf.Reserve(len(mpre) + len(msg) + 1)
++	copy(dst, mpre)
++	var ok bool
++	if len(msg) < 8 {
++		ok = copySafe(dst[len(mpre):len(mpre)+len(msg)], msg)
++	} else {
++		ok = copySafeASCIILong(dst[len(mpre):len(mpre)+len(msg)], msg)
++	}
++	if !ok {
++		enc.buf.Truncate(0)
++		return false
++	}
++	dst[len(mpre)+len(msg)] = '"'
++	return true
++}
++
+ func (enc *jsonEncoder) EncodeEntry(ent Entry, fields []Field) (*buffer.Buffer, error) {
++	if buf, ok := enc.encodeProd(ent, fields); ok {
++		return buf, nil
++	}
+ 	final := enc.clone()
+ 	final.buf.AppendByte('{')
+ 
+@@ -417,7 +561,7 @@ func (enc *jsonEncoder) EncodeEntry(ent Entry, fields []Field) (*buffer.Buffer,
+ 		final.addElementSeparator()
+ 		final.buf.Write(enc.buf.Bytes())
+ 	}
+-	addFields(final, fields)
++	final.appendFields(fields)
+ 	final.closeOpenNamespaces()
+ 	if ent.Stack != "" && final.StacktraceKey != "" {
+ 		final.AddString(final.StacktraceKey, ent.Stack)
+@@ -441,7 +585,196 @@ func (enc *jsonEncoder) closeOpenNamespaces() {
+ 	enc.openNamespaces = 0
+ }
+ 
++// digitsLen is the decimal width of i, or -1 when i is outside (-1e6, 1e6)
++// and should take the general formatter. -1e6 itself is outside so it matches
++// AppendInt's small-int cutoff.
++func digitsLen(i int64) int {
++	neg := 0
++	v := uint64(i)
++	if i < 0 {
++		if i <= -1000000 {
++			return -1
++		}
++		neg = 1
++		v = uint64(-i)
++	} else if i >= 1000000 {
++		return -1
++	}
++	n := 1
++	switch {
++	case v >= 100000:
++		n = 6
++	case v >= 10000:
++		n = 5
++	case v >= 1000:
++		n = 4
++	case v >= 100:
++		n = 3
++	case v >= 10:
++		n = 2
++	}
++	return n + neg
++}
++
++// putSmallInt writes i, which must be in (-1e6, 1e6), into dst and returns
++// the number of bytes. len(dst) must be at least that width.
++func putSmallInt(dst []byte, i int64) int {
++	n := 0
++	v := uint64(i)
++	if i < 0 {
++		dst[0] = '-'
++		v = uint64(-i)
++		n = 1
++	}
++	width := n
++	switch {
++	case v >= 100000:
++		width += 6
++	case v >= 10000:
++		width += 5
++	case v >= 1000:
++		width += 4
++	case v >= 100:
++		width += 3
++	case v >= 10:
++		width += 2
++	default:
++		width++
++	}
++	j := width
++	for j > n {
++		j--
++		dst[j] = byte('0' + v%10)
++		v /= 10
++	}
++	return width
++}
++
++// appendPlain writes a run of safe string and small-int fields with one
++// reservation. The buffer is unchanged if it returns false.
++//
++//go:noinline
++func (enc *jsonEncoder) appendPlain(fields []Field, comma bool) bool {
++	if len(fields) == 0 {
++		return true
++	}
++	n := 0
++	for i := range fields {
++		f := &fields[i]
++		sep := 0
++		if comma || i > 0 {
++			sep = 1
++		}
++		switch f.Type {
++		case StringType:
++			n += sep + len(f.Key) + len(f.String) + 5
++		case Int64Type:
++			d := digitsLen(f.Integer)
++			if d < 0 {
++				return false
++			}
++			n += sep + len(f.Key) + d + 3
++		default:
++			return false
++		}
++	}
++	mark := enc.buf.Len()
++	dst := enc.buf.Reserve(n)
++	p := 0
++	for i := range fields {
++		f := &fields[i]
++		if comma || i > 0 {
++			dst[p] = ','
++			p++
++		}
++		dst[p] = '"'
++		p++
++		if len(f.Key) < 8 {
++			if !copySafe(dst[p:], f.Key) {
++				enc.buf.Truncate(mark)
++				return false
++			}
++		} else if !copySafeASCIILong(dst[p:], f.Key) {
++			enc.buf.Truncate(mark)
++			return false
++		}
++		p += len(f.Key)
++		dst[p] = '"'
++		dst[p+1] = ':'
++		p += 2
++		if f.Type == StringType {
++			dst[p] = '"'
++			p++
++			if len(f.String) < 8 {
++				if !copySafe(dst[p:], f.String) {
++					enc.buf.Truncate(mark)
++					return false
++				}
++			} else if !copySafeASCIILong(dst[p:], f.String) {
++				enc.buf.Truncate(mark)
++				return false
++			}
++			p += len(f.String)
++			dst[p] = '"'
++			p++
++			continue
++		}
++		p += putSmallInt(dst[p:], f.Integer)
++	}
++	if p != n {
++		enc.buf.Truncate(mark)
++		return false
++	}
++	return true
++}
++
++// appendFields adds fields without an ObjectEncoder interface call on the
++// types log lines actually use. Everything else goes through Field.AddTo.
++func (enc *jsonEncoder) appendFields(fields []Field) {
++	// comma is tracked so each safe field doesn't re-read the buffer tail.
++	// Namespace and other AddTo cases can end on '{', so those refresh it.
++	comma := !enc.spaced && enc.needsComma()
++	if !enc.spaced && enc.appendPlain(fields, comma) {
++		return
++	}
++	for i := range fields {
++		f := &fields[i]
++		switch f.Type {
++		case StringType:
++			if !enc.spaced && enc.appendKV(f.Key, f.String, comma) {
++				comma = true
++				continue
++			}
++			enc.AddString(f.Key, f.String)
++			comma = !enc.spaced && enc.needsComma()
++		case ByteStringType:
++			enc.AddByteString(f.Key, f.Interface.([]byte))
++			comma = !enc.spaced && enc.needsComma()
++		case Int64Type:
++			if !enc.spaced && enc.appendKey(f.Key, comma) {
++				enc.buf.AppendInt(f.Integer)
++				comma = true
++				continue
++			}
++			enc.AddInt64(f.Key, f.Integer)
++			comma = !enc.spaced && enc.needsComma()
++		case BoolType:
++			enc.AddBool(f.Key, f.Integer == 1)
++			comma = !enc.spaced && enc.needsComma()
++		case Float64Type:
++			enc.AddFloat64(f.Key, math.Float64frombits(uint64(f.Integer)))
++			comma = !enc.spaced && enc.needsComma()
++		default:
++			f.AddTo(enc)
++			comma = !enc.spaced && enc.needsComma()
++		}
++	}
++}
++
+ func (enc *jsonEncoder) addKey(key string) {
++	if !enc.spaced && enc.appendSafeKey(key) {
++		return
++	}
+ 	enc.addElementSeparator()
+ 	enc.buf.AppendByte('"')
+ 	enc.safeAddString(key)
+@@ -452,6 +785,133 @@ func (enc *jsonEncoder) addKey(key string) {
+ 	}
+ }
+ 
++// needsComma matches addElementSeparator for the non-spaced encoder: a comma
++// is required unless the buffer is empty or the previous byte already opened
++// a value.
++func (enc *jsonEncoder) needsComma() bool {
++	last := enc.buf.Len() - 1
++	if last < 0 {
++		return false
++	}
++	switch enc.buf.Bytes()[last] {
++	case '{', '[', ':', ',', ' ':
++		return false
++	default:
++		return true
++	}
++}
++
++// appendSafeKV writes ,"key":"val" (or without the comma) when both sides are
++// safe ASCII. enc.spaced must be false. On failure the buffer is unchanged.
++func (enc *jsonEncoder) appendSafeKV(key, val string) bool {
++	return enc.appendKV(key, val, enc.needsComma())
++}
++
++// appendKV is appendSafeKV with the comma decision supplied by the caller.
++func (enc *jsonEncoder) appendKV(key, val string, comma bool) bool {
++	mark := enc.buf.Len()
++	extra := 5 // "key":"val"
++	if comma {
++		extra = 6
++	}
++	dst := enc.buf.Reserve(len(key) + len(val) + extra)
++	i := 0
++	if extra == 6 {
++		dst[0] = ','
++		i = 1
++	}
++	dst[i] = '"'
++	i++
++	if len(key) < 8 {
++		if !copySafe(dst[i:], key) {
++			enc.buf.Truncate(mark)
++			return false
++		}
++	} else if !copySafeASCIILong(dst[i:], key) {
++		enc.buf.Truncate(mark)
++		return false
++	}
++	i += len(key)
++	dst[i] = '"'
++	dst[i+1] = ':'
++	dst[i+2] = '"'
++	i += 3
++	if len(val) < 8 {
++		if !copySafe(dst[i:], val) {
++			enc.buf.Truncate(mark)
++			return false
++		}
++	} else if !copySafeASCIILong(dst[i:], val) {
++		enc.buf.Truncate(mark)
++		return false
++	}
++	dst[i+len(val)] = '"'
++	return true
++}
++
++// appendSafeQuoted writes ,"val" (or without the comma). enc.spaced must be false.
++// On failure the buffer is unchanged.
++func (enc *jsonEncoder) appendSafeQuoted(s string) bool {
++	mark := enc.buf.Len()
++	extra := 2 // "s"
++	if enc.needsComma() {
++		extra = 3
++	}
++	dst := enc.buf.Reserve(len(s) + extra)
++	i := 0
++	if extra == 3 {
++		dst[0] = ','
++		i = 1
++	}
++	dst[i] = '"'
++	if len(s) < 8 {
++		if !copySafe(dst[i+1:], s) {
++			enc.buf.Truncate(mark)
++			return false
++		}
++	} else if !copySafeASCIILong(dst[i+1:], s) {
++		enc.buf.Truncate(mark)
++		return false
++	}
++	dst[i+1+len(s)] = '"'
++	return true
++}
++
++// appendSafeKey writes ,"key": (or without the comma). enc.spaced must be false.
++// On failure the buffer is unchanged.
++func (enc *jsonEncoder) appendSafeKey(key string) bool {
++	return enc.appendKey(key, enc.needsComma())
++}
++
++// appendKey is appendSafeKey with the comma decision supplied by the caller.
++func (enc *jsonEncoder) appendKey(key string, comma bool) bool {
++	mark := enc.buf.Len()
++	extra := 3 // "key":
++	if comma {
++		extra = 4
++	}
++	dst := enc.buf.Reserve(len(key) + extra)
++	i := 0
++	if extra == 4 {
++		dst[0] = ','
++		i = 1
++	}
++	dst[i] = '"'
++	if len(key) < 8 {
++		if !copySafe(dst[i+1:], key) {
++			enc.buf.Truncate(mark)
++			return false
++		}
++	} else if !copySafeASCIILong(dst[i+1:], key) {
++		enc.buf.Truncate(mark)
++		return false
++	}
++	i += 1 + len(key)
++	dst[i] = '"'
++	dst[i+1] = ':'
++	return true
++}
++
+ func (enc *jsonEncoder) addElementSeparator() {
+ 	last := enc.buf.Len() - 1
+ 	if last < 0 {
+@@ -486,73 +946,14 @@ func (enc *jsonEncoder) appendFloat(val float64, bitSize int) {
+ // Unlike the standard library's encoder, it doesn't attempt to protect the
+ // user from browser vulnerabilities or JSONP-related problems.
+ func (enc *jsonEncoder) safeAddString(s string) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
+-			i++
+-			continue
+-		}
+-		r, size := utf8.DecodeRuneInString(s[i:])
+-		if enc.tryAddRuneError(r, size) {
+-			i++
+-			continue
+-		}
+-		enc.buf.AppendString(s[i : i+size])
+-		i += size
+-	}
++	enc.buf.SetBytes(appendJSONString(enc.buf.Bytes(), s))
+ }
+ 
+ // safeAddByteString is no-alloc equivalent of safeAddString(string(s)) for s []byte.
+ func (enc *jsonEncoder) safeAddByteString(s []byte) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
+-			i++
+-			continue
+-		}
+-		r, size := utf8.DecodeRune(s[i:])
+-		if enc.tryAddRuneError(r, size) {
+-			i++
+-			continue
+-		}
+-		enc.buf.Write(s[i : i+size])
+-		i += size
+-	}
+-}
+-
+-// tryAddRuneSelf appends b if it is valid UTF-8 character represented in a single byte.
+-func (enc *jsonEncoder) tryAddRuneSelf(b byte) bool {
+-	if b >= utf8.RuneSelf {
+-		return false
+-	}
+-	if b >= 0x20 && b != '\\' && b != '"' {
+-		enc.buf.AppendByte(b)
+-		return true
+-	}
+-	switch b {
+-	case '\\', '"':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte(b)
+-	case '\n':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('n')
+-	case '\r':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('r')
+-	case '\t':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('t')
+-	default:
+-		// Encode bytes < 0x20, except for the escape sequences above.
+-		enc.buf.AppendString(`\u00`)
+-		enc.buf.AppendByte(_hex[b>>4])
+-		enc.buf.AppendByte(_hex[b&0xF])
+-	}
+-	return true
+-}
+-
+-func (enc *jsonEncoder) tryAddRuneError(r rune, size int) bool {
+-	if r == utf8.RuneError && size == 1 {
+-		enc.buf.AppendString(`\ufffd`)
+-		return true
++	if len(s) == 0 {
++		return
+ 	}
+-	return false
++	// Reinterpret the slice header as a string header (data, len). No copy.
++	enc.safeAddString(*(*string)(unsafe.Pointer(&s)))
+ }
+diff --git a/zapcore/json_scan_amd64.go b/zapcore/json_scan_amd64.go
+new file mode 100644
+index 0000000..3cdadae
+--- /dev/null
++++ b/zapcore/json_scan_amd64.go
+@@ -0,0 +1,19 @@
++//go:build amd64
++
++package zapcore
++
++// jsonUseAVX2 is set at init when the OS has enabled YMM state and the CPU
++// implements AVX2. copySafeASCIIFast reads it from assembly.
++var jsonUseAVX2 bool
++
++func init() {
++	jsonUseAVX2 = cpuHasAVX2()
++}
++
++func cpuHasAVX2() bool
++
++// copySafeASCIIFast is implemented in json_scan_amd64.s.
++// len(dst) >= len(s) >= 8.
++//
++//go:noescape
++func copySafeASCIIFast(dst []byte, s string) bool
+diff --git a/zapcore/json_scan_amd64.s b/zapcore/json_scan_amd64.s
+new file mode 100644
+index 0000000..84d5355
+--- /dev/null
++++ b/zapcore/json_scan_amd64.s
+@@ -0,0 +1,191 @@
++#include "textflag.h"
++
++// 16-byte broadcasts of the bytes the JSON scanner rejects.
++DATA json1f<>+0(SB)/8, $0x1f1f1f1f1f1f1f1f
++DATA json1f<>+8(SB)/8, $0x1f1f1f1f1f1f1f1f
++GLOBL json1f<>(SB), RODATA|NOPTR, $16
++
++DATA jsonQuote<>+0(SB)/8, $0x2222222222222222
++DATA jsonQuote<>+8(SB)/8, $0x2222222222222222
++GLOBL jsonQuote<>(SB), RODATA|NOPTR, $16
++
++DATA jsonSlash<>+0(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonSlash<>+8(SB)/8, $0x5c5c5c5c5c5c5c5c
++GLOBL jsonSlash<>(SB), RODATA|NOPTR, $16
++
++// 32-byte copies for the AVX2 path.
++DATA json1f32<>+0(SB)/8, $0x1f1f1f1f1f1f1f1f
++DATA json1f32<>+8(SB)/8, $0x1f1f1f1f1f1f1f1f
++DATA json1f32<>+16(SB)/8, $0x1f1f1f1f1f1f1f1f
++DATA json1f32<>+24(SB)/8, $0x1f1f1f1f1f1f1f1f
++GLOBL json1f32<>(SB), RODATA|NOPTR, $32
++
++DATA jsonQuote32<>+0(SB)/8, $0x2222222222222222
++DATA jsonQuote32<>+8(SB)/8, $0x2222222222222222
++DATA jsonQuote32<>+16(SB)/8, $0x2222222222222222
++DATA jsonQuote32<>+24(SB)/8, $0x2222222222222222
++GLOBL jsonQuote32<>(SB), RODATA|NOPTR, $32
++
++DATA jsonSlash32<>+0(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonSlash32<>+8(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonSlash32<>+16(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonSlash32<>+24(SB)/8, $0x5c5c5c5c5c5c5c5c
++GLOBL jsonSlash32<>(SB), RODATA|NOPTR, $32
++
++// reject32 sets ZF=0 when X0 or X1 holds a byte < 0x20, '"', '\\', or >= 0x80.
++// Clobbers X2, X3, AX, DX, R8, R9. Preserves X0 and X1.
++#define REJECT32 \
++	MOVO     X0, X2 \
++	PSUBUSB  X14, X2 \
++	PCMPEQB  X15, X2 \
++	MOVO     X0, X3 \
++	PCMPEQB  X13, X3 \
++	POR      X3, X2 \
++	MOVO     X0, X3 \
++	PCMPEQB  X12, X3 \
++	POR      X3, X2 \
++	PMOVMSKB X0, AX \
++	PMOVMSKB X2, DX \
++	ORQ      DX, AX \
++	MOVO     X1, X2 \
++	PSUBUSB  X14, X2 \
++	PCMPEQB  X15, X2 \
++	MOVO     X1, X3 \
++	PCMPEQB  X13, X3 \
++	POR      X3, X2 \
++	MOVO     X1, X3 \
++	PCMPEQB  X12, X3 \
++	POR      X3, X2 \
++	PMOVMSKB X1, R8 \
++	PMOVMSKB X2, R9 \
++	ORQ      R9, R8 \
++	ORQ      R8, AX
++
++// REJECTY sets ZF=0 when Y0 holds a byte < 0x20, '"', '\\', or >= 0x80.
++// Y12='\\', Y13='"', Y14=0x1f, Y15=0. Clobbers Y1, Y2, AX, DX. Preserves Y0.
++#define REJECTY \
++	VPSUBUSB  Y14, Y0, Y1 \
++	VPCMPEQB  Y15, Y1, Y1 \
++	VPCMPEQB  Y13, Y0, Y2 \
++	VPOR      Y2, Y1, Y1 \
++	VPCMPEQB  Y12, Y0, Y2 \
++	VPOR      Y2, Y1, Y1 \
++	VPMOVMSKB Y0, AX \
++	VPMOVMSKB Y1, DX \
++	ORL       AX, DX
++
++// func cpuHasAVX2() bool
++TEXT ·cpuHasAVX2(SB), NOSPLIT, $0-1
++	MOVQ $0, AX
++	CPUID
++	CMPQ AX, $7
++	JB   noavx
++	MOVQ $1, AX
++	XORQ CX, CX
++	CPUID
++	TESTL $(1<<27), CX
++	JZ   noavx
++	TESTL $(1<<28), CX
++	JZ   noavx
++	XORQ CX, CX
++	XGETBV
++	TESTL $6, AX
++	JZ   noavx
++	MOVQ $7, AX
++	XORQ CX, CX
++	CPUID
++	TESTL $(1<<5), BX
++	JZ   noavx
++	MOVB $1, ret+0(FP)
++	RET
++noavx:
++	MOVB $0, ret+0(FP)
++	RET
++
++// func copySafeASCIIFast(dst []byte, s string) bool
++//
++// Copies s into dst when every byte is JSON-safe ASCII (0x20..0x7f except
++// '"' and '\\'). Caller guarantees len(dst) >= len(s) and len(s) >= 32.
++// Returns false if any byte needs escaping or is non-ASCII; bytes before the
++// failing chunk may already have been written. The tail is an overlapping
++// 32-byte chunk ending at len(s), so nothing past the string is read.
++TEXT ·copySafeASCIIFast(SB), NOSPLIT, $0-48
++	MOVQ dst+0(FP), DI
++	MOVQ src_base+24(FP), SI
++	MOVQ src_len+32(FP), BX
++
++	CMPB ·jsonUseAVX2(SB), $0
++	JE   sse
++
++	VMOVDQU json1f32<>(SB), Y14
++	VMOVDQU jsonQuote32<>(SB), Y13
++	VMOVDQU jsonSlash32<>(SB), Y12
++	VPXOR   Y15, Y15, Y15
++
++	MOVQ BX, R10
++	SUBQ $32, R10
++	XORQ CX, CX
++
++avxLoop:
++	CMPQ CX, R10
++	JAE  avxLast
++	VMOVDQU (SI)(CX*1), Y0
++	REJECTY
++	JNE   failavx
++	VMOVDQU Y0, (DI)(CX*1)
++	ADDQ    $32, CX
++	JMP     avxLoop
++
++avxLast:
++	MOVQ    R10, CX
++	VMOVDQU (SI)(CX*1), Y0
++	REJECTY
++	JNE     failavx
++	VMOVDQU Y0, (DI)(CX*1)
++	VZEROUPPER
++	MOVB $1, ret+40(FP)
++	RET
++
++failavx:
++	VZEROUPPER
++	MOVB $0, ret+40(FP)
++	RET
++
++sse:
++	MOVOU json1f<>(SB), X14
++	MOVOU jsonQuote<>(SB), X13
++	MOVOU jsonSlash<>(SB), X12
++	PXOR  X15, X15
++
++	MOVQ BX, R10
++	SUBQ $32, R10
++	XORQ CX, CX
++
++sseLoop:
++	CMPQ CX, R10
++	JAE  sseLast
++
++	MOVOU (SI)(CX*1), X0
++	MOVOU 16(SI)(CX*1), X1
++	REJECT32
++	JNE   fail
++	MOVOU X0, (DI)(CX*1)
++	MOVOU X1, 16(DI)(CX*1)
++	ADDQ  $32, CX
++	JMP   sseLoop
++
++sseLast:
++	MOVQ  R10, CX
++	MOVOU (SI)(CX*1), X0
++	MOVOU 16(SI)(CX*1), X1
++	REJECT32
++	JNE   fail
++	MOVOU X0, (DI)(CX*1)
++	MOVOU X1, 16(DI)(CX*1)
++
++	MOVB $1, ret+40(FP)
++	RET
++
++fail:
++	MOVB $0, ret+40(FP)
++	RET
+diff --git a/zapcore/json_scan_generic.go b/zapcore/json_scan_generic.go
+new file mode 100644
+index 0000000..50ea3f8
+--- /dev/null
++++ b/zapcore/json_scan_generic.go
+@@ -0,0 +1,12 @@
++//go:build !amd64
++
++package zapcore
++
++// copySafeASCIIFast is the portable fallback for the amd64 SSE copy.
++func copySafeASCIIFast(dst []byte, s string) bool {
++	if safeASCIIPrefix(s) != len(s) {
++		return false
++	}
++	copy(dst, s)
++	return true
++}
+diff --git a/zapcore/json_string.go b/zapcore/json_string.go
+new file mode 100644
+index 0000000..50669ac
+--- /dev/null
++++ b/zapcore/json_string.go
+@@ -0,0 +1,300 @@
++package zapcore
++
++import (
++	"unicode/utf8"
++	"unsafe"
++)
++
++// Byte-lane constants for SWAR scans. Every lane holds the same value, so the
++// arithmetic is independent of host endianness.
++const (
++	jsonM80 uint64 = 0x8080808080808080
++	jsonM01 uint64 = 0x0101010101010101
++	jsonME0 uint64 = 0xE0E0E0E0E0E0E0E0
++	jsonM22 uint64 = 0x2222222222222222
++	jsonM5C uint64 = 0x5C5C5C5C5C5C5C5C
++	jsonM20 uint64 = 0x2020202020202020
++)
++
++// hasZeroByte's high bit is set in every lane whose byte is 0.
++func hasZeroByte(v uint64) uint64 {
++	return (v - jsonM01) & ^v & jsonM80
++}
++
++// wordSpecial is nonzero when any byte is a JSON escape, a control byte,
++// or non-ASCII (>= 0x80).
++func wordSpecial(v uint64) uint64 {
++	// Bytes < 0x20 or >= 0x80.
++	ctrl := ((v - jsonM20) | v) & jsonM80
++	return ctrl | hasZeroByte(v^jsonM22) | hasZeroByte(v^jsonM5C)
++}
++
++// wordNeedsEscape is nonzero when any byte must be escaped (< 0x20, '"' or '\\').
++// Non-ASCII bytes are not flagged; callers validate UTF-8 separately.
++func wordNeedsEscape(v uint64) uint64 {
++	// b < 0x20 iff the top three bits are clear, i.e. (b & 0xE0) == 0.
++	ctrl := hasZeroByte(v & jsonME0)
++	return ctrl | hasZeroByte(v^jsonM22) | hasZeroByte(v^jsonM5C)
++}
++
++// copySafe copies a short string into dst when every byte is safe to embed in
++// a JSON string. It is correct for any length, but callers should use
++// copySafeASCIILong once len(s) >= 8 so this stays cheap enough to inline.
++// If it returns false, nothing useful has been promised; bytes up to the
++// failing one may have been written.
++func copySafe(dst []byte, s string) bool {
++	n := len(s)
++	if len(dst) < n {
++		return false
++	}
++	for i := 0; i < n; i++ {
++		c := s[i]
++		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
++			return false
++		}
++		dst[i] = c
++	}
++	return true
++}
++
++//go:nocheckptr
++//go:noinline
++func copySafeASCIILong(dst []byte, s string) bool {
++	n := len(s)
++	if n >= 32 {
++		return copySafeASCIIFast(dst, s)
++	}
++	if len(dst) < n || n < 8 {
++		return false
++	}
++	// Overlapping words cover [0, n) without a scalar tail and without
++	// reading past s. n is at most 31 here.
++	data := *(*unsafe.Pointer)(unsafe.Pointer(&s))
++	out := *(*unsafe.Pointer)(unsafe.Pointer(&dst))
++	if !copyWord(data, out, 0) {
++		return false
++	}
++	if n > 8 && !copyWord(data, out, uintptr(n-8)) {
++		return false
++	}
++	if n > 16 && !copyWord(data, out, 8) {
++		return false
++	}
++	if n > 24 && !copyWord(data, out, 16) {
++		return false
++	}
++	return true
++}
++
++//go:nocheckptr
++func copyWord(data, out unsafe.Pointer, off uintptr) bool {
++	v := *(*uint64)(unsafe.Pointer(uintptr(data) + off))
++	if wordSpecial(v) != 0 {
++		return false
++	}
++	*(*uint64)(unsafe.Pointer(uintptr(out) + off)) = v
++	return true
++}
++
++// copyRaw copies s into dst with overlapping word stores. dst must have room.
++// Lengths above 32 fall back to copy. Used for short known-safe constants.
++//
++//go:nocheckptr
++func copyRaw(dst []byte, s string) {
++	n := len(s)
++	if n == 0 || len(dst) < n {
++		return
++	}
++	if n > 32 {
++		copy(dst, s)
++		return
++	}
++	if n < 8 {
++		for i := 0; i < n; i++ {
++			dst[i] = s[i]
++		}
++		return
++	}
++	srcp := *(*unsafe.Pointer)(unsafe.Pointer(&s))
++	dstp := *(*unsafe.Pointer)(unsafe.Pointer(&dst))
++	*(*uint64)(dstp) = *(*uint64)(srcp)
++	if n == 8 {
++		return
++	}
++	off := uintptr(n - 8)
++	*(*uint64)(unsafe.Pointer(uintptr(dstp) + off)) = *(*uint64)(unsafe.Pointer(uintptr(srcp) + off))
++	if n > 16 {
++		*(*uint64)(unsafe.Pointer(uintptr(dstp) + 8)) = *(*uint64)(unsafe.Pointer(uintptr(srcp) + 8))
++	}
++	if n > 24 {
++		*(*uint64)(unsafe.Pointer(uintptr(dstp) + 16)) = *(*uint64)(unsafe.Pointer(uintptr(srcp) + 16))
++	}
++}
++
++// appendJSONString appends s JSON-escaped (without surrounding quotes).
++// Safe ASCII runs are copied in bulk; only escapes and invalid UTF-8 take
++// the slow path. Output matches the historical byte-at-a-time encoder:
++// quotes, backslashes and \n \r \t use short escapes, other bytes below
++// 0x20 use \u00XX, invalid UTF-8 bytes become �, and well-formed
++// multibyte UTF-8 is copied through unchanged (no HTML or U+2028 escaping).
++//
++//go:nocheckptr
++//go:noinline
++func appendJSONString(dst []byte, s string) []byte {
++	for len(s) > 0 {
++		n := safeASCIIPrefix(s)
++		if n > 0 {
++			dst = append(dst, s[:n]...)
++			if n == len(s) {
++				return dst
++			}
++			s = s[n:]
++		}
++		b := s[0]
++		if b < utf8.RuneSelf {
++			dst = appendEscByte(dst, b)
++			s = s[1:]
++			continue
++		}
++		j := nonEscapePrefix(s)
++		dst = appendUTF8(dst, s[:j])
++		s = s[j:]
++	}
++	return dst
++}
++
++// jsonMasks returns the SWAR lane masks. It is noinline so the caller keeps
++// them in registers instead of rematerializing the immediates every iteration.
++//
++//go:noinline
++func jsonMasks() (m80, m01, m20, m22, m5c uint64) {
++	return jsonM80, jsonM01, jsonM20, jsonM22, jsonM5C
++}
++
++// wordSpecialM is wordSpecial with caller-supplied masks.
++func wordSpecialM(v, m80, m01, m20, m22, m5c uint64) uint64 {
++	ctrl := ((v - m20) | v) & m80
++	q := v ^ m22
++	b := v ^ m5c
++	return ctrl | ((q-m01)&^q)&m80 | ((b-m01)&^b)&m80
++}
++
++// safeASCIIPrefix is the length of the leading run that can be copied
++// verbatim into a JSON string.
++//
++//go:nocheckptr
++//go:noinline
++func safeASCIIPrefix(s string) int {
++	n := len(s)
++	if n < 8 {
++		return safeASCIITail(s, 0)
++	}
++	m80, m01, m20, m22, m5c := jsonMasks()
++	// String header is (data *byte, len int). Avoid unsafe.StringData so this
++	// builds with the module's go1.19 language version.
++	base := uintptr(*(*unsafe.Pointer)(unsafe.Pointer(&s)))
++	p := base
++	if n >= 16 {
++		limit2 := base + uintptr(n-16)
++		for p <= limit2 {
++			v0 := *(*uint64)(unsafe.Pointer(p))
++			v1 := *(*uint64)(unsafe.Pointer(p + 8))
++			if wordSpecialM(v0, m80, m01, m20, m22, m5c)|
++				wordSpecialM(v1, m80, m01, m20, m22, m5c) != 0 {
++				break
++			}
++			p += 16
++		}
++	}
++	limit := base + uintptr(n-8)
++	for p <= limit {
++		v := *(*uint64)(unsafe.Pointer(p))
++		if wordSpecialM(v, m80, m01, m20, m22, m5c) != 0 {
++			break
++		}
++		p += 8
++	}
++	return safeASCIITail(s, int(p-base))
++}
++
++// safeASCIITail finishes a scan that wordSpecial could not decide, starting
++// at byte i.
++func safeASCIITail(s string, i int) int {
++	for i < len(s) {
++		b := s[i]
++		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
++			return i
++		}
++		i++
++	}
++	return len(s)
++}
++
++// nonEscapePrefix is the length of the leading run containing no byte that
++// JSON must escape. High bytes are allowed. s must be non-empty and s[0]
++// must be >= 0x80 (so the result is at least 1).
++//
++//go:nocheckptr
++//go:noinline
++func nonEscapePrefix(s string) int {
++	n := len(s)
++	data := *(*unsafe.Pointer)(unsafe.Pointer(&s))
++	i := 0
++	for i+8 <= n {
++		v := *(*uint64)(unsafe.Pointer(uintptr(data) + uintptr(i)))
++		if wordNeedsEscape(v) != 0 {
++			break
++		}
++		i += 8
++	}
++	for i < n {
++		b := s[i]
++		if b < 0x20 || b == '"' || b == '\\' {
++			return i
++		}
++		i++
++	}
++	return n
++}
++
++func appendEscByte(dst []byte, b byte) []byte {
++	switch b {
++	case '"', '\\':
++		return append(dst, '\\', b)
++	case '\n':
++		return append(dst, '\\', 'n')
++	case '\r':
++		return append(dst, '\\', 'r')
++	case '\t':
++		return append(dst, '\\', 't')
++	default:
++		// Bytes < 0x20 other than \n, \r, \t.
++		return append(dst, '\\', 'u', '0', '0', _hex[b>>4], _hex[b&0xF])
++	}
++}
++
++func appendUTF8(dst []byte, s string) []byte {
++	if utf8.ValidString(s) {
++		return append(dst, s...)
++	}
++	start := 0
++	for i := 0; i < len(s); {
++		if s[i] < utf8.RuneSelf {
++			i++
++			continue
++		}
++		r, size := utf8.DecodeRuneInString(s[i:])
++		if r == utf8.RuneError && size == 1 {
++			dst = append(dst, s[start:i]...)
++			dst = append(dst, `\ufffd`...)
++			i++
++			start = i
++			continue
++		}
++		i += size
++	}
++	if start < len(s) {
++		dst = append(dst, s[start:]...)
++	}
++	return dst
++}

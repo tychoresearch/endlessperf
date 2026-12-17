@@ -1,0 +1,373 @@
+diff --git a/okio/src/commonMain/kotlin/okio/Buffer.kt b/okio/src/commonMain/kotlin/okio/Buffer.kt
+index eec1bb9..4ea0bc8 100644
+--- a/okio/src/commonMain/kotlin/okio/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/Buffer.kt
+@@ -31,6 +31,13 @@ package okio
+ expect class Buffer() : BufferedSource, BufferedSink {
+   internal var head: Segment?
+ 
++  /**
++   * Cached random-access view of [head]'s circular list, or null if stale.
++   * [segmentIndexOffsets]`[i]` is the buffer offset of [segmentIndex]`[i]`.
++   */
++  internal var segmentIndex: Array<Segment>?
++  internal var segmentIndexOffsets: LongArray?
++
+   var size: Long
+     internal set
+ 
+diff --git a/okio/src/commonMain/kotlin/okio/CommonPlatform.kt b/okio/src/commonMain/kotlin/okio/CommonPlatform.kt
+index e073d0b..aacc3d1 100644
+--- a/okio/src/commonMain/kotlin/okio/CommonPlatform.kt
++++ b/okio/src/commonMain/kotlin/okio/CommonPlatform.kt
+@@ -23,6 +23,14 @@ internal expect fun ByteArray.toUtf8String(): String
+ 
+ internal expect fun String.asUtf8ToByteArray(): ByteArray
+ 
++internal expect fun platformArrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean
++
+ // TODO make internal https://youtrack.jetbrains.com/issue/KT-37316
+ expect class ArrayIndexOutOfBoundsException(message: String?) : IndexOutOfBoundsException
+ 
+diff --git a/okio/src/commonMain/kotlin/okio/Util.kt b/okio/src/commonMain/kotlin/okio/Util.kt
+index 9e6e9c5..0718b42 100644
+--- a/okio/src/commonMain/kotlin/okio/Util.kt
++++ b/okio/src/commonMain/kotlin/okio/Util.kt
+@@ -93,12 +93,7 @@ internal fun arrayRangeEquals(
+   b: ByteArray,
+   bOffset: Int,
+   byteCount: Int,
+-): Boolean {
+-  for (i in 0 until byteCount) {
+-    if (a[i + aOffset] != b[i + bOffset]) return false
+-  }
+-  return true
+-}
++): Boolean = platformArrayRangeEquals(a, aOffset, b, bOffset, byteCount)
+ 
+ internal fun Byte.toHexString(): String {
+   val result = CharArray(2)
+diff --git a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+index ccb92bb..c0eadd0 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+@@ -34,6 +34,7 @@ import okio.SegmentedByteString
+ import okio.Sink
+ import okio.Source
+ import okio.and
++import okio.arrayRangeEquals
+ import okio.asUtf8ToByteArray
+ import okio.checkOffsetAndCount
+ import okio.minOf
+@@ -71,12 +72,14 @@ internal fun rangeEquals(
+       segmentLimit = segment.limit
+     }
+ 
+-    if (data[segmentPos] != bytes[i]) {
++    val step = minOf(bytesLimit - i, segmentLimit - segmentPos)
++    if (step == 0) continue
++    if (!arrayRangeEquals(data, segmentPos, bytes, i, step)) {
+       return false
+     }
+ 
+-    segmentPos++
+-    i++
++    segmentPos += step
++    i += step
+   }
+ 
+   return true
+@@ -99,9 +102,55 @@ internal fun Buffer.readUtf8Line(newline: Long): String {
+   }
+ }
+ 
++/** Build a random-access index of this buffer's segments. No-op if the buffer is empty. */
++internal fun Buffer.buildSegmentIndex() {
++  val head = this.head ?: return
++  var n = 0
++  var s = head
++  do {
++    n++
++    s = s.next!!
++  } while (s !== head)
++
++  val index = arrayOfNulls<Segment>(n)
++  val offsets = LongArray(n)
++  s = head
++  var offset = 0L
++  for (i in 0 until n) {
++    index[i] = s
++    offsets[i] = offset
++    offset += (s.limit - s.pos).toLong()
++    s = s.next!!
++  }
++  @Suppress("UNCHECKED_CAST")
++  segmentIndex = index as Array<Segment>
++  segmentIndexOffsets = offsets
++}
++
++/**
++ * Returns the greatest index `i` such that `this[i] <= value`, or -1 if `value` is less than every
++ * element. [this] must be sorted in nondecreasing order.
++ */
++@Suppress("NOTHING_TO_INLINE")
++internal inline fun LongArray.floorIndex(value: Long): Int {
++  var lo = 0
++  var hi = size - 1
++  while (lo <= hi) {
++    val mid = (lo + hi) ushr 1
++    val midVal = this[mid]
++    when {
++      midVal < value -> lo = mid + 1
++      midVal > value -> hi = mid - 1
++      else -> return mid
++    }
++  }
++  return hi
++}
++
+ /**
+  * Invoke `lambda` with the segment and offset at `fromIndex`. Searches from the front or the back
+- * depending on what's closer to `fromIndex`.
++ * depending on what's closer to `fromIndex`. Large buffers keep a segment index so lookups are
++ * logarithmic rather than linear in the number of segments.
+  */
+ internal inline fun <T> Buffer.seek(
+   fromIndex: Long,
+@@ -109,6 +158,26 @@ internal inline fun <T> Buffer.seek(
+ ): T {
+   var s: Segment = head ?: return lambda(null, -1L)
+ 
++  var index = segmentIndex
++  var offsets = segmentIndexOffsets
++  if (index == null && size >= Segment.SIZE.toLong() * 4L) {
++    buildSegmentIndex()
++    index = segmentIndex
++    offsets = segmentIndexOffsets
++  }
++  if (index != null && offsets != null && fromIndex >= 0L && fromIndex < size) {
++    val i = offsets.floorIndex(fromIndex)
++    if (i >= 0) {
++      val indexed = index[i]
++      // Drop a stale cache (for example after UnsafeCursor replaced a shared segment).
++      if (indexed.next != null && indexed.prev != null) {
++        return lambda(indexed, offsets[i])
++      }
++    }
++    segmentIndex = null
++    segmentIndexOffsets = null
++  }
++
+   if (size - fromIndex < fromIndex) {
+     // We're scanning in the back half of this buffer. Find the segment starting at the back.
+     var offset = size
+@@ -1401,12 +1470,33 @@ internal inline fun Buffer.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    if (this[offset + i] != bytes[bytesOffset + i]) {
+-      return false
++  if (byteCount == 0) return true
++  // SegmentedByteString.internalArray() copies; compare through rangeEquals instead.
++  val data = if (bytes is SegmentedByteString) null else bytes.internalArray()
++  return seek(offset) { s, segmentOffset ->
++    var s = s!!
++    var pos = (s.pos + offset - segmentOffset).toInt()
++    var bytesOffset = bytesOffset
++    var remaining = byteCount
++    while (remaining > 0) {
++      if (pos == s.limit) {
++        s = s.next!!
++        pos = s.pos
++        continue
++      }
++      val step = minOf(remaining, s.limit - pos)
++      val equal = if (data != null) {
++        arrayRangeEquals(s.data, pos, data, bytesOffset, step)
++      } else {
++        bytes.rangeEquals(bytesOffset, s.data, pos, step)
++      }
++      if (!equal) return false
++      pos += step
++      bytesOffset += step
++      remaining -= step
+     }
++    true
+   }
+-  return true
+ }
+ 
+ internal inline fun Buffer.commonEquals(other: Any?): Boolean {
+@@ -1602,6 +1692,8 @@ internal inline fun UnsafeCursor.commonSeek(offset: Long): Int {
+ 
+   // If we're going to write and our segment is shared, swap it for a read-write one.
+   if (readWrite && next!!.shared) {
++    buffer.segmentIndex = null
++    buffer.segmentIndexOffsets = null
+     val unsharedNext = next.unsharedCopy()
+     if (buffer.head === next) {
+       buffer.head = unsharedNext
+diff --git a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+index 6341b11..8ab2c42 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+@@ -425,10 +425,14 @@ internal inline fun RealBufferedSource.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
++  if (byteCount == 0) return true
++  var i = 0
++  while (i < byteCount) {
+     val bufferOffset = offset + i
+-    if (!request(bufferOffset + 1)) return false
+-    if (buffer[bufferOffset] != bytes[bytesOffset + i]) return false
++    if (!request(bufferOffset + 1L)) return false
++    val step = minOf((byteCount - i).toLong(), buffer.size - bufferOffset).toInt()
++    if (!buffer.rangeEquals(bufferOffset, bytes, bytesOffset + i, step)) return false
++    i += step
+   }
+   return true
+ }
+diff --git a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+index a95b242..c4d0766 100644
+--- a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
++++ b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+@@ -20,11 +20,57 @@ import java.util.concurrent.locks.ReentrantLock
+ import kotlin.concurrent.withLock as jvmWithLock
+ import kotlin.contracts.InvocationKind
+ import kotlin.contracts.contract
++import sun.misc.Unsafe
+ 
+ internal actual fun ByteArray.toUtf8String(): String = String(this, Charsets.UTF_8)
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = toByteArray(Charsets.UTF_8)
+ 
++private val UNSAFE: Unsafe? = try {
++  val field = Unsafe::class.java.getDeclaredField("theUnsafe")
++  field.isAccessible = true
++  field.get(null) as Unsafe
++} catch (_: Throwable) {
++  null
++}
++
++private val BYTE_ARRAY_BASE: Long = try {
++  Unsafe.ARRAY_BYTE_BASE_OFFSET.toLong()
++} catch (_: Throwable) {
++  16L
++}
++
++internal actual fun platformArrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean {
++  val unsafe = UNSAFE
++  if (unsafe != null && byteCount >= 8) {
++    var i = 0
++    val aAddr = BYTE_ARRAY_BASE + aOffset
++    val bAddr = BYTE_ARRAY_BASE + bOffset
++    val longLimit = byteCount - 7
++    while (i < longLimit) {
++      if (unsafe.getLong(a, aAddr + i) != unsafe.getLong(b, bAddr + i)) return false
++      i += 8
++    }
++    while (i < byteCount) {
++      if (a[aOffset + i] != b[bOffset + i]) return false
++      i++
++    }
++    return true
++  }
++  var i = 0
++  while (i < byteCount) {
++    if (a[aOffset + i] != b[bOffset + i]) return false
++    i++
++  }
++  return true
++}
++
+ // TODO remove if https://youtrack.jetbrains.com/issue/KT-20641 provides a better solution
+ actual typealias ArrayIndexOutOfBoundsException = java.lang.ArrayIndexOutOfBoundsException
+ 
+diff --git a/okio/src/jvmMain/kotlin/okio/Buffer.kt b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+index 0fa10d7..5b873a5 100644
+--- a/okio/src/jvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+@@ -76,9 +76,19 @@ import okio.internal.commonWriteUtf8CodePoint
+ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+   @JvmField internal actual var head: Segment? = null
+ 
++  @JvmField internal actual var segmentIndex: Array<Segment>? = null
++
++  @JvmField internal actual var segmentIndexOffsets: LongArray? = null
++
+   @get:JvmName("size")
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      if (field != value) {
++        segmentIndex = null
++        segmentIndexOffsets = null
++      }
++      field = value
++    }
+ 
+   override fun buffer() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+index f8019d1..da37d0e 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+@@ -71,8 +71,18 @@ import okio.internal.commonWriteUtf8CodePoint
+ actual class Buffer : BufferedSource, BufferedSink {
+   internal actual var head: Segment? = null
+ 
++  internal actual var segmentIndex: Array<Segment>? = null
++
++  internal actual var segmentIndexOffsets: LongArray? = null
++
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      if (field != value) {
++        segmentIndex = null
++        segmentIndexOffsets = null
++      }
++      field = value
++    }
+ 
+   actual override val buffer: Buffer get() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+index ffe9253..fc2ee96 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+@@ -27,6 +27,19 @@ internal actual fun ByteArray.toUtf8String(): String = commonToUtf8String()
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = commonAsUtf8ToByteArray()
+ 
++internal actual fun platformArrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean {
++  for (i in 0 until byteCount) {
++    if (a[i + aOffset] != b[i + bOffset]) return false
++  }
++  return true
++}
++
+ actual open class ArrayIndexOutOfBoundsException actual constructor(
+   message: String?,
+ ) : IndexOutOfBoundsException(message)

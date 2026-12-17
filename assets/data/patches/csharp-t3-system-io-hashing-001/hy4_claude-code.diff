@@ -1,0 +1,260 @@
+diff --git a/src/System/IO/Hashing/XxHash3.cs b/src/System/IO/Hashing/XxHash3.cs
+index f156950..aae339e 100644
+--- a/src/System/IO/Hashing/XxHash3.cs
++++ b/src/System/IO/Hashing/XxHash3.cs
+@@ -565,6 +565,16 @@ namespace System.IO.Hashing
+                     secret = customSecret;
+                 }
+ 
++#if NET7_0_OR_GREATER
++                // Keep the accumulators in vector registers for the entire computation, inlining
++                // the scramble at each block boundary. This avoids a call and a memory round trip
++                // for the accumulator state once per 1 KiB block.
++                if (Avx2.IsSupported && BitConverter.IsLittleEndian)
++                {
++                    return HashLongAvx2(source, length, secret);
++                }
++#endif
++
+                 ulong* accumulators = stackalloc ulong[AccumulatorCount];
+                 InitializeAccumulators(accumulators);
+ 
+@@ -588,6 +598,79 @@ namespace System.IO.Hashing
+             }
+         }
+ 
++#if NET7_0_OR_GREATER
++        /// <summary>Accumulates one 32-byte half (four accumulator lanes) into <paramref name="acc"/>.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector256<ulong> AccumulateHalf(Vector256<ulong> acc, byte* source, byte* secret)
++        {
++            Vector256<uint> dataVec = Vector256.Load((uint*)source);
++            Vector256<uint> key = dataVec ^ Vector256.Load((uint*)secret);
++            Vector256<uint> keyLow = Avx2.Shuffle(key.AsInt32(), 0x31).AsUInt32();
++            Vector256<ulong> product = Avx2.Multiply(key, keyLow);
++            Vector256<ulong> dataSwap = Avx2.Shuffle(dataVec.AsInt32(), 0x4E).AsUInt64();
++            return acc + (product + dataSwap);
++        }
++
++        /// <summary>
++        /// Fused AVX2 implementation of the long-input hash. The eight accumulators live in two
++        /// vector registers for the whole computation; the per-block scramble is inlined rather
++        /// than performed by a separate call that would round-trip the state through memory.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static ulong HashLongAvx2(byte* source, uint length, byte* secret)
++        {
++            Vector256<ulong> acc0 = Vector256.Create(
++                (ulong)XxHash32.Prime32_3, XxHash64.Prime64_1, XxHash64.Prime64_2, XxHash64.Prime64_3);
++            Vector256<ulong> acc1 = Vector256.Create(
++                XxHash64.Prime64_4, (ulong)XxHash32.Prime32_2, XxHash64.Prime64_5, (ulong)XxHash32.Prime32_1);
++
++            byte* scrambleSecret = secret + (SecretLengthBytes - StripeLengthBytes);
++            Vector256<ulong> scrambleKey0 = Vector256.Load((ulong*)scrambleSecret);
++            Vector256<ulong> scrambleKey1 = Vector256.Load((ulong*)(scrambleSecret + Vector256<byte>.Count));
++
++            int nbStripes = (int)((length - 1) / StripeLengthBytes);
++            int blocks = nbStripes / NumStripesPerBlock;
++            int tail = nbStripes - (blocks * NumStripesPerBlock);
++
++            byte* sp = source;
++            for (int b = 0; b < blocks; b++)
++            {
++                byte* kp = secret;
++                for (int n = NumStripesPerBlock; n > 0; n--)
++                {
++                    acc0 = AccumulateHalf(acc0, sp, kp);
++                    acc1 = AccumulateHalf(acc1, sp + Vector256<byte>.Count, kp + Vector256<byte>.Count);
++                    sp += StripeLengthBytes;
++                    kp += SecretConsumeRateBytes;
++                }
++
++                acc0 = MultiplyByPrime32_1(acc0 ^ Vector256.ShiftRightLogical(acc0, 47) ^ scrambleKey0);
++                acc1 = MultiplyByPrime32_1(acc1 ^ Vector256.ShiftRightLogical(acc1, 47) ^ scrambleKey1);
++            }
++
++            byte* kpTail = secret;
++            for (int n = tail; n > 0; n--)
++            {
++                acc0 = AccumulateHalf(acc0, sp, kpTail);
++                acc1 = AccumulateHalf(acc1, sp + Vector256<byte>.Count, kpTail + Vector256<byte>.Count);
++                sp += StripeLengthBytes;
++                kpTail += SecretConsumeRateBytes;
++            }
++
++            // The final stripe is taken from the end of the input with a secret offset that is
++            // deliberately different from the one used by the streaming stripes.
++            byte* lastStripe = source + length - StripeLengthBytes;
++            byte* lastSecret = secret + (SecretLengthBytes - StripeLengthBytes - SecretLastAccStartBytes);
++            acc0 = AccumulateHalf(acc0, lastStripe, lastSecret);
++            acc1 = AccumulateHalf(acc1, lastStripe + Vector256<byte>.Count, lastSecret + Vector256<byte>.Count);
++
++            ulong* accMem = stackalloc ulong[AccumulatorCount];
++            Vector256.Store(acc0, accMem);
++            Vector256.Store(acc1, accMem + Vector256<ulong>.Count);
++            return MergeAccumulators(accMem, secret + SecretMergeAccsStartBytes, (ulong)length * XxHash64.Prime64_1);
++        }
++#endif
++
+         private static void ConsumeStripes(ulong* accumulators, ref ulong stripesSoFar, ulong stripesPerBlock, byte* source, ulong stripes, byte* secret)
+         {
+             Debug.Assert(stripes <= stripesPerBlock); // can handle max 1 scramble per invocation
+@@ -728,6 +811,52 @@ namespace System.IO.Hashing
+         [MethodImpl(MethodImplOptions.NoInlining)]
+         private static void Accumulate(ulong* accumulators, byte* source, byte* secret, int stripesToProcess)
+         {
++#if NET7_0_OR_GREATER
++            // On AVX2 the two 128-bit halves of the accumulator vector only ever interact within
++            // their own lane, so the swaps can be performed with cheap immediate-based vpshufd
++            // instructions instead of the cross-lane vpermd that Vector256.Shuffle produces.
++            // The accumulators are held in vector registers for the whole run of stripes: the
++            // reference algorithm only ever adds into them, so there is no need to round-trip
++            // them through memory once per stripe. Both the multiply and the byte-swap chains
++            // are independent of the accumulator state, letting consecutive stripes overlap.
++            if (Avx2.IsSupported && BitConverter.IsLittleEndian)
++            {
++                Vector256<ulong> acc0 = Vector256.Load(accumulators);
++                Vector256<ulong> acc1 = Vector256.Load(accumulators + Vector256<ulong>.Count);
++
++                byte* src = source;
++                byte* sec = secret;
++                for (int n = stripesToProcess; n > 0; n--)
++                {
++                    // Accumulators 0..3: bytes [0..31] of the stripe.
++                    {
++                        Vector256<uint> dataVec = Vector256.Load((uint*)src);
++                        Vector256<uint> key = dataVec ^ Vector256.Load((uint*)sec);
++                        Vector256<uint> keyLow = Avx2.Shuffle(key.AsInt32(), 0x31).AsUInt32();
++                        Vector256<ulong> product = Avx2.Multiply(key, keyLow);
++                        Vector256<ulong> dataSwap = Avx2.Shuffle(dataVec.AsInt32(), 0x4E).AsUInt64();
++                        acc0 += product + dataSwap;
++                    }
++
++                    // Accumulators 4..7: bytes [32..63] of the stripe.
++                    {
++                        Vector256<uint> dataVec = Vector256.Load((uint*)(src + Vector256<byte>.Count));
++                        Vector256<uint> key = dataVec ^ Vector256.Load((uint*)(sec + Vector256<byte>.Count));
++                        Vector256<uint> keyLow = Avx2.Shuffle(key.AsInt32(), 0x31).AsUInt32();
++                        Vector256<ulong> product = Avx2.Multiply(key, keyLow);
++                        Vector256<ulong> dataSwap = Avx2.Shuffle(dataVec.AsInt32(), 0x4E).AsUInt64();
++                        acc1 += product + dataSwap;
++                    }
++
++                    src += StripeLengthBytes;
++                    sec += SecretConsumeRateBytes;
++                }
++
++                Vector256.Store(acc0, accumulators);
++                Vector256.Store(acc1, accumulators + Vector256<ulong>.Count);
++                return;
++            }
++#endif
+             for (int i = 0; i < stripesToProcess; i++)
+             {
+                 Accumulate512Inlined(accumulators, source + (i * StripeLengthBytes), secret + (i * SecretConsumeRateBytes));
+@@ -752,9 +881,15 @@ namespace System.IO.Hashing
+                     Vector256<uint> sourceVec = Vector256.Load((uint*)source);
+                     Vector256<uint> sourceKey = sourceVec ^ Vector256.Load((uint*)secret);
+ 
+-                    // TODO: Figure out how to unwind this shuffle and just use Vector256.Multiply
+-                    Vector256<uint> sourceKeyLow = Vector256.Shuffle(sourceKey, Vector256.Create(1u, 0, 3, 0, 5, 0, 7, 0));
+-                    Vector256<uint> sourceSwap = Vector256.Shuffle(sourceVec, Vector256.Create(2u, 3, 0, 1, 6, 7, 4, 5));
++                    // Both swaps stay within a 128-bit lane, so on AVX2 an immediate vpshufd
++                    // replaces the cross-lane vpermd that Vector256.Shuffle emits. vpmuludq
++                    // only reads the even dwords, which is all the 0x31 shuffle has to place.
++                    Vector256<uint> sourceKeyLow = Avx2.IsSupported ?
++                        Avx2.Shuffle(sourceKey.AsInt32(), 0x31).AsUInt32() :
++                        Vector256.Shuffle(sourceKey, Vector256.Create(1u, 0, 3, 0, 5, 0, 7, 0));
++                    Vector256<uint> sourceSwap = Avx2.IsSupported ?
++                        Avx2.Shuffle(sourceVec.AsInt32(), 0x4E).AsUInt32() :
++                        Vector256.Shuffle(sourceVec, Vector256.Create(2u, 3, 0, 1, 6, 7, 4, 5));
+                     Vector256<ulong> sum = accVec + sourceSwap.AsUInt64();
+                     Vector256<ulong> product = Avx2.IsSupported ?
+                         Avx2.Multiply(sourceKey, sourceKeyLow) :
+@@ -775,9 +910,13 @@ namespace System.IO.Hashing
+                     Vector128<uint> sourceVec = Vector128.Load((uint*)source);
+                     Vector128<uint> sourceKey = sourceVec ^ Vector128.Load((uint*)secret);
+ 
+-                    // TODO: Figure out how to unwind this shuffle and just use Vector128.Multiply
+-                    Vector128<uint> sourceKeyLow = Vector128.Shuffle(sourceKey, Vector128.Create(1u, 0, 3, 0));
+-                    Vector128<uint> sourceSwap = Vector128.Shuffle(sourceVec, Vector128.Create(2u, 3, 0, 1));
++                    // Immediate pshufd is cheaper than the general shuffle on SSE2 as well.
++                    Vector128<uint> sourceKeyLow = Sse2.IsSupported ?
++                        Sse2.Shuffle(sourceKey.AsInt32(), 0x31).AsUInt32() :
++                        Vector128.Shuffle(sourceKey, Vector128.Create(1u, 0, 3, 0));
++                    Vector128<uint> sourceSwap = Sse2.IsSupported ?
++                        Sse2.Shuffle(sourceVec.AsInt32(), 0x4E).AsUInt32() :
++                        Vector128.Shuffle(sourceVec, Vector128.Create(2u, 3, 0, 1));
+                     Vector128<ulong> sum = accVec + sourceSwap.AsUInt64();
+                     Vector128<ulong> product = Sse2.IsSupported ?
+                         Sse2.Multiply(sourceKey, sourceKeyLow) :
+@@ -804,10 +943,48 @@ namespace System.IO.Hashing
+             }
+         }
+ 
++        /// <summary>
++        /// Multiplies each 64-bit lane by the 32-bit constant <see cref="XxHash32.Prime32_1"/>.
++        /// AVX2 has no 64x64 multiply, so a plain <c>Vector256&lt;ulong&gt; *</c> is emulated
++        /// with scalar multiplies and stack spills. Because the multiplier fits in 32 bits,
++        /// the product can be formed with two <c>vpmuludq</c> operations instead.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector256<ulong> MultiplyByPrime32_1(Vector256<ulong> value)
++        {
++            Vector256<uint> prime = Vector256.Create((uint)XxHash32.Prime32_1);
++            Vector256<ulong> low = Avx2.Multiply(value.AsUInt32(), prime); // (uint)value * prime
++            Vector256<ulong> high = Avx2.Multiply(Avx2.ShiftRightLogical(value, 32).AsUInt32(), prime); // (value >> 32) * prime
++            return low + Avx2.ShiftLeftLogical(high, 32);
++        }
++
++        /// <summary>SSE2 counterpart: two <c>pmuludq</c> operations form the 64x32 product.</summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector128<ulong> MultiplyByPrime32_1(Vector128<ulong> value)
++        {
++            Vector128<uint> prime = Vector128.Create((uint)XxHash32.Prime32_1);
++            Vector128<ulong> low = Sse2.Multiply(value.AsUInt32(), prime); // (uint)value * prime
++            Vector128<ulong> high = Sse2.Multiply(Sse2.ShiftRightLogical(value, 32).AsUInt32(), prime); // (value >> 32) * prime
++            return low + Sse2.ShiftLeftLogical(high, 32);
++        }
++
+         private static void ScrambleAccumulators(ulong* accumulators, byte* secret)
+         {
+ #if NET7_0_OR_GREATER
+-            if (Vector256.IsHardwareAccelerated && BitConverter.IsLittleEndian)
++            if (Avx2.IsSupported && BitConverter.IsLittleEndian)
++            {
++                for (int i = 0; i < AccumulatorCount / Vector256<ulong>.Count; i++)
++                {
++                    Vector256<ulong> accVec = Vector256.Load(accumulators);
++                    Vector256<ulong> xorShift = accVec ^ Vector256.ShiftRightLogical(accVec, 47);
++                    Vector256<ulong> xorWithKey = xorShift ^ Vector256.Load((ulong*)secret);
++                    Vector256.Store(MultiplyByPrime32_1(xorWithKey), accumulators);
++
++                    accumulators += Vector256<ulong>.Count;
++                    secret += Vector256<byte>.Count;
++                }
++            }
++            else if (Vector256.IsHardwareAccelerated && BitConverter.IsLittleEndian)
+             {
+                 for (int i = 0; i < AccumulatorCount / Vector256<ulong>.Count; i++)
+                 {
+@@ -820,6 +997,19 @@ namespace System.IO.Hashing
+                     secret += Vector256<byte>.Count;
+                 }
+             }
++            else if (Sse2.IsSupported && BitConverter.IsLittleEndian)
++            {
++                for (int i = 0; i < AccumulatorCount / Vector128<ulong>.Count; i++)
++                {
++                    Vector128<ulong> accVec = Vector128.Load(accumulators);
++                    Vector128<ulong> xorShift = accVec ^ Vector128.ShiftRightLogical(accVec, 47);
++                    Vector128<ulong> xorWithKey = xorShift ^ Vector128.Load((ulong*)secret);
++                    Vector128.Store(MultiplyByPrime32_1(xorWithKey), accumulators);
++
++                    accumulators += Vector128<ulong>.Count;
++                    secret += Vector128<byte>.Count;
++                }
++            }
+             else if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
+             {
+                 for (int i = 0; i < AccumulatorCount / Vector128<ulong>.Count; i++)

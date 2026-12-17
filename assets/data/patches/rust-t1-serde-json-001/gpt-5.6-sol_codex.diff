@@ -1,0 +1,166 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..6530d06 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -442,9 +442,13 @@ impl<'a> SliceRead<'a> {
+         let mut start = self.index;
+ 
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            let remaining = &self.slice[self.index..];
++            let next = if validate {
++                next_escape(remaining)
++            } else {
++                memchr::memchr2(b'"', b'\\', remaining)
++            };
++            self.index += next.unwrap_or(remaining.len());
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -538,9 +542,8 @@ impl<'a> Read<'a> for SliceRead<'a> {
+ 
+     fn ignore_str(&mut self) -> Result<()> {
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            let remaining = &self.slice[self.index..];
++            self.index += next_escape(remaining).unwrap_or(remaining.len());
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -807,6 +810,132 @@ static ESCAPE: [bool; 256] = {
+     ]
+ };
+ 
++// Finds the next byte that requires special handling while parsing a string.
++// The x86-64 implementation uses baseline SSE2, while the portable fallback
++// checks a machine word at a time.
++#[cfg(target_arch = "x86_64")]
++#[inline(always)]
++fn next_escape(slice: &[u8]) -> Option<usize> {
++    use core::arch::x86_64::{
++        __m128i, _mm_cmpgt_epi8, _mm_cmpeq_epi8, _mm_loadu_si128,
++        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_xor_si128,
++    };
++
++    let mut index = 0;
++    // SAFETY: SSE2 is part of the x86-64 baseline, and each unaligned load is
++    // guarded by a length check covering all bytes in the vector.
++    unsafe {
++        let quote = _mm_set1_epi8(b'"' as i8);
++        let backslash = _mm_set1_epi8(b'\\' as i8);
++        let flip = _mm_set1_epi8(i8::MIN);
++        let control_limit = _mm_set1_epi8((0x20_u8 ^ 0x80) as i8);
++
++        while index + 32 <= slice.len() {
++            let first = _mm_loadu_si128(slice.as_ptr().add(index) as *const __m128i);
++            let second = _mm_loadu_si128(slice.as_ptr().add(index + 16) as *const __m128i);
++            let first_quotes = _mm_cmpeq_epi8(first, quote);
++            let second_quotes = _mm_cmpeq_epi8(second, quote);
++            let first_backslashes = _mm_cmpeq_epi8(first, backslash);
++            let second_backslashes = _mm_cmpeq_epi8(second, backslash);
++            // Signed comparison after flipping the sign bit is an unsigned
++            // byte comparison, so this recognizes exactly 0x00..=0x1f.
++            let first_unsigned = _mm_xor_si128(first, flip);
++            let second_unsigned = _mm_xor_si128(second, flip);
++            let first_controls = _mm_cmpgt_epi8(control_limit, first_unsigned);
++            let second_controls = _mm_cmpgt_epi8(control_limit, second_unsigned);
++            let first_special =
++                _mm_or_si128(_mm_or_si128(first_quotes, first_backslashes), first_controls);
++            let second_special =
++                _mm_or_si128(_mm_or_si128(second_quotes, second_backslashes), second_controls);
++            let mask = _mm_movemask_epi8(first_special) as u32
++                | (_mm_movemask_epi8(second_special) as u32) << 16;
++            if mask != 0 {
++                return Some(index + mask.trailing_zeros() as usize);
++            }
++            index += 32;
++        }
++
++        if index + 16 <= slice.len() {
++            let bytes = _mm_loadu_si128(slice.as_ptr().add(index) as *const __m128i);
++            let quotes = _mm_cmpeq_epi8(bytes, quote);
++            let backslashes = _mm_cmpeq_epi8(bytes, backslash);
++            let unsigned = _mm_xor_si128(bytes, flip);
++            let controls = _mm_cmpgt_epi8(control_limit, unsigned);
++            let special = _mm_or_si128(_mm_or_si128(quotes, backslashes), controls);
++            let mask = _mm_movemask_epi8(special) as u32;
++            if mask != 0 {
++                return Some(index + mask.trailing_zeros() as usize);
++            }
++            index += 16;
++        }
++    }
++
++    slice[index..]
++        .iter()
++        .position(|&ch| ESCAPE[ch as usize])
++        .map(|offset| index + offset)
++}
++
++#[cfg(not(target_arch = "x86_64"))]
++#[inline(always)]
++fn next_escape(slice: &[u8]) -> Option<usize> {
++    #[inline]
++    fn escape_mask(word: usize) -> usize {
++        const LO: usize = usize::MAX / 0xff;
++        const HI: usize = LO * 0x80;
++        const QUOTE: usize = LO * b'"' as usize;
++        const BACKSLASH: usize = LO * b'\\' as usize;
++        const CONTROL: usize = LO * 0x20;
++
++        let control = word.wrapping_sub(CONTROL) & !word;
++        let quote = word ^ QUOTE;
++        let quote = quote.wrapping_sub(LO) & !quote;
++        let backslash = word ^ BACKSLASH;
++        let backslash = backslash.wrapping_sub(LO) & !backslash;
++        (control | quote | backslash) & HI
++    }
++
++    #[inline]
++    fn first_escape_in_word(word: usize, mask: usize) -> usize {
++        #[cfg(target_endian = "little")]
++        {
++            let _ = word;
++            mask.trailing_zeros() as usize / 8
++        }
++        #[cfg(target_endian = "big")]
++        {
++            // Borrow propagation in escape_mask can set additional bits after
++            // a match in numeric byte order. On big-endian targets, use the
++            // mask only as a fast rejection and locate the byte directly.
++            word.to_be_bytes()
++                .iter()
++                .position(|&ch| ESCAPE[ch as usize])
++                .unwrap()
++        }
++    }
++
++    let word_bytes = core::mem::size_of::<usize>();
++    let mut index = 0;
++
++    while index + word_bytes <= slice.len() {
++        // SAFETY: the loop condition guarantees that a full word is in bounds;
++        // read_unaligned does not impose any alignment requirement.
++        let word = unsafe {
++            core::ptr::read_unaligned(slice.as_ptr().add(index) as *const usize)
++        };
++        let mask = escape_mask(word);
++        if mask != 0 {
++            return Some(index + first_escape_in_word(word, mask));
++        }
++        index += word_bytes;
++    }
++
++    slice[index..]
++        .iter()
++        .position(|&ch| ESCAPE[ch as usize])
++        .map(|offset| index + offset)
++}
++
+ fn next_or_eof<'de, R>(read: &mut R) -> Result<u8>
+ where
+     R: ?Sized + Read<'de>,

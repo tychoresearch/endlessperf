@@ -1,0 +1,524 @@
+diff --git a/regex-syntax/src/ast/mod.rs b/regex-syntax/src/ast/mod.rs
+index 7e2426d..fcddcd2 100644
+--- a/regex-syntax/src/ast/mod.rs
++++ b/regex-syntax/src/ast/mod.rs
+@@ -1732,7 +1732,23 @@ impl Drop for ClassSet {
+                         stack.push(mem::replace(&mut x.kind, empty_set()));
+                     }
+                     ClassSetItem::Union(ref mut x) => {
+-                        stack.extend(x.items.drain(..).map(ClassSet::Item));
++                        // Only items that can contain other class sets need
++                        // to go through our explicit stack. Everything else
++                        // is dropped in place below, which avoids moving
++                        // every item of a big union on to the heap.
++                        for item in x.items.iter_mut() {
++                            match *item {
++                                ClassSetItem::Bracketed(_)
++                                | ClassSetItem::Union(_) => {
++                                    let empty =
++                                        ClassSetItem::Empty(empty_span());
++                                    let item = mem::replace(item, empty);
++                                    stack.push(ClassSet::Item(item));
++                                }
++                                _ => {}
++                            }
++                        }
++                        x.items.clear();
+                     }
+                 },
+                 ClassSet::BinaryOp(ref mut op) => {
+diff --git a/regex-syntax/src/ast/parse.rs b/regex-syntax/src/ast/parse.rs
+index bdaab72..2be8919 100644
+--- a/regex-syntax/src/ast/parse.rs
++++ b/regex-syntax/src/ast/parse.rs
+@@ -495,15 +495,16 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+             return false;
+         }
+         let Position { mut offset, mut line, mut column } = self.pos();
+-        if self.char() == '\n' {
++        let c = self.char();
++        if c == '\n' {
+             line = line.checked_add(1).unwrap();
+             column = 1;
+         } else {
+             column = column.checked_add(1).unwrap();
+         }
+-        offset += self.char().len_utf8();
++        offset += c.len_utf8();
+         self.parser().pos.set(Position { offset, line, column });
+-        self.pattern()[self.offset()..].chars().next().is_some()
++        !self.is_eof()
+     }
+ 
+     /// If the substring starting at the current position of the parser has
+@@ -640,12 +641,13 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+ 
+     /// Create a span that covers the current character.
+     fn span_char(&self) -> Span {
++        let c = self.char();
+         let mut next = Position {
+-            offset: self.offset().checked_add(self.char().len_utf8()).unwrap(),
++            offset: self.offset().checked_add(c.len_utf8()).unwrap(),
+             line: self.line(),
+             column: self.column().checked_add(1).unwrap(),
+         };
+-        if self.char() == '\n' {
++        if c == '\n' {
+             next.line += 1;
+             next.column = 1;
+         }
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..cf93f0c 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -81,14 +81,51 @@ impl<I: Interval> IntervalSet<I> {
+ 
+     /// Add a new interval to this set.
+     pub fn push(&mut self, interval: I) {
+-        // TODO: This could be faster. e.g., Push the interval such that
+-        // it preserves canonicalization.
+-        self.ranges.push(interval);
+-        self.canonicalize();
+         // We don't know whether the new interval added here is considered
+         // case folded, so we conservatively assume that the entire set is
+         // no longer case folded if it was previously.
+         self.folded = false;
++
++        // Since this set is in canonical ordering, the existing intervals
++        // that need to be merged with the one given (i.e., those that either
++        // overlap with it or are adjacent to it) form a contiguous sub-slice.
++        // We find it via binary search and then replace it with the union of
++        // all the intervals involved. This preserves canonical ordering
++        // without needing to re-sort the entire set.
++        let (lower, upper) =
++            (interval.lower().as_u32(), interval.upper().as_u32());
++        let start = self
++            .ranges
++            .partition_point(|r| r.upper().as_u32().saturating_add(1) < lower);
++        let end = start
++            + self.ranges[start..].partition_point(|r| {
++                r.lower().as_u32() <= upper.saturating_add(1)
++            });
++        if start == end {
++            self.ranges.insert(start, interval);
++            return;
++        }
++        let lower = cmp::min(interval.lower(), self.ranges[start].lower());
++        let upper = cmp::max(interval.upper(), self.ranges[end - 1].upper());
++        self.ranges[start] = I::create(lower, upper);
++        self.ranges.drain(start + 1..end);
++    }
++
++    /// Add all of the given intervals to this set.
++    ///
++    /// This is equivalent to calling `push` for each of the intervals given,
++    /// but is substantially faster when adding many intervals since the set is
++    /// only converted to its canonical ordering once.
++    pub fn extend<T: IntoIterator<Item = I>>(&mut self, intervals: T) {
++        let old_len = self.ranges.len();
++        self.ranges.extend(intervals);
++        if self.ranges.len() == old_len {
++            return;
++        }
++        self.canonicalize();
++        // As with `push`, we don't know whether the new intervals are case
++        // folded or not.
++        self.folded = false;
+     }
+ 
+     /// Return an iterator over all intervals in this set.
+@@ -134,10 +171,43 @@ impl<I: Interval> IntervalSet<I> {
+         if other.ranges.is_empty() || self.ranges == other.ranges {
+             return;
+         }
+-        // This could almost certainly be done more efficiently.
+-        self.ranges.extend(&other.ranges);
+-        self.canonicalize();
+         self.folded = self.folded && other.folded;
++        if self.ranges.is_empty() {
++            self.ranges.extend(&other.ranges);
++            return;
++        }
++
++        // Both sets are in canonical ordering, so we can compute the union
++        // with a single merge pass over both sets instead of sorting. As with
++        // the other set operations, the result is appended to the end of this
++        // set, and the old intervals are drained once we're done.
++        let drain_end = self.ranges.len();
++        let (mut a, mut b) = (0, 0);
++        loop {
++            let range = if a < drain_end
++                && (b >= other.ranges.len()
++                    || self.ranges[a] <= other.ranges[b])
++            {
++                a += 1;
++                self.ranges[a - 1]
++            } else if b < other.ranges.len() {
++                b += 1;
++                other.ranges[b - 1]
++            } else {
++                break;
++            };
++            // If we've added at least one new range, then check if we can
++            // merge this range in the previously added range.
++            if self.ranges.len() > drain_end {
++                let last = self.ranges.last_mut().unwrap();
++                if let Some(union) = last.union(&range) {
++                    *last = union;
++                    continue;
++                }
++            }
++            self.ranges.push(range);
++        }
++        self.ranges.drain(..drain_end);
+     }
+ 
+     /// Intersect this set with the given set, in place.
+@@ -347,24 +417,22 @@ impl<I: Interval> IntervalSet<I> {
+         self.ranges.sort();
+         assert!(!self.ranges.is_empty());
+ 
+-        // Is there a way to do this in-place with constant memory? I couldn't
+-        // figure out a way to do it. So just append the canonicalization to
+-        // the end of this range, and then drain it before we're done.
+-        let drain_end = self.ranges.len();
+-        for oldi in 0..drain_end {
+-            // If we've added at least one new range, then check if we can
+-            // merge this range in the previously added range.
+-            if self.ranges.len() > drain_end {
+-                let (last, rest) = self.ranges.split_last_mut().unwrap();
+-                if let Some(union) = last.union(&rest[oldi]) {
+-                    *last = union;
+-                    continue;
+-                }
++        // Now that the ranges are sorted, we merge them in place. `last` is
++        // the index of the most recently written canonical range, which is
++        // always behind the range we're currently looking at. Each range is
++        // either merged into the range at `last`, or it starts a new range
++        // that is written immediately after it.
++        let mut last = 0;
++        for i in 1..self.ranges.len() {
++            let range = self.ranges[i];
++            if let Some(union) = self.ranges[last].union(&range) {
++                self.ranges[last] = union;
++            } else {
++                last += 1;
++                self.ranges[last] = range;
+             }
+-            let range = self.ranges[oldi];
+-            self.ranges.push(range);
+         }
+-        self.ranges.drain(..drain_end);
++        self.ranges.truncate(last + 1);
+     }
+ 
+     /// Returns true if and only if this class is in a canonical ordering.
+diff --git a/regex-syntax/src/hir/mod.rs b/regex-syntax/src/hir/mod.rs
+index 6d57fe3..1514780 100644
+--- a/regex-syntax/src/hir/mod.rs
++++ b/regex-syntax/src/hir/mod.rs
+@@ -1078,6 +1078,17 @@ impl ClassUnicode {
+         self.set.push(range);
+     }
+ 
++    /// Add all of the given ranges to this set.
++    ///
++    /// This is equivalent to calling `push` for every range given, but is
++    /// faster when adding many ranges at once.
++    pub(crate) fn extend<I>(&mut self, ranges: I)
++    where
++        I: IntoIterator<Item = ClassUnicodeRange>,
++    {
++        self.set.extend(ranges);
++    }
++
+     /// Return an iterator over all ranges in this class.
+     ///
+     /// The iterator yields ranges in ascending order.
+@@ -1377,6 +1388,17 @@ impl ClassBytes {
+         self.set.push(range);
+     }
+ 
++    /// Add all of the given ranges to this set.
++    ///
++    /// This is equivalent to calling `push` for every range given, but is
++    /// faster when adding many ranges at once.
++    pub(crate) fn extend<I>(&mut self, ranges: I)
++    where
++        I: IntoIterator<Item = ClassBytesRange>,
++    {
++        self.set.extend(ranges);
++    }
++
+     /// Return an iterator over all ranges in this class.
+     ///
+     /// The iterator yields ranges in ascending order.
+diff --git a/regex-syntax/src/hir/translate.rs b/regex-syntax/src/hir/translate.rs
+index 91a5e17..89f7a9e 100644
+--- a/regex-syntax/src/hir/translate.rs
++++ b/regex-syntax/src/hir/translate.rs
+@@ -196,7 +196,7 @@ enum HirFrame {
+     /// A Unicode character class. This frame is mutated as we descend into
+     /// the Ast of a character class (which is itself its own mini recursive
+     /// structure).
+-    ClassUnicode(hir::ClassUnicode),
++    ClassUnicode(ClassBuilder<hir::ClassUnicode>),
+     /// A byte-oriented character class. This frame is mutated as we descend
+     /// into the Ast of a character class (which is itself its own mini
+     /// recursive structure).
+@@ -204,7 +204,7 @@ enum HirFrame {
+     /// Byte character classes are created when Unicode mode (`u`) is disabled.
+     /// If `utf8` is enabled (the default), then a byte character is only
+     /// permitted to match ASCII text.
+-    ClassBytes(hir::ClassBytes),
++    ClassBytes(ClassBuilder<hir::ClassBytes>),
+     /// This is pushed whenever a repetition is observed. After visiting every
+     /// sub-expression in the repetition, the translator's stack is expected to
+     /// have this sentinel at the top.
+@@ -260,7 +260,7 @@ impl HirFrame {
+ 
+     /// Assert that the current stack frame is a Unicode class expression and
+     /// return it.
+-    fn unwrap_class_unicode(self) -> hir::ClassUnicode {
++    fn unwrap_class_unicode(self) -> ClassBuilder<hir::ClassUnicode> {
+         match self {
+             HirFrame::ClassUnicode(cls) => cls,
+             _ => panic!(
+@@ -273,7 +273,7 @@ impl HirFrame {
+ 
+     /// Assert that the current stack frame is a byte class expression and
+     /// return it.
+-    fn unwrap_class_bytes(self) -> hir::ClassBytes {
++    fn unwrap_class_bytes(self) -> ClassBuilder<hir::ClassBytes> {
+         match self {
+             HirFrame::ClassBytes(cls) => cls,
+             _ => panic!(
+@@ -321,6 +321,114 @@ impl HirFrame {
+     }
+ }
+ 
++/// A character class that is in the process of being built from the items
++/// of a bracketed class in the Ast.
++///
++/// Adding a range to a class requires restoring the canonical ordering of the
++/// class, which takes time proportional to the size of the class in general.
++/// If we did that for every item in a bracketed class, then translation would
++/// take quadratic time in the number of items, which is a real problem for
++/// classes that explicitly list thousands of codepoints. So instead, ranges
++/// are buffered here and are only added to the class, all at once, when the
++/// class is needed.
++#[derive(Clone, Debug)]
++struct ClassBuilder<C: Class> {
++    /// The class built so far, not including `pending`.
++    class: C,
++    /// The ranges that have yet to be added to `class`.
++    pending: Vec<C::Range>,
++}
++
++impl<C: Class> ClassBuilder<C> {
++    /// Create a new builder for a class that is initially empty.
++    fn new() -> ClassBuilder<C> {
++        ClassBuilder { class: C::empty(), pending: vec![] }
++    }
++
++    /// Add a new range to the class being built.
++    fn push(&mut self, range: C::Range) {
++        self.pending.push(range);
++    }
++
++    /// Union the class being built with the given class.
++    fn union(&mut self, other: &C) {
++        if self.pending.is_empty() {
++            self.class.union(other);
++        } else {
++            // Once ranges are pending, the class we end up with is just the
++            // union of everything added to it. (In particular, there is no
++            // case folding state left to preserve, since pushing a range to
++            // a class always marks it as not folded.) So we can defer this
++            // union as well.
++            self.pending.extend_from_slice(other.ranges());
++        }
++    }
++
++    /// Return the class built. This is equivalent to the class one would get
++    /// by eagerly applying every `push` and `union` operation, in order, to
++    /// an initially empty class.
++    fn build(mut self) -> C {
++        self.class.extend(self.pending);
++        self.class
++    }
++}
++
++/// The operations on a character class required by `ClassBuilder`. This
++/// permits using the same builder for both Unicode and byte oriented classes.
++trait Class {
++    /// The type of a single range in this class.
++    type Range: Copy + core::fmt::Debug;
++
++    /// Create a new class with no ranges.
++    fn empty() -> Self;
++    /// Return the ranges in this class.
++    fn ranges(&self) -> &[Self::Range];
++    /// Add all of the given ranges to this class.
++    fn extend(&mut self, ranges: Vec<Self::Range>);
++    /// Union this class with the one given, in place.
++    fn union(&mut self, other: &Self);
++}
++
++impl Class for hir::ClassUnicode {
++    type Range = hir::ClassUnicodeRange;
++
++    fn empty() -> hir::ClassUnicode {
++        hir::ClassUnicode::empty()
++    }
++
++    fn ranges(&self) -> &[hir::ClassUnicodeRange] {
++        hir::ClassUnicode::ranges(self)
++    }
++
++    fn extend(&mut self, ranges: Vec<hir::ClassUnicodeRange>) {
++        hir::ClassUnicode::extend(self, ranges)
++    }
++
++    fn union(&mut self, other: &hir::ClassUnicode) {
++        hir::ClassUnicode::union(self, other)
++    }
++}
++
++impl Class for hir::ClassBytes {
++    type Range = hir::ClassBytesRange;
++
++    fn empty() -> hir::ClassBytes {
++        hir::ClassBytes::empty()
++    }
++
++    fn ranges(&self) -> &[hir::ClassBytesRange] {
++        hir::ClassBytes::ranges(self)
++    }
++
++    fn extend(&mut self, ranges: Vec<hir::ClassBytesRange>) {
++        hir::ClassBytes::extend(self, ranges)
++    }
++
++    fn union(&mut self, other: &hir::ClassBytes) {
++        hir::ClassBytes::union(self, other)
++    }
++}
++
+ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+     type Output = Hir;
+     type Err = Error;
+@@ -335,10 +443,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             Ast::ClassBracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = ClassBuilder::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = ClassBuilder::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -412,7 +520,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             }
+             Ast::ClassBracketed(ref ast) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode().build();
+                     self.unicode_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -421,7 +530,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                     let expr = Hir::class(hir::Class::Unicode(cls));
+                     self.push(HirFrame::Expr(expr));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes().build();
+                     self.bytes_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -477,10 +587,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             ast::ClassSetItem::Bracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = ClassBuilder::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = ClassBuilder::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -556,7 +666,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             }
+             ast::ClassSetItem::Bracketed(ref ast) => {
+                 if self.flags().unicode() {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls1 =
++                        self.pop().unwrap().unwrap_class_unicode().build();
+                     self.unicode_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -567,7 +678,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                     cls2.union(&cls1);
+                     self.push(HirFrame::ClassUnicode(cls2));
+                 } else {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls1 =
++                        self.pop().unwrap().unwrap_class_bytes().build();
+                     self.bytes_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -590,10 +702,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = ClassBuilder::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = ClassBuilder::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -604,10 +716,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = ClassBuilder::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = ClassBuilder::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -620,8 +732,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         use crate::ast::ClassSetBinaryOpKind::*;
+ 
+         if self.flags().unicode() {
+-            let mut rhs = self.pop().unwrap().unwrap_class_unicode();
+-            let mut lhs = self.pop().unwrap().unwrap_class_unicode();
++            let mut rhs = self.pop().unwrap().unwrap_class_unicode().build();
++            let mut lhs = self.pop().unwrap().unwrap_class_unicode().build();
+             let mut cls = self.pop().unwrap().unwrap_class_unicode();
+             if self.flags().case_insensitive() {
+                 rhs.try_case_fold_simple().map_err(|_| {
+@@ -645,8 +757,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             cls.union(&lhs);
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let mut rhs = self.pop().unwrap().unwrap_class_bytes();
+-            let mut lhs = self.pop().unwrap().unwrap_class_bytes();
++            let mut rhs = self.pop().unwrap().unwrap_class_bytes().build();
++            let mut lhs = self.pop().unwrap().unwrap_class_bytes().build();
+             let mut cls = self.pop().unwrap().unwrap_class_bytes();
+             if self.flags().case_insensitive() {
+                 rhs.case_fold_simple();

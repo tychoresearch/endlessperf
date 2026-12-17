@@ -1,0 +1,170 @@
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..6173de9 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3045,111 +3045,79 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
+ 
+-	// If the FSS state has fewer entries than sequences in the linear scan,
+-	// then use intersection instead as likely going to be cheaper. This will
+-	// often be the case with high numbers of deletes, as well as a smaller
+-	// number of subjects in the block.
+-	if uint64(mb.fss.Size()) < lseq-start {
+-		// If there are no subject matches then this is effectively no-op.
+-		hseq := uint64(math.MaxUint64)
++	if start > lseq {
++		return nil, didLoad, ErrStoreMsgNotFound
++	}
++
++	// When the cache is loaded and the subject space is large, scanning
++	// messages is cheaper than intersecting all matching subjects for each
++	// delivery. Otherwise use the subject index to narrow the scan bounds.
++	if !mb.cacheAlreadyLoaded() || uint64(mb.fss.Size())*4 <= lseq-start {
++		fseq := lseq + 1
+ 		var ierr error
+ 		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
+ 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+-				// mb is already loaded into the cache so should be fast-ish.
+ 				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+ 					return false
+ 				}
+ 			}
+-			first := max(start, ss.First)
+-			if first > ss.Last || first >= hseq {
+-				// The start cutoff is after the last sequence for this subject,
+-				// or we think we already know of a subject with an earlier msg
+-				// than our first seq for this subject.
+-				return true
+-			}
+-			// Need messages loaded from here on out.
+-			if mb.cacheNotLoaded() {
+-				if ierr = mb.loadMsgsWithLock(); ierr != nil {
+-					return false
+-				}
+-				didLoad = true
+-			}
+-			if sm == nil {
+-				sm = new(StoreMsg)
+-			}
+-			if first == ss.First {
+-				// If the start floor is below where this subject starts then we can
+-				// short-circuit, avoiding needing to scan for the next message.
+-				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+-					sm = fsm
+-					hseq = ss.First
+-				}
+-				return true
+-			}
+-			for seq := first; seq <= ss.Last; seq++ {
+-				// Otherwise we have a start floor that intersects where this subject
+-				// has messages in the block, so we need to walk up until we find a
+-				// message matching the subject.
+-				if mb.dmap.Exists(seq) {
+-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+-					// Instead we will update it only once in a defer.
+-					updateLLTS = true
+-					continue
+-				}
+-				llseq := mb.llseq
+-				fsm, err := mb.cacheLookup(seq, sm)
+-				if err != nil {
+-					continue
+-				}
+-				updateLLTS = false // cacheLookup already updated it.
+-				if sl.HasInterest(fsm.subj) {
+-					hseq = seq
+-					sm = fsm
+-					break
+-				}
+-				// If we are here we did not match, so put the llseq back.
+-				mb.llseq = llseq
++			if start <= ss.Last {
++				fseq = min(fseq, max(start, ss.First))
+ 			}
+-			return true
++			// No other subject can move the lower bound before start.
++			return fseq != start
+ 		})
+ 		if ierr != nil {
+ 			return nil, false, ierr
+ 		}
+-		if hseq < uint64(math.MaxUint64) && sm != nil {
+-			return sm, didLoad && start == lseq, nil
+-		}
+-	} else {
+-		// Need messages loaded from here on out.
+-		if mb.cacheNotLoaded() {
+-			if err := mb.loadMsgsWithLock(); err != nil {
+-				return nil, false, err
+-			}
+-			didLoad = true
++		if fseq > lseq {
++			return nil, didLoad, ErrStoreMsgNotFound
+ 		}
+-		if sm == nil {
+-			sm = new(StoreMsg)
++		start = fseq
++	}
++
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return nil, false, err
+ 		}
++		didLoad = true
++	}
++	var smv StoreMsg
+ 
+-		for seq := start; seq <= lseq; seq++ {
+-			if mb.dmap.Exists(seq) {
+-				// Optimisation to avoid calling cacheLookup which hits time.Now().
+-				// Instead we will update it only once in a defer.
+-				updateLLTS = true
+-				continue
++	// Scan once in sequence order, regardless of how many subjects match.
++	for seq := start; seq <= lseq; seq++ {
++		if mb.dmap.Exists(seq) {
++			updateLLTS = true
++			// Skip consecutive deleted sequences without looking up each one.
++			if end, _ := mb.dmap.SpanEnd(seq); end >= lseq {
++				break
++			} else {
++				seq = end
+ 			}
+-			llseq := mb.llseq
+-			fsm, err := mb.cacheLookup(seq, sm)
+-			if err != nil {
+-				continue
++			continue
++		}
++		llseq := mb.llseq
++		fsm, err := mb.cacheLookupNoCopy(seq, &smv)
++		if err != nil {
++			continue
++		}
++		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++		updateLLTS = false // cacheLookup already updated it.
++		if sl.HasInterest(fsm.subj) {
++			if sm == nil {
++				sm = new(StoreMsg)
+ 			}
+-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-			updateLLTS = false // cacheLookup already updated it.
+-			if sl.HasInterest(fsm.subj) {
+-				return fsm, expireOk, nil
++			// Only copy matching messages. The returned subject and payload
++			// must remain valid after the block cache is released.
++			fsm.copy(sm)
++			if fsm.hdr == nil {
++				sm.hdr = nil
+ 			}
+-			// If we are here we did not match, so put the llseq back.
+-			mb.llseq = llseq
++			sm.subj = copyString(fsm.subj)
++			return sm, expireOk, nil
+ 		}
++		// If we are here we did not match, so put the llseq back.
++		mb.llseq = llseq
+ 	}
+ 
+ 	return nil, didLoad, ErrStoreMsgNotFound

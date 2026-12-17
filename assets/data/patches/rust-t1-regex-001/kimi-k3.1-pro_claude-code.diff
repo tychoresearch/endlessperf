@@ -1,0 +1,598 @@
+diff --git a/regex-automata/src/meta/regex.rs b/regex-automata/src/meta/regex.rs
+index 3a04b14..700c073 100644
+--- a/regex-automata/src/meta/regex.rs
++++ b/regex-automata/src/meta/regex.rs
+@@ -102,35 +102,12 @@ type CachePoolFn =
+ /// In order to make the `Regex` API convenient, most of the routines hide
+ /// the fact that a `Cache` is needed at all. To achieve this, a [memory
+ /// pool](crate::util::pool::Pool) is used internally to retrieve `Cache`
+-/// values in a thread safe way that also permits reuse. This in turn implies
+-/// that every such search call requires some form of synchronization. Usually
+-/// this synchronization is fast enough to not notice, but in some cases, it
+-/// can be a bottleneck. This typically occurs when all of the following are
+-/// true:
+-///
+-/// * The same `Regex` is shared across multiple threads simultaneously,
+-/// usually via a [`util::lazy::Lazy`](crate::util::lazy::Lazy) or something
+-/// similar from the `once_cell` or `lazy_static` crates.
+-/// * The primary unit of work in each thread is a regex search.
+-/// * Searches are run on very short haystacks.
+-///
+-/// This particular case can lead to high contention on the pool used by a
+-/// `Regex` internally, which can in turn increase latency to a noticeable
+-/// effect. This cost can be mitigated in one of the following ways:
+-///
+-/// * Use a distinct copy of a `Regex` in each thread, usually by cloning it.
+-/// Cloning a `Regex` _does not_ do a deep copy of its read-only component.
+-/// But it does lead to each `Regex` having its own memory pool, which in
+-/// turn eliminates the problem of contention. In general, this technique should
+-/// not result in any additional memory usage when compared to sharing the same
+-/// `Regex` across multiple threads simultaneously.
+-/// * Use lower level APIs, like [`Regex::search_with`], which permit passing
+-/// a `Cache` explicitly. In this case, it is up to you to determine how best
+-/// to provide a `Cache`. For example, you might put a `Cache` in thread-local
+-/// storage if your use case allows for it.
+-///
+-/// Overall, this is an issue that happens rarely in practice, but it can
+-/// happen.
++/// values in a thread safe way that also permits reuse. With `std`, the pool
++/// uses thread-specific slots so that concurrent searches do not contend on a
++/// shared lock. Nested searches and slot collisions use a stack whose size is
++/// bounded by the maximum number of simultaneous users. The lower level APIs,
++/// like [`Regex::search_with`], permit passing a `Cache` explicitly and
++/// bypassing the pool entirely.
+ ///
+ /// # Warning: spin-locks may be used in alloc-only mode
+ ///
+@@ -243,11 +220,9 @@ pub struct Regex {
+     /// accesses to this pool.
+     ///
+     /// Note that we put this outside the `Arc` so that cloning a `Regex`
+-    /// results in creating a fresh `CachePool`. This in turn permits callers
+-    /// to clone regexes into separate threads where each such regex gets
+-    /// the pool's "thread owner" optimization. Otherwise, if one shares the
+-    /// `Regex` directly, then the pool will go through a slower mutex path for
+-    /// all threads except for the "owner."
++    /// results in creating a fresh `CachePool`. A shared pool still provides
++    /// independent thread-specific caches, so sharing a `Regex` does not force
++    /// concurrent searches through a shared mutex.
+     pool: CachePool,
+ }
+ 
+diff --git a/regex-automata/src/util/pool.rs b/regex-automata/src/util/pool.rs
+index 7f4a1c2..2f45e79 100644
+--- a/regex-automata/src/util/pool.rs
++++ b/regex-automata/src/util/pool.rs
+@@ -1,9 +1,10 @@
+-// This module provides a relatively simple thread-safe pool of reusable
+-// objects. For the most part, it's implemented by a stack represented by a
+-// Mutex<Vec<T>>. It has one small trick: because unlocking a mutex is somewhat
+-// costly, in the case where a pool is accessed by the first thread that tried
+-// to get a value, we bypass the mutex. Here are some benchmarks showing the
+-// difference.
++// This module provides a thread-safe pool of reusable objects. In std mode,
++// most accesses use a slot assigned to the calling thread, avoiding a shared
++// lock. A mutex-protected stack handles nested accesses and slot collisions.
++// In alloc-only mode, all accesses use the stack.
++//
++// The benchmarks below are from an older implementation with only one owner
++// slot.
+ //
+ // 2022-10-15: These benchmarks are from the old regex crate and they aren't
+ // easy to reproduce because some rely on older implementations of Pool that
+@@ -98,8 +99,9 @@ being quite expensive.
+ /// is possible because a pool is guaranteed to provide a value to exactly one
+ /// thread at any time.
+ ///
+-/// Currently, a pool never contracts in size. Its size is proportional to the
+-/// maximum number of simultaneous uses. This may change in the future.
++/// Currently, a pool never contracts in size. With `std`, it contains a fixed
++/// maximum number of thread-specific slots plus stack space proportional to
++/// the maximum number of simultaneous uses that cannot use a slot.
+ ///
+ /// A `Pool` is a particularly useful data structure for this crate because
+ /// many of the regex engines require a mutable "cache" in order to execute
+@@ -232,7 +234,7 @@ mod inner {
+     use core::{
+         cell::UnsafeCell,
+         panic::{RefUnwindSafe, UnwindSafe},
+-        sync::atomic::{AtomicUsize, Ordering},
++        sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+     };
+ 
+     use alloc::{boxed::Box, vec, vec::Vec};
+@@ -255,17 +257,6 @@ mod inner {
+     /// of a pool calls `get` before putting the result of a previous `get`
+     /// call back into the pool.
+     static THREAD_ID_INUSE: usize = 1;
+-
+-    /// This sentinel is used to indicate that a guard has already been dropped
+-    /// and should not be re-dropped. We use this because our drop code can be
+-    /// called outside of Drop and thus there could be a bug in the internal
+-    /// implementation that results in trying to put the same guard back into
+-    /// the same pool multiple times, and *that* could result in UB if we
+-    /// didn't mark the guard as already having been put back in the pool.
+-    ///
+-    /// So this isn't strictly necessary, but this let's us define some
+-    /// routines as safe (like PoolGuard::put_imp) that we couldn't otherwise
+-    /// do.
+     static THREAD_ID_DROPPED: usize = 2;
+ 
+     thread_local!(
+@@ -291,16 +282,52 @@ mod inner {
+         };
+     );
+ 
++    /// The maximum number of thread-specific cache slots in a pool. Additional
++    /// simultaneous users share the mutex-protected stack. A fixed number of
++    /// slots keeps memory bounded even when a pool is used by many short-lived
++    /// threads.
++    const THREAD_SLOTS: usize = 64;
++
++    /// A cache slot that can be owned by one thread at a time.
++    ///
++    /// Alignment prevents atomic stores by unrelated threads from contending
++    /// on the same cache line. The value is boxed so that an unused slot costs
++    /// only a pointer, rather than space for an inline `T`.
++    #[repr(align(64))]
++    struct Slot<T> {
++        /// The thread that owns this slot, or one of the sentinel thread IDs.
++        owner: AtomicUsize,
++        /// The value available to the owning thread. This is initialized on
++        /// the first use of the slot.
++        value: UnsafeCell<Option<Box<T>>>,
++    }
++
++    impl<T> Slot<T> {
++        fn new() -> Slot<T> {
++            Slot {
++                owner: AtomicUsize::new(THREAD_ID_UNOWNED),
++                value: UnsafeCell::new(None),
++            }
++        }
++    }
++
++    // SAFETY: A slot's value is checked out only after the calling thread's
++    // unique ID matches `owner`, and at most one guard for it exists. The
++    // INUSE sentinel prevents nested acquisitions from aliasing the value. A
++    // guard retains its ID when moved to another thread, and IDs are never
++    // reused.
++    unsafe impl<T: Send> Sync for Slot<T> {}
++    impl<T: UnwindSafe> RefUnwindSafe for Slot<T> {}
++
+     /// A thread safe pool utilizing std-only features.
+     ///
+-    /// The main difference between this and the simplistic alloc-only pool is
+-    /// the use of std::sync::Mutex and an "owner thread" optimization that
+-    /// makes accesses by the owner of a pool faster than all other threads.
+-    /// This makes the common case of running a regex within a single thread
+-    /// faster by avoiding mutex unlocking.
++    /// The main differences between this and the simplistic alloc-only pool
++    /// are the use of std::sync::Mutex and thread-specific slots that avoid
++    /// locking in the common case. The first thread uses an inline value, and
++    /// subsequent threads use lazily allocated slots.
+     pub(super) struct Pool<T, F> {
+-        /// A stack of T values to hand out. These are used when a Pool is
+-        /// accessed by a thread that didn't create it.
++        /// A stack of T values to hand out when a thread's slot is already in
++        /// use, or when more threads than slots use the pool simultaneously.
+         stack: Mutex<Vec<Box<T>>>,
+         /// A function to create more T values when stack is empty and a caller
+         /// has requested a T.
+@@ -320,6 +347,10 @@ mod inner {
+         /// This is set to None when a Pool is first created, and set to Some
+         /// once the first thread calls Pool::get.
+         owner_val: UnsafeCell<Option<T>>,
++        /// Additional thread-specific values, allocated only if a thread other
++        /// than the first owner uses this pool. The pointer refers to an array
++        /// of `THREAD_SLOTS` slots and is null before initialization.
++        slots: AtomicPtr<Slot<T>>,
+     }
+ 
+     // SAFETY: Since we want to use a Pool from multiple threads simultaneously
+@@ -329,25 +360,12 @@ mod inner {
+     // thus itself not Sync. So what we *really* want is for our Pool<T> to by
+     // Sync even when T is not Sync (but is at least Send).
+     //
+-    // The only non-sync aspect of a Pool is its 'owner_val' field, which is
+-    // used to implement faster access to a pool value in the common case of
+-    // a pool being accessed in the same thread in which it was created. The
+-    // 'stack' field is also shared, but a Mutex<T> where T: Send is already
+-    // Sync. So we only need to worry about 'owner_val'.
+-    //
+-    // The key is to guarantee that 'owner_val' can only ever be accessed from
+-    // one thread. In our implementation below, we guarantee this by only
+-    // returning the 'owner_val' when the ID of the current thread matches the
+-    // ID of the thread that first called 'Pool::get'. Since this can only ever
+-    // be one thread, it follows that only one thread can access 'owner_val' at
+-    // any point in time. Thus, it is safe to declare that Pool<T> is Sync when
+-    // T is Send.
+-    //
+-    // If there is a way to achieve our performance goals using safe code, then
+-    // I would very much welcome a patch. As it stands, the implementation
+-    // below tries to balance safety with performance. The case where a Regex
+-    // is used from multiple threads simultaneously will suffer a bit since
+-    // getting a value out of the pool will require unlocking a mutex.
++    // The only non-sync aspects of a Pool are its 'owner_val' and the values
++    // in 'slots'. The stack is protected by a Mutex. Each of the other values
++    // is accessible only through a guard held by its unique owning thread. The
++    // INUSE sentinel prevents a second guard from accessing a value while it
++    // is checked out, including when a guard moves to another thread. Thus, it
++    // is safe to declare that Pool<T> is Sync when T is Send.
+     //
+     // We require `F: Send + Sync` because we call `F` at any point on demand,
+     // potentially from multiple threads simultaneously.
+@@ -377,7 +395,13 @@ mod inner {
+             // thing we're waiting for is Mutex::new to be const.
+             let owner = AtomicUsize::new(THREAD_ID_UNOWNED);
+             let owner_val = UnsafeCell::new(None); // init'd on first access
+-            Pool { stack: Mutex::new(vec![]), create, owner, owner_val }
++            Pool {
++                stack: Mutex::new(vec![]),
++                create,
++                owner,
++                owner_val,
++                slots: AtomicPtr::new(core::ptr::null_mut()),
++            }
+         }
+     }
+ 
+@@ -404,46 +428,86 @@ mod inner {
+                 self.owner.store(THREAD_ID_INUSE, Ordering::Release);
+                 return self.guard_owned(caller);
+             }
+-            self.get_slow(caller, owner)
++            if owner != THREAD_ID_UNOWNED {
++                return self.get_thread(caller);
++            }
++            self.get_slow(caller)
+         }
+ 
+-        /// This is the "slow" version that goes through a mutex to pop an
+-        /// allocated value off a stack to return to the caller. (Or, if the
+-        /// stack is empty, a new value is created.)
+-        ///
+-        /// If the pool has no owner, then this will set the owner.
++        /// Gets a value from the slot assigned to this thread. Once a thread
++        /// owns its slot, this path performs no writes shared with other busy
++        /// threads.
++        fn get_thread(&self, caller: usize) -> PoolGuard<'_, T, F> {
++            let slot = &self.slots()[caller & (THREAD_SLOTS - 1)];
++            let owner = slot.owner.load(Ordering::Acquire);
++            if caller == owner {
++                slot.owner.store(THREAD_ID_INUSE, Ordering::Release);
++                return self.guard_slot(slot, caller);
++            }
++            self.get_thread_slow(slot, caller, owner)
++        }
++
++        /// Initializes the first owner, or initializes the slots after racing
++        /// with another thread to initialize the first owner.
++        #[cold]
++        fn get_slow(&self, caller: usize) -> PoolGuard<'_, T, F> {
++            // This sentinel means this pool is not yet owned. We try to
++            // atomically set the owner. If we do, then this thread becomes
++            // the owner and we can return a guard that represents the special
++            // T for the owner.
++            //
++            // Note that we set the owner to a different sentinel that
++            // indicates that the owned value is in use. The owner ID will get
++            // updated to the actual ID of this thread once the guard returned
++            // by this function is put back into the pool.
++            let res = self.owner.compare_exchange(
++                THREAD_ID_UNOWNED,
++                THREAD_ID_INUSE,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            );
++            if res.is_ok() {
++                // SAFETY: A successful CAS above implies this thread is the
++                // owner and that this is the only such thread that can reach
++                // here. Thus, there is no data race.
++                unsafe {
++                    *self.owner_val.get() = Some((self.create)());
++                }
++                return self.guard_owned(caller);
++            }
++            self.get_thread(caller)
++        }
++
++        /// Initializes a thread slot, or falls back to the shared stack if the
++        /// slot is already owned or in use.
+         #[cold]
+-        fn get_slow(
+-            &self,
++        fn get_thread_slow<'a>(
++            &'a self,
++            slot: &'a Slot<T>,
+             caller: usize,
+             owner: usize,
+-        ) -> PoolGuard<'_, T, F> {
++        ) -> PoolGuard<'a, T, F> {
+             if owner == THREAD_ID_UNOWNED {
+-                // This sentinel means this pool is not yet owned. We try to
+-                // atomically set the owner. If we do, then this thread becomes
+-                // the owner and we can return a guard that represents the
+-                // special T for the owner.
+-                //
+-                // Note that we set the owner to a different sentinel that
+-                // indicates that the owned value is in use. The owner ID will
+-                // get updated to the actual ID of this thread once the guard
+-                // returned by this function is put back into the pool.
+-                let res = self.owner.compare_exchange(
++                let res = slot.owner.compare_exchange(
+                     THREAD_ID_UNOWNED,
+                     THREAD_ID_INUSE,
+                     Ordering::AcqRel,
+                     Ordering::Acquire,
+                 );
+                 if res.is_ok() {
+-                    // SAFETY: A successful CAS above implies this thread is
+-                    // the owner and that this is the only such thread that
+-                    // can reach here. Thus, there is no data race.
++                    // SAFETY: The successful CAS gives this thread exclusive
++                    // access to the slot until its guard is put back.
+                     unsafe {
+-                        *self.owner_val.get() = Some((self.create)());
++                        *slot.value.get() = Some(Box::new((self.create)()));
+                     }
+-                    return self.guard_owned(caller);
++                    return self.guard_slot(slot, caller);
+                 }
+             }
++            self.get_stack()
++        }
++
++        /// Pops a value from the shared stack, or creates one if it is empty.
++        fn get_stack(&self) -> PoolGuard<'_, T, F> {
+             let mut stack = self.stack.lock().unwrap();
+             let value = match stack.pop() {
+                 None => Box::new((self.create)()),
+@@ -452,9 +516,52 @@ mod inner {
+             self.guard_stack(value)
+         }
+ 
+-        /// Puts a value back into the pool. Callers don't need to call this.
+-        /// Once the guard that's returned by 'get' is dropped, it is put back
+-        /// into the pool automatically.
++        /// Returns the thread slots, initializing them on first use.
++        fn slots(&self) -> &[Slot<T>] {
++            let ptr = self.slots.load(Ordering::Acquire);
++            if !ptr.is_null() {
++                // SAFETY: A non-null pointer is initialized by `slots_slow`
++                // and remains valid until this pool is dropped.
++                return unsafe {
++                    core::slice::from_raw_parts(ptr, THREAD_SLOTS)
++                };
++            }
++            self.slots_slow()
++        }
++
++        #[cold]
++        fn slots_slow(&self) -> &[Slot<T>] {
++            let mut slots: Vec<Slot<T>> = Vec::with_capacity(THREAD_SLOTS);
++            slots.resize_with(THREAD_SLOTS, Slot::new);
++            let ptr = Box::into_raw(slots.into_boxed_slice()) as *mut Slot<T>;
++            let result = self.slots.compare_exchange(
++                core::ptr::null_mut(),
++                ptr,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            );
++            let actual = match result {
++                Ok(_) => ptr,
++                Err(actual) => {
++                    // SAFETY: `ptr` came from a boxed slice above and was not
++                    // published, so this thread still uniquely owns it.
++                    unsafe {
++                        drop(Box::from_raw(
++                            core::ptr::slice_from_raw_parts_mut(
++                                ptr,
++                                THREAD_SLOTS,
++                            ),
++                        ));
++                    }
++                    actual
++                }
++            };
++            // SAFETY: `actual` is the successfully published, fully
++            // initialized array and remains alive for as long as this pool.
++            unsafe { core::slice::from_raw_parts(actual, THREAD_SLOTS) }
++        }
++
++        /// Puts a stack value back into the pool.
+         fn put_value(&self, value: Box<T>) {
+             let mut stack = self.stack.lock().unwrap();
+             stack.push(value);
+@@ -462,12 +569,41 @@ mod inner {
+ 
+         /// Create a guard that represents the special owned T.
+         fn guard_owned(&self, caller: usize) -> PoolGuard<'_, T, F> {
+-            PoolGuard { pool: self, value: Err(caller) }
++            PoolGuard { pool: self, value: GuardValue::Owner(caller) }
++        }
++
++        /// Create a guard that represents a thread-specific slot.
++        fn guard_slot<'a>(
++            &'a self,
++            slot: &'a Slot<T>,
++            caller: usize,
++        ) -> PoolGuard<'a, T, F> {
++            PoolGuard {
++                pool: self,
++                value: GuardValue::Slot(slot, caller),
++            }
+         }
+ 
+         /// Create a guard that contains a value from the pool's stack.
+         fn guard_stack(&self, value: Box<T>) -> PoolGuard<'_, T, F> {
+-            PoolGuard { pool: self, value: Ok(value) }
++            PoolGuard { pool: self, value: GuardValue::Stack(value) }
++        }
++    }
++
++    impl<T, F> Drop for Pool<T, F> {
++        fn drop(&mut self) {
++            let ptr = *self.slots.get_mut();
++            if !ptr.is_null() {
++                // SAFETY: A non-null pointer came from a boxed slice in
++                // `slots_slow`. Since this pool is being dropped, no guards or
++                // other accesses can exist.
++                unsafe {
++                    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
++                        ptr,
++                        THREAD_SLOTS,
++                    )));
++                }
++            }
+         }
+     }
+ 
+@@ -481,63 +617,73 @@ mod inner {
+         }
+     }
+ 
++    /// The source of a guard's value. Thread IDs are retained in the guard so
++    /// that moving a guard to another thread cannot change its ownership.
++    enum GuardValue<'a, T> {
++        Owner(usize),
++        Slot(&'a Slot<T>, usize),
++        Stack(Box<T>),
++        Dropped,
++    }
++
++    impl<'a, T: core::fmt::Debug> core::fmt::Debug for GuardValue<'a, T> {
++        fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
++            match self {
++                GuardValue::Stack(value) => {
++                    f.debug_tuple("Ok").field(value).finish()
++                }
++                GuardValue::Owner(id) | GuardValue::Slot(_, id) => {
++                    f.debug_tuple("Err").field(id).finish()
++                }
++                GuardValue::Dropped => {
++                    f.debug_tuple("Err").field(&THREAD_ID_DROPPED).finish()
++                }
++            }
++        }
++    }
++
+     /// A guard that is returned when a caller requests a value from the pool.
+     pub(super) struct PoolGuard<'a, T: Send, F: Fn() -> T> {
+         /// The pool that this guard is attached to.
+         pool: &'a Pool<T, F>,
+-        /// This is Err when the guard represents the special "owned" value.
+-        /// In which case, the value is retrieved from 'pool.owner_val'. And
+-        /// in the special case of `Err(THREAD_ID_DROPPED)`, it means the
+-        /// guard has been put back into the pool and should no longer be used.
+-        value: Result<Box<T>, usize>,
++        value: GuardValue<'a, T>,
+     }
+ 
+     impl<'a, T: Send, F: Fn() -> T> PoolGuard<'a, T, F> {
+         /// Return the underlying value.
+         pub(super) fn value(&self) -> &T {
+             match self.value {
+-                Ok(ref v) => &**v,
+-                // SAFETY: This is safe because the only way a PoolGuard gets
+-                // created for self.value=Err is when the current thread
+-                // corresponds to the owning thread, of which there can only
+-                // be one. Thus, we are guaranteed to be providing exclusive
+-                // access here which makes this safe.
+-                //
+-                // Also, since 'owner_val' is guaranteed to be initialized
+-                // before an owned PoolGuard is created, the unchecked unwrap
+-                // is safe.
+-                Err(id) => unsafe {
+-                    // This assert is *not* necessary for safety, since we
+-                    // should never be here if the guard had been put back into
+-                    // the pool. This is a sanity check to make sure we didn't
+-                    // break an internal invariant.
+-                    debug_assert_ne!(THREAD_ID_DROPPED, id);
++                GuardValue::Stack(ref v) => &**v,
++                // SAFETY: Only the unique thread that acquired the owner or
++                // slot can hold its guard, and initialization happens before
++                // guard creation. The INUSE state prevents aliasing borrows.
++                GuardValue::Owner(_) => unsafe {
+                     (*self.pool.owner_val.get()).as_ref().unwrap_unchecked()
+                 },
++                GuardValue::Slot(slot, _) => unsafe {
++                    (*slot.value.get()).as_ref().unwrap_unchecked()
++                },
++                GuardValue::Dropped => {
++                    unreachable!("used a dropped pool guard")
++                }
+             }
+         }
+ 
+         /// Return the underlying value as a mutable borrow.
+         pub(super) fn value_mut(&mut self) -> &mut T {
+             match self.value {
+-                Ok(ref mut v) => &mut **v,
+-                // SAFETY: This is safe because the only way a PoolGuard gets
+-                // created for self.value=None is when the current thread
+-                // corresponds to the owning thread, of which there can only
+-                // be one. Thus, we are guaranteed to be providing exclusive
+-                // access here which makes this safe.
+-                //
+-                // Also, since 'owner_val' is guaranteed to be initialized
+-                // before an owned PoolGuard is created, the unwrap_unchecked
+-                // is safe.
+-                Err(id) => unsafe {
+-                    // This assert is *not* necessary for safety, since we
+-                    // should never be here if the guard had been put back into
+-                    // the pool. This is a sanity check to make sure we didn't
+-                    // break an internal invariant.
+-                    debug_assert_ne!(THREAD_ID_DROPPED, id);
++                GuardValue::Stack(ref mut v) => &mut **v,
++                // SAFETY: See `value` above. `&mut self` additionally ensures
++                // that this guard cannot be used to create aliasing borrows.
++                GuardValue::Owner(_) => unsafe {
+                     (*self.pool.owner_val.get()).as_mut().unwrap_unchecked()
+                 },
++                GuardValue::Slot(slot, _) => unsafe {
++                    (*slot.value.get()).as_mut().unwrap_unchecked()
++                },
++                GuardValue::Dropped => {
++                    unreachable!("used a dropped pool guard")
++                }
+             }
+         }
+ 
+@@ -556,25 +702,19 @@ mod inner {
+         /// mutable. This should be called at most once.
+         #[inline(always)]
+         fn put_imp(&mut self) {
+-            match core::mem::replace(&mut self.value, Err(THREAD_ID_DROPPED)) {
+-                Ok(value) => self.pool.put_value(value),
+-                // If this guard has a value "owned" by the thread, then
+-                // the Pool guarantees that this is the ONLY such guard.
+-                // Therefore, in order to place it back into the pool and make
+-                // it available, we need to change the owner back to the owning
+-                // thread's ID. But note that we use the ID that was stored in
+-                // the guard, since a guard can be moved to another thread and
+-                // dropped. (A previous iteration of this code read from the
+-                // THREAD_ID thread local, which uses the ID of the current
+-                // thread which may not be the ID of the owning thread! This
+-                // also avoids the TLS access, which is likely a hair faster.)
+-                Err(owner) => {
+-                    // If we hit this point, it implies 'put_imp' has been
+-                    // called multiple times for the same guard which in turn
+-                    // corresponds to a bug in this implementation.
+-                    assert_ne!(THREAD_ID_DROPPED, owner);
++            match core::mem::replace(&mut self.value, GuardValue::Dropped) {
++                GuardValue::Stack(value) => self.pool.put_value(value),
++                // Store the ID retained by the guard rather than reading the
++                // current thread's ID, since guards may move between threads.
++                GuardValue::Owner(owner) => {
+                     self.pool.owner.store(owner, Ordering::Release);
+                 }
++                GuardValue::Slot(slot, owner) => {
++                    slot.owner.store(owner, Ordering::Release);
++                }
++                GuardValue::Dropped => {
++                    unreachable!("dropped a pool guard twice")
++                }
+             }
+         }
+     }

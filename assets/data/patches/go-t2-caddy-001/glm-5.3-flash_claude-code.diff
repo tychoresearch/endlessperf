@@ -1,0 +1,882 @@
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..6a3abfc 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -15,11 +15,14 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/textproto"
++	"net/url"
+ 	"path"
++	"strconv"
+ 	"strings"
++	"unicode/utf8"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+@@ -27,74 +30,390 @@ import (
+ // TODO: A simple way to format or escape or encode each value would be nice
+ // ... TODO: Should we just use templates? :-/ yeesh...
+ 
+-func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
+-	httpVars := func() map[string]string {
+-		m := make(map[string]string)
+-		if req != nil {
+-			m["http.request.host"] = func() string {
+-				host, _, err := net.SplitHostPort(req.Host)
+-				if err != nil {
+-					return req.Host // OK; there probably was no port
+-				}
+-				return host
+-			}()
+-			m["http.request.hostport"] = req.Host // may include both host and port
+-			m["http.request.method"] = req.Method
+-			m["http.request.port"] = func() string {
+-				// if there is no port, there will be an error; in
+-				// that case, port is the empty string anyway
+-				_, port, _ := net.SplitHostPort(req.Host)
+-				return port
+-			}()
+-			m["http.request.scheme"] = func() string {
+-				if req.TLS != nil {
+-					return "https"
+-				}
+-				return "http"
+-			}()
+-			m["http.request.uri"] = req.URL.RequestURI()
+-			m["http.request.uri.path"] = req.URL.Path
+-			m["http.request.uri.path.file"] = func() string {
+-				_, file := path.Split(req.URL.Path)
+-				return file
+-			}()
+-			m["http.request.uri.path.dir"] = func() string {
+-				dir, _ := path.Split(req.URL.Path)
+-				return dir
+-			}()
+-			m["http.request.uri.query"] = req.URL.RawQuery
+-
+-			for param, vals := range req.URL.Query() {
+-				m["http.request.uri.query."+param] = strings.Join(vals, ",")
++// httpVarProvider looks up HTTP request/response variables on
++// demand, by name. Rather than building a map of every known
++// variable (all headers, query parameters, cookies, host labels,
++// path segments, ...) for every request, only the values of the
++// placeholders that are actually used are computed, and those
++// lookups are simple prefix checks or map hits.
++type httpVarProvider struct {
++	req *http.Request
++	w   http.ResponseWriter
++
++	// lazily-computed state, so that each expensive derivation
++	// (like the parsed query string or the request URI) happens
++	// at most once per request; individual variable values are
++	// memoized by the replacer itself, which also records misses
++	queryVals   map[string][]string
++	queryParsed bool
++	uriComputed bool
++	requestURI  string
++}
++
++// namespace prefixes of the variables this provider serves
++const (
++	prefixHeader     = "http.request.header."
++	prefixRespHeader = "http.response.header."
++	prefixQuery      = "http.request.uri.query."
++	prefixCookie     = "http.request.cookie."
++	prefixLabels     = "http.request.host.labels."
++	prefixParts      = "http.request.uri.path."
++)
++
++func (h *httpVarProvider) Replacement(key string) (string, bool) {
++	return h.compute(key)
++}
++
++func (h *httpVarProvider) compute(key string) (string, bool) {
++	req := h.req
++	if req == nil {
++		return "", false
++	}
++
++	// simple static variables
++	switch key {
++	case "http.request.host":
++		host, _, err := net.SplitHostPort(req.Host)
++		if err != nil {
++			return req.Host, true // OK; there probably was no port
++		}
++		return host, true
++	case "http.request.hostport":
++		return req.Host, true // may include both host and port
++	case "http.request.method":
++		return req.Method, true
++	case "http.request.port":
++		// if there is no port, there will be an error; in
++		// that case, port is the empty string anyway
++		_, port, _ := net.SplitHostPort(req.Host)
++		return port, true
++	case "http.request.scheme":
++		if req.TLS != nil {
++			return "https", true
++		}
++		return "http", true
++	case "http.request.uri":
++		if !h.uriComputed {
++			// RequestURI recomputes the escaped path each call;
++			// compute it once, since nothing in this provider
++			// changes the URL afterward
++			h.requestURI = req.URL.RequestURI()
++			h.uriComputed = true
++		}
++		return h.requestURI, true
++	case "http.request.uri.path":
++		return req.URL.Path, true
++	case "http.request.uri.path.file":
++		_, file := path.Split(req.URL.Path)
++		return file, true
++	case "http.request.uri.path.dir":
++		dir, _ := path.Split(req.URL.Path)
++		return dir, true
++	case "http.request.uri.query":
++		return req.URL.RawQuery, true
++	}
++
++	// request headers; this prefix cannot collide with the
++	// fixed names above or with "http.request.uri.path.<N>"
++	if strings.HasPrefix(key, prefixHeader) {
++		return h.lookupHeader(req.Header, key[len(prefixHeader):])
++	}
++
++	// response headers; like the request headers above, but
++	// sourced from the (writable) response header map
++	if strings.HasPrefix(key, prefixRespHeader) {
++		if h.w == nil {
++			return "", false
++		}
++		return h.lookupHeader(h.w.Header(), key[len(prefixRespHeader):])
++	}
++
++	// query string parameters; matched directly in the raw
++	// query, so that requests which don't use any query
++	// placeholders never parse it at all
++	if strings.HasPrefix(key, prefixQuery) {
++		param := key[len(prefixQuery):]
++		if val, ok := h.queryParam(param); ok {
++			return val, true
++		}
++		return "", false
++	}
++
++	// cookies; matched directly in the Cookie header, so that
++	// requests which don't use any cookie placeholders never
++	// parse the whole cookie list
++	if strings.HasPrefix(key, prefixCookie) {
++		name := key[len(prefixCookie):]
++		if val, ok := h.findCookie(name); ok {
++			return val, true
++		}
++		return "", false
++	}
++
++	// dotted host labels, numbered in reverse: the last label
++	// of the host is "http.request.host.labels.0"
++	if strings.HasPrefix(key, prefixLabels) {
++		nStr := key[len(prefixLabels):]
++		n, err := strconv.Atoi(nStr)
++		if err != nil || n < 0 {
++			return "", false
++		}
++		hostLabels := strings.Split(req.Host, ".")
++		i := len(hostLabels) - 1 - n
++		if i < 0 {
++			return "", false
++		}
++		return hostLabels[i], true
++	}
++
++	// numeric path segments, numbered from the start
++	if strings.HasPrefix(key, prefixParts) {
++		nStr := key[len(prefixParts):]
++		n, err := strconv.Atoi(nStr)
++		if err != nil || n < 0 {
++			return "", false
++		}
++		pathParts := strings.Split(req.URL.Path, "/")
++		if n >= len(pathParts) {
++			return "", false
++		}
++		return pathParts[n], true
++	}
++
++	return "", false
++}
++
++// lookupHeader resolves a "http.[request|response].header.<field>"
++// variable against the given header map. The old implementation
++// keyed its variable map by strings.ToLower(raw field name), so a
++// placeholder only ever matched the exact lower-cased spelling of
++// the field name (e.g. "user-agent" matches, "User-Agent" does
++// not); this scan reproduces that without allocating.
++func (h *httpVarProvider) lookupHeader(hdr http.Header, field string) (string, bool) {
++	for name, vals := range hdr {
++		if headerNameMatches(name, field) {
++			return strings.Join(vals, ","), true
++		}
++	}
++	return "", false
++}
++
++// headerNameMatches reports whether field equals strings.ToLower(name),
++// the map-key form the old implementation used. ASCII is lowered
++// inline; names with non-ASCII bytes (possible only for header maps
++// filled programmatically) defer to strings.ToLower for exactness.
++func headerNameMatches(name, field string) bool {
++	if len(name) != len(field) {
++		return false
++	}
++	// quick first-byte check, since most names differ there
++	c0 := name[0]
++	if 'A' <= c0 && c0 <= 'Z' {
++		c0 += 'a' - 'A'
++	}
++	if c0 != field[0] {
++		return false
++	}
++	for i := 1; i < len(name); i++ {
++		c := name[i]
++		if c >= utf8.RuneSelf {
++			return strings.ToLower(name) == field
++		}
++		if 'A' <= c && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		if c != field[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// queryParam returns the value(s) of the given query string
++// parameter, joined by commas, the same way the parsed query's
++// values would be joined. The raw query is scanned directly;
++// only if it contains escapes which make a parameter name's
++// raw form differ from its parsed form is the stdlib parser
++// used instead. The second return value reports whether the
++// parameter is present at all (it may still be empty).
++func (h *httpVarProvider) queryParam(param string) (string, bool) {
++	if !h.queryParsed {
++		h.queryVals = parseQueryValues(h.req.URL.RawQuery)
++		h.queryParsed = true
++	}
++	if vals, ok := h.queryVals[param]; ok {
++		return strings.Join(vals, ","), true
++	}
++	return "", false
++}
++
++// parseQueryValues extracts the values of each query string
++// parameter exactly like url.ParseQuery: split on '&' or the
++// legacy ';', unescape keys and values ('+' becomes space), keep
++// empty keys, drop keys or values which fail to unescape.
++func parseQueryValues(raw string) map[string][]string {
++	if raw == "" {
++		return nil
++	}
++	var vals map[string][]string
++	for raw != "" {
++		var part string
++		if i := indexByte2(raw, '&', ';'); i >= 0 {
++			part, raw = raw[:i], raw[i+1:]
++		} else {
++			part, raw = raw, ""
++		}
++		if part == "" {
++			continue
++		}
++		key, value := part, ""
++		if i := strings.IndexByte(part, '='); i >= 0 {
++			key, value = part[:i], part[i+1:]
++		}
++		// like net/url, drop any pair whose key or value fails
++		// to unescape
++		uk, kok := queryUnescape(key)
++		if !kok {
++			continue
++		}
++		uv, vok := queryUnescape(value)
++		if !vok {
++			continue
++		}
++		if vals == nil {
++			vals = make(map[string][]string)
++		}
++		vals[uk] = append(vals[uk], uv)
++	}
++	return vals
++}
++
++// indexByte2 returns the index of the first occurrence of either
++// byte in s, or -1; a single pass instead of two like IndexAny.
++func indexByte2(s string, c1, c2 byte) int {
++	for i := 0; i < len(s); i++ {
++		if c := s[i]; c == c1 || c == c2 {
++			return i
++		}
++	}
++	return -1
++}
++
++// containsEscape reports whether s contains a percent-escape or
++// a plus (both of which unescape to something else in a query).
++func containsEscape(s string) bool {
++	for i := 0; i < len(s); i++ {
++		if c := s[i]; c == '%' || c == '+' {
++			return true
++		}
++	}
++	return false
++}
++
++// queryUnescape unescapes a query key or value the same way
++// net/url.QueryUnescape does ('%' escapes and '+' to space), but
++// without allocating when there is nothing to unescape. The second
++// return value reports whether unescaping succeeded; like net/url,
++// pairs which fail are dropped entirely.
++func queryUnescape(s string) (string, bool) {
++	for i := 0; i < len(s); i++ {
++		if c := s[i]; c == '%' || c == '+' {
++			u, err := url.QueryUnescape(s)
++			if err != nil {
++				return "", false
+ 			}
+-			for field, vals := range req.Header {
+-				m["http.request.header."+strings.ToLower(field)] = strings.Join(vals, ",")
++			return u, true
++		}
++	}
++	return s, true
++}
++
++// findCookie scans the Cookie header directly for the named
++// cookie, without building the whole cookie list; the parsing
++// rules mirror net/http.readCookies.
++func (h *httpVarProvider) findCookie(name string) (string, bool) {
++	lines := h.req.Header["Cookie"]
++	found := false
++	val := ""
++	for _, line := range lines {
++		line = textproto.TrimString(line)
++		var part string
++		for len(line) > 0 {
++			if splitIndex := strings.Index(line, ";"); splitIndex > 0 {
++				part, line = line[:splitIndex], line[splitIndex+1:]
++			} else {
++				part, line = line, ""
+ 			}
+-			for _, cookie := range req.Cookies() {
+-				m["http.request.cookie."+cookie.Name] = cookie.Value
++			part = textproto.TrimString(part)
++			if len(part) == 0 {
++				continue
+ 			}
+-
+-			hostLabels := strings.Split(req.Host, ".")
+-			for i, label := range hostLabels {
+-				key := fmt.Sprintf("http.request.host.labels.%d", len(hostLabels)-i-1)
+-				m[key] = label
++			cookieName, v := part, ""
++			if j := strings.Index(part, "="); j >= 0 {
++				cookieName, v = cookieName[:j], cookieName[j+1:]
+ 			}
+-
+-			pathParts := strings.Split(req.URL.Path, "/")
+-			for i, label := range pathParts {
+-				key := fmt.Sprintf("http.request.uri.path.%d", i)
+-				m[key] = label
++			if cookieName != name || !isCookieNameValid(cookieName) {
++				continue
++			}
++			pv, ok := parseCookieValue(v, true)
++			if !ok {
++				continue
+ 			}
++			// the old implementation built a map from the whole
++			// cookie list, so with duplicate names the last
++			// parseable one won
++			val, found = pv, true
+ 		}
++	}
++	return val, found
++}
+ 
+-		if w != nil {
+-			for field, vals := range w.Header() {
+-				m["http.response.header."+strings.ToLower(field)] = strings.Join(vals, ",")
+-			}
++// isCookieNameValid mirrors net/http.isCookieNameValid.
++func isCookieNameValid(raw string) bool {
++	if raw == "" {
++		return false
++	}
++	for i := 0; i < len(raw); i++ {
++		if !validCookieNameByte(raw[i]) {
++			return false
+ 		}
++	}
++	return true
++}
++
++// validCookieNameByte reports whether b may appear in a cookie
++// name, matching net/http's isToken criterion for cookies.
++func validCookieNameByte(b byte) bool {
++	return b != 0 && b != '(' && b != ')' && b != '<' && b != '>' &&
++		b != '@' && b != ',' && b != ';' && b != ':' && b != '\\' &&
++		b != '"' && b != '/' && b != '[' && b != ']' && b != '?' &&
++		b != '=' && b != '{' && b != '}' && b != ' ' && b != '\t'
++}
+ 
+-		return m
++// parseCookieValue mirrors net/http.parseCookieValue with
++// allowDoubleQuote=true.
++func parseCookieValue(raw string, allowDoubleQuote bool) (string, bool) {
++	// strip the quotes, if present
++	if allowDoubleQuote && len(raw) > 1 && raw[0] == '"' && raw[len(raw)-1] == '"' {
++		raw = raw[1 : len(raw)-1]
++	}
++	for i := 0; i < len(raw); i++ {
++		if !validCookieValueByte(raw[i]) {
++			return "", false
++		}
+ 	}
++	return raw, true
++}
+ 
+-	repl.Map(httpVars)
++// validCookieValueByte mirrors net/http.validCookieValueByte.
++func validCookieValueByte(b byte) bool {
++	return 0x20 <= b && b < 0x7f && b != '"' && b != ';' && b != '\\'
+ }
++
++func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
++	repl.MapProvider(&httpVarProvider{
++		req: req,
++		w:   w,
++	})
++}
++
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..699c4e7 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,13 +15,18 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
++	"strings"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+ 
++// phOpen matches the opening brace of a placeholder; this is
++// the same delimiter used by the replacer.
++const phOpen = "{"
++
+ func init() {
+ 	caddy.RegisterModule(caddy.Module{
+ 		Name: "http.handlers.static_response",
+@@ -73,7 +78,19 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 
+ 	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		if !strings.Contains(s.Body, phOpen) {
++			// no placeholders, so the body is the template
++			// itself; avoid a needless copy
++			_, err := io.WriteString(w, s.Body)
++			if err != nil {
++				return err
++			}
++		} else {
++			_, err := io.WriteString(w, repl.ReplaceAll(s.Body, ""))
++			if err != nil {
++				return err
++			}
++		}
+ 	}
+ 
+ 	return nil
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..3c37bc3 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -19,6 +19,7 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"sync"
+ )
+ 
+ // Replacer can replace values in strings.
+@@ -26,6 +27,7 @@ type Replacer interface {
+ 	Set(variable, value string)
+ 	Delete(variable string)
+ 	Map(func() map[string]string)
++	MapProvider(ReplacementProvider)
+ 	ReplaceAll(input, empty string) string
+ }
+ 
+@@ -34,15 +36,15 @@ func NewReplacer() Replacer {
+ 	rep := &replacer{
+ 		static: make(map[string]string),
+ 	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
++	rep.providers = []interface{}{
++		defaultsProvider{},
+ 		func() map[string]string { return rep.static },
+ 	}
+ 	return rep
+ }
+ 
+ type replacer struct {
+-	providers []ReplacementsFunc
++	providers []interface{} // either ReplacementsFunc or ReplacementProvider
+ 	static    map[string]string
+ }
+ 
+@@ -53,6 +55,15 @@ func (r *replacer) Map(replacements func() map[string]string) {
+ 	r.providers = append(r.providers, replacements)
+ }
+ 
++// MapProvider augments the replacements with a provider which
++// can look up individual variable values on demand. Unlike Map,
++// this does not require the provider to enumerate or compute
++// all its variables when only a few placeholders are used,
++// which is much more efficient for request-scoped variables.
++func (r *replacer) MapProvider(provider ReplacementProvider) {
++	r.providers = append(r.providers, provider)
++}
++
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
+ 	r.static[variable] = value
+@@ -67,19 +78,229 @@ func (r *replacer) Delete(variable string) {
+ // ReplaceAll replaces placeholders in input with their values.
+ // Values that are empty string will be substituted with the
+ // empty parameter.
++//
++// The input is scanned only once: each placeholder key is
++// extracted and looked up directly, rather than doing a full
++// find-and-replace of the whole input for every known variable.
++// This makes the cost proportional to the length of the input
++// and the number of placeholders in it, instead of to the
++// number of known variables.
++//
++// As before, values that themselves contain placeholders are
++// resolved too, and placeholders that do not resolve to a known
++// variable are left verbatim (which also means literal braces,
++// e.g. in JSON, pass through unchanged).
+ func (r *replacer) ReplaceAll(input, empty string) string {
+ 	if !strings.Contains(input, phOpen) {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
+-			if val == "" {
+-				val = empty
++	call := replCall{repl: r}
++	return call.replace(input, empty, maxPlaceholderDepth)
++}
++
++// replCall holds the state of a single ReplaceAll invocation:
++// the lazily-evaluated maps of the map-style providers (each is
++// evaluated at most once per call, no matter how many
++// placeholders are resolved) and a memo of placeholder lookups
++// (including misses), so repeated placeholders are resolved only
++// once per call. Memoizing is consistent with the previous
++// whole-input find-and-replace behavior, in which every
++// occurrence of a given key within one call resolved the same
++// way. The memo is a small slice scanned linearly, which beats a
++// map for the handful of distinct placeholders a typical
++// template uses; entries spill to a map only if there are more
++// than memoLinearMax distinct keys.
++type replCall struct {
++	repl  *replacer
++	maps  []map[string]string
++	memo  [memoLinearMax]lookupEntry
++	nmemo int
++	spill map[string]lookupResult
++}
++
++// max number of distinct placeholder keys kept in the linear
++// memo before spilling to a map
++const memoLinearMax = 8
++
++// lookupEntry is one linear-memo slot: the placeholder key and
++// its lookup result (value plus whether it was known).
++type lookupEntry struct {
++	key string
++	res lookupResult
++}
++
++// lookupResult is a memoized placeholder lookup: the value, if
++// any, and whether any provider knew the key.
++type lookupResult struct {
++	val   string
++	found bool
++}
++
++// maxPlaceholderDepth limits how many levels of placeholders
++// within placeholder values will be resolved, so that
++// self-referential values cannot recurse forever.
++const maxPlaceholderDepth = 100
++
++// replace scans input once, resolving each placeholder it finds
++// and writing the result into a builder. Unresolvable
++// placeholders are emitted verbatim, and scanning continues just
++// after their opening brace so that placeholders nested inside
++// them (or literal braces, e.g. JSON) still resolve. At most
++// depth levels of placeholders-within-values are resolved.
++func (c *replCall) replace(input, empty string, depth int) string {
++	if depth <= 0 || !strings.Contains(input, phOpen) {
++		return input
++	}
++	orig := input
++	var sb strings.Builder
++	sb.Grow(len(input))
++	replaced := false
++
++	for {
++		start := strings.Index(input, phOpen)
++		if start < 0 {
++			break
++		}
++		end := strings.Index(input[start+1:], phClose)
++		if end < 0 {
++			// there is no closing brace, so no further
++			// complete placeholder is possible
++			break
++		}
++		end += start + 1
++
++		// resolve any placeholders within the key itself
++		// before looking it up
++		key := input[start+1 : end]
++		if strings.Contains(key, phOpen) {
++			inner := c.replace(key, empty, depth-1)
++			if inner != key {
++				// the key resolved to something else; re-scan
++				// the effective placeholder, which may now be
++				// longer or shorter than it was
++				sb.WriteString(input[:start])
++				sb.WriteString(phOpen)
++				sb.WriteString(inner)
++				input = input[end:]
++				replaced = true
++				continue
++			}
++		}
++
++		val, found := c.lookup(key)
++		if !found {
++			// not a known variable; emit the opening brace
++			// verbatim and continue scanning from just after
++			// it, since another placeholder may start within
++			// this span (e.g. literal braces in JSON)
++			sb.WriteString(input[:start+1])
++			input = input[start+1:]
++			continue
++		}
++		replaced = true
++
++		if val == "" {
++			val = empty
++		}
++		if strings.Contains(val, phOpen) {
++			val = c.replace(val, empty, depth-1)
++		}
++		sb.WriteString(input[:start])
++		sb.WriteString(val)
++		input = input[end+1:]
++	}
++
++	if !replaced {
++		// nothing was substituted, so the input is unchanged
++		return orig
++	}
++
++	sb.WriteString(input)
++	return sb.String()
++}
++
++// lookup returns the value for a placeholder key (without the
++// surrounding braces) by consulting each provider in turn; the
++// first provider which knows the key wins. Both hits and misses
++// are memoized for the remainder of the call.
++func (c *replCall) lookup(key string) (string, bool) {
++	for i := 0; i < c.nmemo; i++ {
++		if c.memo[i].key == key {
++			return c.memo[i].res.val, c.memo[i].res.found
++		}
++	}
++	if c.spill != nil {
++		if res, ok := c.spill[key]; ok {
++			return res.val, res.found
++		}
++	}
++	res, found := c.lookupProviders(key)
++	if c.nmemo < memoLinearMax {
++		c.memo[c.nmemo] = lookupEntry{key, res}
++		c.nmemo++
++	} else {
++		if c.spill == nil {
++			c.spill = make(map[string]lookupResult)
++		}
++		c.spill[key] = res
++	}
++	return res.val, found
++}
++
++// lookupProviders consults the providers (not the memo) for key.
++// Map-style providers are consulted through the default map (a
++// plain read-only map access) when possible, avoiding the lazy
++// map machinery for calls that never need it.
++func (c *replCall) lookupProviders(key string) (lookupResult, bool) {
++	for i, provider := range c.repl.providers {
++		switch p := provider.(type) {
++		case ReplacementProvider:
++			if val, ok := p.Replacement(key); ok {
++				return lookupResult{val, true}, true
+ 			}
+-			input = strings.ReplaceAll(input, phOpen+key+phClose, val)
++		case ReplacementsFunc:
++			if val, ok := c.mapFor(i)[key]; ok {
++				return lookupResult{val, true}, true
++			}
++		case func() map[string]string:
++			// the same as ReplacementsFunc, but with an
++			// unnamed function type
++			if val, ok := c.mapFor(i)[key]; ok {
++				return lookupResult{val, true}, true
++			}
++		}
++	}
++	return lookupResult{}, false
++}
++
++// mapFor lazily evaluates and caches the map of the i'th
++// (map-style) provider. The maps slice itself is also allocated
++// lazily, since a call may resolve every placeholder from
++// map-free (ReplacementProvider) providers.
++func (c *replCall) mapFor(i int) map[string]string {
++	if c.maps == nil {
++		c.maps = make([]map[string]string, len(c.repl.providers))
++	}
++	if c.maps[i] == nil {
++		switch p := c.repl.providers[i].(type) {
++		case ReplacementsFunc:
++			c.maps[i] = p()
++		case func() map[string]string:
++			c.maps[i] = p()
++		default:
++			c.maps[i] = make(map[string]string)
+ 		}
+ 	}
+-	return input
++	return c.maps[i]
++}
++
++// ReplacementProvider is a type which can look up the value of
++// an individual variable (placeholder key) on demand, without
++// having to compute or enumerate any of the other variables.
++type ReplacementProvider interface {
++	// Replacement returns the value for the given key, and
++	// whether the key is known to this provider.
++	Replacement(key string) (string, bool)
+ }
+ 
+ // ReplacementsFunc is a function that returns replacements,
+@@ -88,30 +309,57 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ // the most current values are mapped.
+ type ReplacementsFunc func() map[string]string
+ 
+-var defaultReplacements = func() map[string]string {
+-	m := map[string]string{
+-		"system.hostname": func() string {
+-			// OK if there is an error; just return empty string
+-			name, _ := os.Hostname()
+-			return name
+-		}(),
+-		"system.slash": string(filepath.Separator),
+-		"system.os":    runtime.GOOS,
+-		"system.arch":  runtime.GOARCH,
++// defaultsProvider serves the process-wide defaults (hostname,
++// platform, environment variables) on demand. These keys all
++// carry the "system." or "env." prefix, so any other key is
++// rejected without touching the map, which keeps placeholders
++// from other namespaces (e.g. the HTTP variables) off this
++// provider's map entirely.
++type defaultsProvider struct{}
++
++func (defaultsProvider) Replacement(key string) (string, bool) {
++	m := defaultReplacements()
++	if _, ok := m[key]; ok {
++		return m[key], true
+ 	}
++	return "", false
++}
+ 
+-	// add environment variables
+-	for _, keyval := range os.Environ() {
+-		parts := strings.SplitN(keyval, "=", 2)
+-		if len(parts) != 2 {
+-			continue
++// defaultReplacements returns the process-wide defaults map,
++// computed only once: the values (hostname, platform, environment
++// variables) do not change during the lifetime of the process.
++func defaultReplacements() map[string]string {
++	defaultReplacementsOnce.Do(func() {
++		m := map[string]string{
++			"system.hostname": func() string {
++				// OK if there is an error; just return empty string
++				name, _ := os.Hostname()
++				return name
++			}(),
++			"system.slash": string(filepath.Separator),
++			"system.os":    runtime.GOOS,
++			"system.arch":  runtime.GOARCH,
+ 		}
+-		m["env."+strings.ToLower(parts[0])] = parts[1]
+-	}
+ 
+-	return m
++		// add environment variables
++		for _, keyval := range os.Environ() {
++			parts := strings.SplitN(keyval, "=", 2)
++			if len(parts) != 2 {
++				continue
++			}
++			m["env."+strings.ToLower(parts[0])] = parts[1]
++		}
++
++		defaultReplacementsMap = m
++	})
++	return defaultReplacementsMap
+ }
+ 
++var (
++	defaultReplacementsOnce sync.Once
++	defaultReplacementsMap  map[string]string
++)
++
+ // ReplacerCtxKey is the context key for a replacer.
+ const ReplacerCtxKey CtxKey = "replacer"
+ 

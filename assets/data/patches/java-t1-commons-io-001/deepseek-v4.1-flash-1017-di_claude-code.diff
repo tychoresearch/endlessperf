@@ -1,0 +1,270 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..2a1884e 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -32,6 +32,9 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.MappedByteBuffer;
++import java.nio.channels.Channels;
++import java.nio.channels.FileChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -44,6 +47,7 @@
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -57,6 +61,7 @@
+ import java.time.chrono.ChronoLocalDateTime;
+ import java.time.chrono.ChronoZonedDateTime;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.Collection;
+ import java.util.Collections;
+ import java.util.Date;
+@@ -65,6 +70,10 @@
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.concurrent.ForkJoinPool;
++import java.util.concurrent.ForkJoinTask;
++import java.util.concurrent.ForkJoinWorkerThread;
++import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ import java.util.zip.CRC32;
+@@ -201,6 +210,40 @@ public class FileUtils {
+      */
+     public static final File[] EMPTY_FILE_ARRAY = {};
+ 
++    /**
++     * Files up to this size are read into memory and compared instead of being memory mapped, which is faster for
++     * small files.
++     */
++    private static final int CONTENT_EQUALS_READ_THRESHOLD = 1 << 13;
++
++    /**
++     * The maximum number of bytes mapped at once when comparing file content. This keeps each mapping within the
++     * {@link Integer#MAX_VALUE} byte limit of
++     * {@link FileChannel#map(java.nio.channels.FileChannel.MapMode, long, long)}.
++     */
++    private static final int CONTENT_EQUALS_CHUNK_SIZE = 1 << 28;
++
++    /**
++     * The size of the first sub-chunk compared in each parallel task. Keeping this small bounds the amount of work that
++     * is wasted when another task finds a difference.
++     */
++    private static final int CONTENT_EQUALS_PARALLEL_FIRST_CHUNK_SIZE = 1 << 16;
++
++    /**
++     * The size of the sub-chunks compared by parallel tasks after their first sub-chunk.
++     */
++    private static final int CONTENT_EQUALS_PARALLEL_CHUNK_SIZE = 1 << 20;
++
++    /**
++     * The minimum number of bytes before content comparison is split across threads.
++     */
++    private static final int CONTENT_EQUALS_PARALLEL_THRESHOLD = 1 << 21;
++
++    /**
++     * The maximum number of parallel comparison tasks.
++     */
++    private static final int CONTENT_EQUALS_MAX_PARALLELISM = 8;
++
+     /**
+      * Returns a human-readable version of the file size, where the input represents a specific number of bytes.
+      * <p>
+@@ -384,19 +427,183 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+         requireFile(file1, "file1");
+         requireFile(file2, "file2");
+ 
+-        if (file1.length() != file2.length()) {
++        final long length = file1.length();
++        if (length != file2.length()) {
+             // lengths differ, cannot be equal
+             return false;
+         }
+ 
+-        if (file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
++        if (file1.equals(file2) || file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
+             // same file
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
++        if (length == 0) {
++            // A few kinds of files (for example some pseudo files) report a size of zero but still have readable
++            // content, so do not assume that zero-length files are equal.
++            try (InputStream input1 = Files.newInputStream(file1.toPath());
++                    InputStream input2 = Files.newInputStream(file2.toPath())) {
++                final int byte1 = input1.read();
++                final int byte2 = input2.read();
++                if (byte1 == IOUtils.EOF || byte2 == IOUtils.EOF) {
++                    return byte1 == byte2;
++                }
++                return byte1 == byte2 && IOUtils.contentEquals(input1, input2);
++            }
++        }
++
++        if (length <= CONTENT_EQUALS_READ_THRESHOLD) {
++            // For small files reading into heap memory is faster than setting up a memory mapping.
++            return Arrays.equals(Files.readAllBytes(file1.toPath()), Files.readAllBytes(file2.toPath()));
++        }
++
++        try (FileChannel channel1 = FileChannel.open(file1.toPath(), StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(file2.toPath(), StandardOpenOption.READ)) {
++            final long length1 = channel1.size();
++            if (length1 != channel2.size()) {
++                // lengths differ, cannot be equal
++                return false;
++            }
++            return contentEquals(channel1, channel2, length1);
++        }
++    }
++
++    /**
++     * Compares the content of two channels of the same length. Mapping avoids copying the data into user space, which
++     * makes this considerably faster than reading the files; larger files are compared in parallel.
++     *
++     * @param channel1 the first channel.
++     * @param channel2 the second channel.
++     * @param length   the number of bytes to compare.
++     * @return whether the content is equal.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean contentEquals(final FileChannel channel1, final FileChannel channel2, final long length)
++            throws IOException {
++        try {
++            if (!contentEqualsMapped(channel1, channel2, length)) {
++                return false;
++            }
++            if (channel1.size() == length && channel2.size() == length) {
++                return true;
++            }
++            // A file changed length while it was being compared, so the comparison above is incomplete.
++        } catch (final IOException | UnsupportedOperationException e) {
++            // Some file systems do not support memory mapping; fall back to reading below.
++        }
++        channel1.position(0);
++        channel2.position(0);
++        return IOUtils.contentEquals(Channels.newInputStream(channel1), Channels.newInputStream(channel2));
++    }
++
++    /**
++     * Compares the content of two channels of the same length by mapping and comparing it in chunks. Each chunk is
++     * mapped once and then compared, in parallel when it is large enough. Mapping avoids copying the data into user
++     * space, which makes this considerably faster than reading the files.
++     *
++     * @param channel1 the first channel.
++     * @param channel2 the second channel.
++     * @param length   the number of bytes to compare.
++     * @return whether the content is equal.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean contentEqualsMapped(final FileChannel channel1, final FileChannel channel2, final long length)
++            throws IOException {
++        long position = 0;
++        while (position < length) {
++            final int chunkLength = (int) Math.min(CONTENT_EQUALS_CHUNK_SIZE, length - position);
++            final MappedByteBuffer buffer1 = channel1.map(FileChannel.MapMode.READ_ONLY, position, chunkLength);
++            final MappedByteBuffer buffer2 = channel2.map(FileChannel.MapMode.READ_ONLY, position, chunkLength);
++            if (!contentEqualsBuffers(buffer1, buffer2, chunkLength)) {
++                return false;
++            }
++            position += chunkLength;
++        }
++        return true;
++    }
++
++    /**
++     * Compares two mapped buffers of the given length, in parallel when the content is large enough.
++     *
++     * @param buffer1 the first buffer.
++     * @param buffer2 the second buffer.
++     * @param length  the number of bytes to compare.
++     * @return whether the content is equal.
++     */
++    private static boolean contentEqualsBuffers(final MappedByteBuffer buffer1, final MappedByteBuffer buffer2,
++            final int length) {
++        final int parallelism = parallelTaskCount(length);
++        if (parallelism < 2) {
++            return buffer1.equals(buffer2);
++        }
++        final AtomicBoolean different = new AtomicBoolean();
++        final List<ForkJoinTask<Boolean>> tasks = new ArrayList<>(parallelism);
++        final ForkJoinPool pool = ForkJoinPool.commonPool();
++        for (int i = 0; i < parallelism; i++) {
++            final int from = (int) ((long) length * i / parallelism);
++            final int to = (int) ((long) length * (i + 1) / parallelism);
++            tasks.add(pool.submit(() -> contentEqualsRange(buffer1, buffer2, from, to, different)));
++        }
++        boolean result = true;
++        for (final ForkJoinTask<Boolean> task : tasks) {
++            // join() waits uninterruptibly and rethrows task failures, unlike get().
++            result &= task.join();
++        }
++        return result;
++    }
++
++    /**
++     * Returns the number of parallel comparison tasks to use for the given number of bytes.
++     *
++     * @param length the number of bytes to compare.
++     * @return the number of tasks, at least one.
++     */
++    private static int parallelTaskCount(final int length) {
++        if (length < CONTENT_EQUALS_PARALLEL_THRESHOLD || Thread.currentThread() instanceof ForkJoinWorkerThread) {
++            // Do not use the common pool from one of its own workers and do not parallelize small comparisons.
++            return 1;
++        }
++        final int commonPoolParallelism = ForkJoinPool.getCommonPoolParallelism();
++        return commonPoolParallelism < 2 ? 1 : Math.min(CONTENT_EQUALS_MAX_PARALLELISM, commonPoolParallelism);
++    }
++
++    /**
++     * Compares a range of two mapped buffers as part of a parallel comparison. The given flag is set as soon as any
++     * task finds a difference so that the other tasks can stop early.
++     *
++     * @param buffer1   the first buffer.
++     * @param buffer2   the second buffer.
++     * @param from      the first position, inclusive.
++     * @param to        the last position, exclusive.
++     * @param different whether a difference has already been found.
++     * @return whether the content of the range is equal.
++     */
++    private static boolean contentEqualsRange(final MappedByteBuffer buffer1, final MappedByteBuffer buffer2,
++            final int from, final int to, final AtomicBoolean different) {
++        final ByteBuffer slice1 = buffer1.duplicate();
++        final ByteBuffer slice2 = buffer2.duplicate();
++        int position = from;
++        boolean firstChunk = true;
++        while (position < to) {
++            if (different.get()) {
++                // Another range already found a difference, so the result is known.
++                return true;
++            }
++            final int chunkLength = Math.min(
++                    firstChunk ? CONTENT_EQUALS_PARALLEL_FIRST_CHUNK_SIZE : CONTENT_EQUALS_PARALLEL_CHUNK_SIZE,
++                    to - position);
++            slice1.limit(position + chunkLength);
++            slice1.position(position);
++            slice2.limit(position + chunkLength);
++            slice2.position(position);
++            if (!slice1.equals(slice2)) {
++                different.set(true);
++                return false;
++            }
++            position += chunkLength;
++            firstChunk = false;
+         }
++        return true;
+     }
+ 
+     /**

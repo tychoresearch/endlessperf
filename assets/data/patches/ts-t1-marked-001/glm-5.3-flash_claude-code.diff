@@ -1,0 +1,172 @@
+diff --git a/src/Instance.ts b/src/Instance.ts
+index 6bcc6cad..11d57c72 100644
+--- a/src/Instance.ts
++++ b/src/Instance.ts
+@@ -14,6 +14,55 @@ export type MaybePromise = void | Promise<void>;
+ type UnknownFunction = (...args: unknown[]) => unknown;
+ type GenericRendererFunction = (...args: unknown[]) => string | false;
+ 
++type WalkTokensFunction = (this: unknown, token: Token) => MaybePromise | MaybePromise[];
++
++/**
++ * A walkTokens function composed by `use` out of one entry per registered
++ * extension, plus the result-merging behaviour of any walkTokens function
++ * that was set through options instead of `use`.
++ */
++interface WalkTokensChainEntry {
++  fn: WalkTokensFunction;
++  /**
++   * `false` for a function registered through `use`: its return value is one
++   * element of the chain's result array, whatever it is. `true` for a
++   * walkTokens function set through options: the nested-wrapper
++   * implementation merged its result with `concat`, which spread an array
++   * return into the result.
++   */
++  spread: boolean;
++}
++
++/** Entries of the walkTokens functions built by `use`, newest first. */
++const walkTokensChains = new WeakMap<WalkTokensFunction, WalkTokensChainEntry[]>();
++
++/**
++ * Append a walkTokens callback result to `values`, matching what
++ * `values.concat(result)` produced: an array has its elements appended, an
++ * array-like explicitly marked `Symbol.isConcatSpreadable` is spread (holes
++ * read as undefined), and any other value — a promise, or void — is appended
++ * as a single element.
++ */
++function appendValue(values: MaybePromise[], result: MaybePromise | MaybePromise[]) {
++  if (Array.isArray(result)) {
++    for (let i = 0; i < result.length; i++) {
++      values.push(result[i]);
++    }
++  } else if (
++    result !== null && typeof result === 'object'
++    && (result as unknown as { [Symbol.isConcatSpreadable]?: unknown })[Symbol.isConcatSpreadable] === true
++    && typeof (result as unknown as { length?: unknown }).length === 'number'
++  ) {
++    const spreadable = result as unknown as MaybePromise[];
++    const length = spreadable.length;
++    for (let i = 0; i < length; i++) {
++      values.push(spreadable[i]);
++    }
++  } else {
++    values.push(result);
++  }
++}
++
+ export class Marked<ParserOutput = string, RendererOutput = string> {
+   defaults = _getDefaults<ParserOutput, RendererOutput>();
+   options = this.setOptions;
+@@ -49,25 +98,51 @@ export class Marked<ParserOutput = string, RendererOutput = string> {
+    * Run callback for every token
+    */
+   walkTokens(tokens: Token[] | TokensList, callback: (token: Token) => MaybePromise | MaybePromise[]) {
+-    let values: MaybePromise[] = [];
++    const values: MaybePromise[] = [];
++    // A chain built by `use` runs its entries directly, without building the
++    // per-token result array its wrapper would have returned. Anything else
++    // behaves like the `concat` of the original implementation.
++    const entries = walkTokensChains.get(callback as WalkTokensFunction)
++      ?? [{ fn: callback, spread: true }];
++    this.#walkTokens(tokens, entries, values);
++    return values;
++  }
++
++  /**
++   * Depth-first walk appending each callback result into the shared `values`
++   * array. Appending into one accumulator (instead of concatenating a growing
++   * result array at every token) keeps the walk linear in the number of
++   * tokens while producing the exact same output array as the nested
++   * `concat` implementation did: an array result has its elements appended,
++   * any other result (a promise, or void) is appended as a single element,
++   * and a `use`-registered function's result counts as one element.
++   */
++  #walkTokens(tokens: Token[] | TokensList, entries: WalkTokensChainEntry[], values: MaybePromise[]) {
+     for (const token of tokens) {
+-      values = values.concat(callback.call(this, token));
++      for (const entry of entries) {
++        const ret = entry.fn.call(this, token);
++        if (entry.spread) {
++          appendValue(values, ret);
++        } else {
++          values.push(ret as MaybePromise);
++        }
++      }
+       switch (token.type) {
+         case 'table': {
+           const tableToken = token as Tokens.Table;
+           for (const cell of tableToken.header) {
+-            values = values.concat(this.walkTokens(cell.tokens, callback));
++            this.#walkTokens(cell.tokens, entries, values);
+           }
+           for (const row of tableToken.rows) {
+             for (const cell of row) {
+-              values = values.concat(this.walkTokens(cell.tokens, callback));
++              this.#walkTokens(cell.tokens, entries, values);
+             }
+           }
+           break;
+         }
+         case 'list': {
+           const listToken = token as Tokens.List;
+-          values = values.concat(this.walkTokens(listToken.items, callback));
++          this.#walkTokens(listToken.items, entries, values);
+           break;
+         }
+         default: {
+@@ -75,15 +150,14 @@ export class Marked<ParserOutput = string, RendererOutput = string> {
+           if (this.defaults.extensions?.childTokens?.[genericToken.type]) {
+             this.defaults.extensions.childTokens[genericToken.type].forEach((childTokens) => {
+               const tokens = genericToken[childTokens].flat(Infinity) as Token[] | TokensList;
+-              values = values.concat(this.walkTokens(tokens, callback));
++              this.#walkTokens(tokens, entries, values);
+             });
+           } else if (genericToken.tokens) {
+-            values = values.concat(this.walkTokens(genericToken.tokens, callback));
++            this.#walkTokens(genericToken.tokens, entries, values);
+           }
+         }
+       }
+     }
+-    return values;
+   }
+ 
+   /**
+@@ -263,16 +337,30 @@ export class Marked<ParserOutput = string, RendererOutput = string> {
+ 
+       // ==-- Parse WalkTokens extensions --== //
+       if (pack.walkTokens) {
+-        const walkTokens = this.defaults.walkTokens;
++        const prev = this.defaults.walkTokens as WalkTokensFunction | undefined;
+         const packWalktokens = pack.walkTokens;
+-        opts.walkTokens = function(token) {
+-          let values: MaybePromise[] = [];
+-          values.push(packWalktokens.call(this, token));
+-          if (walkTokens) {
+-            values = values.concat(walkTokens.call(this, token));
++        // The previous chain runs after this extension's function
++        // (last-registered-wins call order).
++        const prevEntries: WalkTokensChainEntry[] = prev
++          ? walkTokensChains.get(prev) ?? [{ fn: prev, spread: true }]
++          : [];
++        const entries: WalkTokensChainEntry[] = [{ fn: packWalktokens, spread: false }, ...prevEntries];
++        const chain = function(this: unknown, token: Token) {
++          const values: MaybePromise[] = [];
++          for (const entry of entries) {
++            const ret = entry.fn.call(this, token);
++            if (entry.spread) {
++              // Matches the `values.concat(prevResult)` of the nested
++              // wrappers an options-provided walkTokens was merged with.
++              appendValue(values, ret);
++            } else {
++              values.push(ret as MaybePromise);
++            }
+           }
+           return values;
+         };
++        walkTokensChains.set(chain, entries);
++        opts.walkTokens = chain;
+       }
+ 
+       this.defaults = { ...this.defaults, ...opts };

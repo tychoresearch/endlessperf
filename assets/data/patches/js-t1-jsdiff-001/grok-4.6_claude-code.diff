@@ -1,0 +1,434 @@
+diff --git a/src/diff/base.js b/src/diff/base.js
+index b11e7e5..384527e 100644
+--- a/src/diff/base.js
++++ b/src/diff/base.js
+@@ -24,68 +24,279 @@ Diff.prototype = {
+     oldString = this.castInput(oldString);
+     newString = this.castInput(newString);
+ 
++    if (oldString === newString) {
++      const tokens = this.removeEmpty(this.tokenize(oldString));
++      return done([{value: this.join(tokens), count: tokens.length}]);
++    }
++
+     oldString = this.removeEmpty(this.tokenize(oldString));
+     newString = this.removeEmpty(this.tokenize(newString));
+ 
+     let newLen = newString.length, oldLen = oldString.length;
+     let editLength = 1;
+     let maxEditLength = newLen + oldLen;
+-    if(options.maxEditLength) {
++    if (options.maxEditLength) {
+       maxEditLength = Math.min(maxEditLength, options.maxEditLength);
+     }
+ 
+-    let bestPath = [{ newPos: -1, components: [] }];
++    const comparator = options.comparator;
++    const hasCustomEquals = this.equals !== Diff.prototype.equals;
++    const hasCustomInternKey = this.internKey !== Diff.prototype.internKey;
++    // Intern tokens to small integers so the inner snake loop is a raw `===` on
++    // numbers. Safe when equality is identity/case-fold, or when a subclass
++    // provides internKey consistent with its equals() (e.g. word/json diffs).
++    const canIntern = !comparator && (!hasCustomEquals || hasCustomInternKey);
++
++    let oldIds, newIds, nUnique = 0;
++    if (canIntern) {
++      const table = new Map();
++      let nextId = 1;
++      const useKey = hasCustomInternKey || options.ignoreCase;
++      const intern = (tokens) => {
++        const len = tokens.length;
++        const ids = new Int32Array(len + 1);
++        if (!useKey) {
++          for (let i = 0; i < len; i++) {
++            const tok = tokens[i];
++            let id = table.get(tok);
++            if (id === undefined) {
++              table.set(tok, id = nextId++);
++            }
++            ids[i] = id;
++          }
++        } else {
++          for (let i = 0; i < len; i++) {
++            const key = self.internKey(tokens[i]);
++            let id = table.get(key);
++            if (id === undefined) {
++              table.set(key, id = nextId++);
++            }
++            ids[i] = id;
++          }
++        }
++        return ids;
++      };
++      oldIds = intern(oldString);
++      newIds = intern(newString);
++      nUnique = nextId;
++      // Distinct sentinels so the interned snake loop can omit bounds checks.
++      oldIds[oldLen] = -1;
++      newIds[newLen] = 0;
++    }
++
++    function snake(newPos, oldPos) {
++      if (canIntern) {
++        while (newIds[newPos + 1] === oldIds[oldPos + 1]) {
++          newPos++;
++          oldPos++;
++        }
++      } else {
++        while (newPos + 1 < newLen && oldPos + 1 < oldLen && self.equals(newString[newPos + 1], oldString[oldPos + 1])) {
++          newPos++;
++          oldPos++;
++        }
++      }
++      return newPos;
++    }
+ 
+     // Seed editLength = 0, i.e. the content starts with the same values
+-    let oldPos = this.extractCommon(bestPath[0], newString, oldString, 0);
+-    if (bestPath[0].newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
++    let newPos0 = snake(-1, -1);
++    if (newPos0 + 1 >= newLen && newPos0 + 1 >= oldLen) {
+       // Identity per the equality and tokenizer
+       return done([{value: this.join(newString), count: newString.length}]);
+     }
+ 
++    // One-sided diffs have a unique SES; skip the O(D^2) search.
++    if (oldLen === 0) {
++      return done(buildValues(self, [{count: newLen, added: true, removed: undefined}], newString, oldString, self.useLongestToken));
++    }
++    if (newLen === 0) {
++      return done(buildValues(self, [{count: oldLen, added: undefined, removed: true}], newString, oldString, self.useLongestToken));
++    }
++
++    // Cheap common subsequence → upper bound on SES length. Lets us shrink
++    // maxEditLength and apply Ukkonen's diagonal band without changing the path.
++    if (canIntern) {
++      const positions = new Array(nUnique);
++      for (let j = 0; j < oldLen; j++) {
++        const id = oldIds[j];
++        let arr = positions[id];
++        if (!arr) {
++          arr = positions[id] = [];
++          arr.cur = 0;
++        }
++        arr.push(j);
++      }
++      let last = -1, matches = 0;
++      for (let i = 0; i < newLen; i++) {
++        const arr = positions[newIds[i]];
++        if (!arr) {
++          continue;
++        }
++        let c = arr.cur;
++        while (c < arr.length && arr[c] <= last) {
++          c++;
++        }
++        if (c < arr.length) {
++          last = arr[c];
++          matches++;
++          c++;
++        }
++        arr.cur = c;
++      }
++      const dPrime = newLen + oldLen - 2 * matches;
++      if (dPrime === 0) {
++        return done([{value: this.join(newString), count: newString.length}]);
++      }
++      maxEditLength = Math.min(maxEditLength, dPrime);
++    }
++
++    // Myers V vector: V[k] = newPos on diagonal k = newPos - oldPos.
++    // Indexed as v[k + offset]. UNSET marks a pruned / never-visited diagonal.
++    const UNSET = -2;
++    const offset = maxEditLength + 1;
++    const v = new Int32Array(2 * maxEditLength + 3);
++    v.fill(UNSET);
++    v[offset] = newPos0;
++
++    // traces[d - 1] holds V at edit length d, compactly for k = -d,-d+2,...,d.
++    const traces = [];
++    const kEnd = newLen - oldLen;
++
++    function getV(row, d, k) {
++      if (k < -d || k > d || ((k + d) & 1)) {
++        return UNSET;
++      }
++      return row[(k + d) >> 1];
++    }
++
++    function reconstruct(dFinal, endNewPos, endOldPos) {
++      let newPos = endNewPos;
++      let oldPos = endOldPos;
++      const stack = [];
++
++      function pushEdit(added, removed) {
++        const last = stack[stack.length - 1];
++        if (last && last.added === added && last.removed === removed) {
++          stack[stack.length - 1] = {count: last.count + 1, added: added, removed: removed};
++        } else {
++          stack.push({count: 1, added: added, removed: removed});
++        }
++      }
++
++      for (let d = dFinal; d >= 1; d--) {
++        const k = newPos - oldPos;
++        let addNewPos, removeNewPos;
++        if (d === 1) {
++          addNewPos = (k - 1 === 0) ? newPos0 : UNSET;
++          removeNewPos = (k + 1 === 0) ? newPos0 : UNSET;
++        } else {
++          const prev = traces[d - 2];
++          addNewPos = getV(prev, d - 1, k - 1);
++          removeNewPos = getV(prev, d - 1, k + 1);
++        }
++
++        const oldPosForRemove = (removeNewPos !== UNSET ? removeNewPos : 0) - k;
++        const canAdd = addNewPos !== UNSET && addNewPos + 1 < newLen;
++        const canRemove = removeNewPos !== UNSET && 0 <= oldPosForRemove && oldPosForRemove < oldLen;
++
++        if (!canAdd || (canRemove && addNewPos < removeNewPos)) {
++          const commonCount = newPos - removeNewPos;
++          if (commonCount) {
++            stack.push({count: commonCount});
++          }
++          pushEdit(undefined, true);
++          newPos = removeNewPos;
++          oldPos = oldPosForRemove - 1;
++        } else {
++          const afterEdit = addNewPos + 1;
++          const commonCount = newPos - afterEdit;
++          if (commonCount) {
++            stack.push({count: commonCount});
++          }
++          pushEdit(true, undefined);
++          newPos = addNewPos;
++          oldPos = addNewPos - (k - 1);
++        }
++      }
++
++      if (newPos0 >= 0) {
++        stack.push({count: newPos0 + 1});
++      }
++
++      stack.reverse();
++      return stack;
++    }
++
+     // Main worker method. checks all permutations of a given edit length for acceptance.
+     function execEditLength() {
+-      for (let diagonalPath = -1 * editLength; diagonalPath <= editLength; diagonalPath += 2) {
+-        let basePath;
+-        let addPath = bestPath[diagonalPath - 1],
+-            removePath = bestPath[diagonalPath + 1],
+-            oldPos = (removePath ? removePath.newPos : 0) - diagonalPath;
+-        if (addPath) {
+-          // No one else is going to attempt to use this value, clear it
+-          bestPath[diagonalPath - 1] = undefined;
+-        }
++      const d = editLength;
++      const remaining = maxEditLength - d;
++      let kMin = kEnd - remaining;
++      let kMax = kEnd + remaining;
++      if (kMin < -d) {
++        kMin = -d;
++      }
++      if (kMax > d) {
++        kMax = d;
++      }
++      if ((kMin + d) & 1) {
++        kMin++;
++      }
+ 
+-        let canAdd = addPath && addPath.newPos + 1 < newLen,
+-            canRemove = removePath && 0 <= oldPos && oldPos < oldLen;
++      const row = new Int32Array(d + 1);
++      if (kMin !== -d || kMax !== d) {
++        row.fill(UNSET);
++      }
++      const nIds = newIds;
++      const oIds = oldIds;
++      const vv = v;
++      const nLen = newLen;
++      const interned = canIntern;
++      for (let diagonalPath = kMin; diagonalPath <= kMax; diagonalPath += 2) {
++        const kOff = diagonalPath + offset;
++        const addNewPos = vv[kOff - 1];
++        const removeNewPos = vv[kOff + 1];
++        const oldPosForRemove = (removeNewPos !== UNSET ? removeNewPos : 0) - diagonalPath;
++
++        const canAdd = addNewPos !== UNSET && addNewPos + 1 < nLen;
++        const canRemove = removeNewPos !== UNSET && 0 <= oldPosForRemove && oldPosForRemove < oldLen;
++
++        const rowIndex = (diagonalPath + d) >> 1;
+         if (!canAdd && !canRemove) {
+-          // If this path is a terminal then prune
+-          bestPath[diagonalPath] = undefined;
++          vv[kOff] = UNSET;
++          row[rowIndex] = UNSET;
+           continue;
+         }
+ 
+-        // Select the diagonal that we want to branch from. We select the prior
+-        // path whose position in the new string is the farthest from the origin
+-        // and does not pass the bounds of the diff graph
+-        if (!canAdd || (canRemove && addPath.newPos < removePath.newPos)) {
+-          basePath = clonePath(removePath);
+-          self.pushComponent(basePath.components, undefined, true);
++        let newPos;
++        if (!canAdd || (canRemove && addNewPos < removeNewPos)) {
++          newPos = removeNewPos;
+         } else {
+-          basePath = addPath; // No need to clone, we've pulled it from the list
+-          basePath.newPos++;
+-          self.pushComponent(basePath.components, true, undefined);
++          newPos = addNewPos + 1;
+         }
+ 
+-        oldPos = self.extractCommon(basePath, newString, oldString, diagonalPath);
+-
+-        // If we have hit the end of both strings, then we are done
+-        if (basePath.newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+-          return done(buildValues(self, basePath.components, newString, oldString, self.useLongestToken));
++        // Inlined snake (hot path).
++        if (interned) {
++          let oldPos = newPos - diagonalPath;
++          while (nIds[newPos + 1] === oIds[oldPos + 1]) {
++            newPos++;
++            oldPos++;
++          }
+         } else {
+-          // Otherwise track this path as a potential candidate and continue.
+-          bestPath[diagonalPath] = basePath;
++          newPos = snake(newPos, newPos - diagonalPath);
++        }
++
++        vv[kOff] = newPos;
++        row[rowIndex] = newPos;
++
++        // Only diagonal kEnd can reach the terminal vertex.
++        if (diagonalPath === kEnd && newPos + 1 >= nLen) {
++          return done(buildValues(self, reconstruct(d, newPos, newPos - diagonalPath), newString, oldString, self.useLongestToken));
+         }
+       }
+ 
++      traces.push(row);
+       editLength++;
+     }
+ 
+@@ -154,6 +365,12 @@ Diff.prototype = {
+         || (this.options.ignoreCase && left.toLowerCase() === right.toLowerCase());
+     }
+   },
++  internKey(token) {
++    if (this.options.ignoreCase && typeof token === 'string') {
++      return token.toLowerCase();
++    }
++    return token;
++  },
+   removeEmpty(array) {
+     let ret = [];
+     for (let i = 0; i < array.length; i++) {
+@@ -229,7 +446,3 @@ function buildValues(diff, components, newString, oldString, useLongestToken) {
+ 
+   return components;
+ }
+-
+-function clonePath(path) {
+-  return { newPos: path.newPos, components: path.components.slice(0) };
+-}
+diff --git a/src/diff/json.js b/src/diff/json.js
+index 6c06c9a..ef75d78 100644
+--- a/src/diff/json.js
++++ b/src/diff/json.js
+@@ -18,6 +18,10 @@ jsonDiff.castInput = function(value) {
+ jsonDiff.equals = function(left, right) {
+   return Diff.prototype.equals.call(jsonDiff, left.replace(/,([\r\n])/g, '$1'), right.replace(/,([\r\n])/g, '$1'));
+ };
++jsonDiff.internKey = function(token) {
++  const stripped = token.replace(/,([\r\n])/g, '$1');
++  return Diff.prototype.internKey.call(this, stripped);
++};
+ 
+ export function diffJson(oldObj, newObj, options) { return jsonDiff.diff(oldObj, newObj, options); }
+ 
+diff --git a/src/diff/line.js b/src/diff/line.js
+index f9b4f49..7c2e963 100644
+--- a/src/diff/line.js
++++ b/src/diff/line.js
+@@ -3,6 +3,24 @@ import {generateOptions} from '../util/params';
+ 
+ export const lineDiff = new Diff();
+ lineDiff.tokenize = function(value) {
++  // Fast path: Unix newlines, newline attached to the line. Produces the same
++  // tokens as the capturing-split + merge below.
++  if (!this.options.newlineIsToken && !this.options.ignoreWhitespace && value.indexOf('\r') === -1) {
++    const lines = value.split('\n');
++    const last = lines.length - 1;
++    if (last >= 0 && lines[last] === '') {
++      lines.pop();
++      for (let i = 0; i < lines.length; i++) {
++        lines[i] += '\n';
++      }
++    } else {
++      for (let i = 0; i < last; i++) {
++        lines[i] += '\n';
++      }
++    }
++    return lines;
++  }
++
+   let retLines = [],
+       linesAndNewlines = value.split(/(\n|\r\n)/);
+ 
+diff --git a/src/diff/word.js b/src/diff/word.js
+index 6d8741d..b70f6f3 100644
+--- a/src/diff/word.js
++++ b/src/diff/word.js
+@@ -24,6 +24,7 @@ const extendedWordChars = /^[a-zA-Z\u{C0}-\u{FF}\u{D8}-\u{F6}\u{F8}-\u{2C6}\u{2C
+ const reWhitespace = /\S/;
+ 
+ export const wordDiff = new Diff();
++const WS_KEY = {};
+ wordDiff.equals = function(left, right) {
+   if (this.options.ignoreCase) {
+     left = left.toLowerCase();
+@@ -31,19 +32,31 @@ wordDiff.equals = function(left, right) {
+   }
+   return left === right || (this.options.ignoreWhitespace && !reWhitespace.test(left) && !reWhitespace.test(right));
+ };
++wordDiff.internKey = function(token) {
++  if (this.options.ignoreCase) {
++    token = token.toLowerCase();
++  }
++  if (this.options.ignoreWhitespace && !reWhitespace.test(token)) {
++    return WS_KEY;
++  }
++  return token;
++};
+ wordDiff.tokenize = function(value) {
+   // All whitespace symbols except newline group into one token, each newline - in separate token
+   let tokens = value.split(/([^\S\r\n]+|[()[\]{}'"\r\n]|\b)/);
+ 
+   // Join the boundary splits that we do not consider to be boundaries. This is primarily the extended Latin character set.
+-  for (let i = 0; i < tokens.length - 1; i++) {
+-    // If we have an empty string in the next field and we have only word chars before and after, merge
+-    if (!tokens[i + 1] && tokens[i + 2]
+-          && extendedWordChars.test(tokens[i])
+-          && extendedWordChars.test(tokens[i + 2])) {
+-      tokens[i] += tokens[i + 2];
+-      tokens.splice(i + 1, 2);
+-      i--;
++  // ASCII text never needs this merge (`\b` only splits at ASCII word boundaries).
++  if (/[^\x00-\x7F]/.test(value)) {
++    for (let i = 0; i < tokens.length - 1; i++) {
++      // If we have an empty string in the next field and we have only word chars before and after, merge
++      if (!tokens[i + 1] && tokens[i + 2]
++            && extendedWordChars.test(tokens[i])
++            && extendedWordChars.test(tokens[i + 2])) {
++        tokens[i] += tokens[i + 2];
++        tokens.splice(i + 1, 2);
++        i--;
++      }
+     }
+   }
+ 

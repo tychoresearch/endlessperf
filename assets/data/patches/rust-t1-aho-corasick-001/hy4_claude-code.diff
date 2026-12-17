@@ -1,0 +1,238 @@
+diff --git a/src/dfa.rs b/src/dfa.rs
+index f0370a6..fd7cf27 100644
+--- a/src/dfa.rs
++++ b/src/dfa.rs
+@@ -505,15 +505,44 @@ impl Builder {
+             // The special state IDs are set later.
+             special: Special::zero(),
+         };
++        // Fill in the transition table. Historically the finish routines
++        // walked the NFA's failure chain for every state and every equivalence
++        // class; with leftmost semantics those chains frequently bottom out in
++        // the DEAD state, whose sparse 256-transition representation makes that
++        // walk very expensive. Instead resolve every unanchored transition in a
++        // single O(states * stride) pass using the failure-link recurrence,
++        // which avoids failure-chain walks entirely.
+         match self.start_kind {
+-            StartKind::Both => {
+-                self.finish_build_both_starts(nnfa, &mut dfa);
+-            }
+             StartKind::Unanchored => {
++                // The unanchored DFA has a 1:1 state layout with the NFA, so
++                // the resolved transitions go straight into the (already
++                // DEAD-initialized) transition table, premultiplied into DFA
++                // state IDs. This avoids a separate resolution table and the
++                // extra copy pass that would otherwise be needed.
++                full_transitions(
++                    nnfa,
++                    &dfa.byte_classes,
++                    dfa.stride2,
++                    &mut dfa.trans,
++                );
+                 self.finish_build_one_start(Anchored::No, nnfa, &mut dfa);
+             }
++            StartKind::Both => {
++                // Both-starts interleaves anchored states and needs raw NFA
++                // IDs for its final remapping pass, so resolve into a separate
++                // raw-ID table.
++                let mut full = vec![
++                    noncontiguous::NFA::DEAD;
++                    nnfa.states().len() * dfa.byte_classes.stride()
++                ];
++                full_transitions(nnfa, &dfa.byte_classes, 0, &mut full);
++                self.finish_build_both_starts(nnfa, &mut dfa, &full);
++            }
+             StartKind::Anchored => {
+-                self.finish_build_one_start(Anchored::Yes, nnfa, &mut dfa)
++                // Anchored searches never follow failure transitions, so no
++                // precomputed resolution is needed; finish_build_one_start
++                // fills the table directly from explicit transitions.
++                self.finish_build_one_start(Anchored::Yes, nnfa, &mut dfa);
+             }
+         }
+         debug!(
+@@ -558,26 +587,25 @@ impl Builder {
+             if state.is_match() {
+                 dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
+             }
+-            sparse_iter(
+-                nnfa,
+-                oldsid,
+-                &dfa.byte_classes,
+-                |byte, class, mut oldnextsid| {
+-                    if oldnextsid == noncontiguous::NFA::FAIL {
+-                        if anchored.is_anchored() {
++            if anchored.is_anchored() {
++                // For anchored searches, a missing transition simply goes to
++                // the DEAD state (failure transitions are never followed), so
++                // fill directly from the explicit transitions. For unanchored
++                // searches the transition table has already been fully
++                // resolved (and premultiplied) by `full_transitions`.
++                sparse_iter(
++                    nnfa,
++                    oldsid,
++                    &dfa.byte_classes,
++                    |_byte, class, mut oldnextsid| {
++                        if oldnextsid == noncontiguous::NFA::FAIL {
+                             oldnextsid = noncontiguous::NFA::DEAD;
+-                        } else {
+-                            oldnextsid = nnfa.next_state(
+-                                Anchored::No,
+-                                state.fail(),
+-                                byte,
+-                            );
+                         }
+-                    }
+-                    dfa.trans[newsid.as_usize() + usize::from(class)] =
+-                        old2new(oldnextsid);
+-                },
+-            );
++                        dfa.trans[newsid.as_usize() + usize::from(class)] =
++                            old2new(oldnextsid);
++                    },
++                );
++            }
+         }
+         // Now that we've remapped all the IDs in our states, all that's left
+         // is remapping the special state IDs.
+@@ -606,6 +634,7 @@ impl Builder {
+         &self,
+         nnfa: &noncontiguous::NFA,
+         dfa: &mut DFA,
++        full: &[StateID],
+     ) {
+         let stride2 = dfa.stride2;
+         let stride = 1 << stride2;
+@@ -667,11 +696,14 @@ impl Builder {
+                     nnfa,
+                     oldsid,
+                     &dfa.byte_classes,
+-                    |byte, class, oldnextsid| {
++                    |_byte, class, oldnextsid| {
+                         let class = usize::from(class);
+                         if oldnextsid == noncontiguous::NFA::FAIL {
+-                            dfa.trans[unewsid.as_usize() + class] = nnfa
+-                                .next_state(Anchored::No, state.fail(), byte);
++                            // `full` already holds the fully resolved
++                            // unanchored transition for this state and class,
++                            // so there's no need to walk failure transitions.
++                            dfa.trans[unewsid.as_usize() + class] =
++                                full[oldsid.as_usize() * stride + class];
+                         } else {
+                             dfa.trans[unewsid.as_usize() + class] = oldnextsid;
+                             dfa.trans[anewsid.as_usize() + class] = oldnextsid;
+@@ -768,6 +800,94 @@ impl Builder {
+     }
+ }
+ 
++/// Resolve the complete, unanchored transition function of every state in the
++/// given NFA into `out`, with failure transitions already resolved.
++///
++/// `out` must have `nnfa.states().len() * classes.stride()` entries, all
++/// initialized to the DEAD state. Entry `s * stride + c` becomes the state
++/// reached from NFA state `s` on any byte belonging to equivalence class `c`,
++/// i.e., exactly what `next_state(Anchored::No, s, b)` returns for a byte `b`
++/// in that class. Entries for classes at or beyond `classes.alphabet_len()`
++/// always remain the DEAD state.
++///
++/// Each resolved target is premultiplied by `shift` (i.e., stored as
++/// `target << shift`). Passing `shift == stride2` writes ready-to-use DFA state
++/// IDs; passing `0` writes raw NFA state IDs for callers that remap them later.
++///
++/// This is computed in a single O(states * stride) pass using the standard
++/// Aho-Corasick recurrence: when a state `s` has no explicit transition on a
++/// class, its transition is the same as its failure state's transition on that
++/// class. The failure links form a forest rooted at the DEAD state, so we
++/// resolve each state's row only after its failure state's row is complete by
++/// walking up the failure chain and processing it from the root down. This
++/// avoids independently re-walking the failure chain for every state and
++/// class, which is especially costly for leftmost semantics where failure
++/// chains frequently terminate in the (sparse, 256-transition) DEAD state.
++fn full_transitions(
++    nnfa: &noncontiguous::NFA,
++    classes: &ByteClasses,
++    shift: usize,
++    out: &mut [StateID],
++) {
++    let stride = classes.stride();
++    let states = nnfa.states();
++    let premultiply = |sid: StateID| {
++        StateID::new_unchecked(sid.as_usize() << shift)
++    };
++    // `done[s]` records that state `s`'s row has been fully resolved.
++    let mut done = vec![false; states.len()];
++    // Scratch space for one failure chain, reused across all states.
++    let mut chain: Vec<usize> = Vec::new();
++
++    for start in 0..states.len() {
++        if done[start] {
++            continue;
++        }
++        chain.clear();
++        // Climb the failure links until we reach either an already-resolved
++        // state or the root (a state that is its own failure state, i.e. DEAD).
++        let mut cur = start;
++        while !done[cur] {
++            chain.push(cur);
++            let fail = states[cur].fail().as_usize();
++            if fail == cur {
++                break;
++            }
++            cur = fail;
++        }
++        // Mark the whole chain scheduled up front. Failure links always point
++        // to an ancestor in this chain (or an already-resolved state), so this
++        // both prevents revisiting states and makes any cycle harmless.
++        for &sid in chain.iter() {
++            done[sid] = true;
++        }
++        // Resolve from the root of the chain down to `start`, so that each
++        // state inherits an already-complete failure row.
++        for &sid in chain.iter().rev() {
++            let dst = sid * stride;
++            let fail = states[sid].fail().as_usize();
++            // Inherit the failure state's resolved row. A state that is its
++            // own failure state (the DEAD sentinel) is fully self-looping and
++            // is already correct from the buffer's initialization.
++            if fail != sid {
++                let src = fail * stride;
++                out.copy_within(src..src + stride, dst);
++            }
++            // Override with this state's explicit transitions. A transition
++            // that points at the FAIL sentinel is deliberately left as the
++            // inherited value, which is exactly how `next_state` treats a
++            // missing transition. All bytes in an equivalence class share the
++            // same transition target, so writing per transition is safe.
++            for t in nnfa.iter_trans(StateID::new_unchecked(sid)) {
++                if t.next() != noncontiguous::NFA::FAIL {
++                    let class = usize::from(classes.get(t.byte()));
++                    out[dst + class] = premultiply(t.next());
++                }
++            }
++        }
++    }
++}
++
+ /// Iterate over all possible equivalence class transitions in this state.
+ /// The closure is called for all transitions with a distinct equivalence
+ /// class, even those not explicitly represented in this sparse state. For
+diff --git a/src/nfa/noncontiguous.rs b/src/nfa/noncontiguous.rs
+index af32617..9a537d0 100644
+--- a/src/nfa/noncontiguous.rs
++++ b/src/nfa/noncontiguous.rs
+@@ -337,6 +337,15 @@ impl NFA {
+     /// transition exists, then the FAIL state ID is returned.
+     #[inline(always)]
+     fn follow_transition(&self, sid: StateID, byte: u8) -> StateID {
++        // The DEAD state is a sink: all 256 of its sparse transitions loop
++        // back to itself. Without this check, every lookup on it linearly scans
++        // that sparse list. Failure walks under leftmost semantics reach DEAD
++        // often (both while filling failure transitions and at search time),
++        // so short-circuiting the scan is a significant win and returns exactly
++        // the same state that the full scan would find.
++        if sid == NFA::DEAD {
++            return NFA::DEAD;
++        }
+         let s = &self.states[sid];
+         // This is a special case that targets starting states and states
+         // near a start state. Namely, after the initial trie is constructed,

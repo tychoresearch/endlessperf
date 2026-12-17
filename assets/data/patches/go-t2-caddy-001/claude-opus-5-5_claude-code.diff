@@ -1,0 +1,586 @@
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..79eb0c2 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -18,8 +18,12 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/textproto"
++	"net/url"
+ 	"path"
++	"strconv"
+ 	"strings"
++	"unicode/utf8"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+@@ -28,6 +32,11 @@ import (
+ // ... TODO: Should we just use templates? :-/ yeesh...
+ 
+ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
++	if lm, ok := repl.(caddy.LookupMapper); ok {
++		lm.MapLookup(newHTTPVarsLookup(req, w))
++		return
++	}
++
+ 	httpVars := func() map[string]string {
+ 		m := make(map[string]string)
+ 		if req != nil {
+@@ -98,3 +107,300 @@ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.Respon
+ 
+ 	repl.Map(httpVars)
+ }
++
++// newHTTPVarsLookup returns a lookup function that resolves the
++// same variables as the map built in addHTTPVarsToReplacer, but
++// computes only the value of the requested key, on demand.
++func newHTTPVarsLookup(req *http.Request, w http.ResponseWriter) caddy.ReplacementLookupFunc {
++	return func(key string) (string, bool) {
++		if !strings.HasPrefix(key, "http.") {
++			return "", false
++		}
++		if req != nil && strings.HasPrefix(key, "http.request.") {
++			name := key[len("http.request."):]
++			switch name {
++			case "host":
++				host, _, err := net.SplitHostPort(req.Host)
++				if err != nil {
++					return req.Host, true // OK; there probably was no port
++				}
++				return host, true
++			case "hostport":
++				return req.Host, true // may include both host and port
++			case "method":
++				return req.Method, true
++			case "port":
++				// if there is no port, there will be an error; in
++				// that case, port is the empty string anyway
++				_, port, _ := net.SplitHostPort(req.Host)
++				return port, true
++			case "scheme":
++				if req.TLS != nil {
++					return "https", true
++				}
++				return "http", true
++			case "uri":
++				return req.URL.RequestURI(), true
++			case "uri.path":
++				return req.URL.Path, true
++			case "uri.path.file":
++				_, file := path.Split(req.URL.Path)
++				return file, true
++			case "uri.path.dir":
++				dir, _ := path.Split(req.URL.Path)
++				return dir, true
++			case "uri.query":
++				return req.URL.RawQuery, true
++			}
++
++			switch {
++			case strings.HasPrefix(name, "uri.query."):
++				if val, ok := lookupQuery(req.URL.RawQuery, name[len("uri.query."):]); ok {
++					return val, true
++				}
++			case strings.HasPrefix(name, "header."):
++				if val, ok := lookupHeader(req.Header, name[len("header."):]); ok {
++					return val, true
++				}
++			case strings.HasPrefix(name, "cookie."):
++				if val, ok := lookupCookie(req.Header, name[len("cookie."):]); ok {
++					return val, true
++				}
++			case strings.HasPrefix(name, "host.labels."):
++				if idx, ok := parseIndex(name[len("host.labels."):]); ok {
++					n := strings.Count(req.Host, ".") + 1
++					if idx < n {
++						return nthPart(req.Host, ".", n-idx-1), true
++					}
++				}
++			case strings.HasPrefix(name, "uri.path."):
++				if idx, ok := parseIndex(name[len("uri.path."):]); ok {
++					if idx < strings.Count(req.URL.Path, "/")+1 {
++						return nthPart(req.URL.Path, "/", idx), true
++					}
++				}
++			}
++		}
++
++		if w != nil && strings.HasPrefix(key, "http.response.header.") {
++			return lookupHeader(w.Header(), key[len("http.response.header."):])
++		}
++
++		return "", false
++	}
++}
++
++// lookupHeader returns the comma-joined values of the header
++// field whose lower-cased name equals name.
++func lookupHeader(hdr http.Header, name string) (string, bool) {
++	// fast path: header fields are usually in canonical form
++	var buf [64]byte
++	canonical, ok := canonicalHeaderKey(name, buf[:0])
++	if ok {
++		if vals, ok := hdr[string(canonical)]; ok {
++			return strings.Join(vals, ","), true
++		}
++	}
++	for field, vals := range hdr {
++		if (!ok || field != string(canonical)) && lowerEquals(field, name) {
++			return strings.Join(vals, ","), true
++		}
++	}
++	return "", false
++}
++
++// canonicalHeaderKey appends to buf the result of
++// textproto.CanonicalMIMEHeaderKey(name), if name is all
++// lower-case and the lower-cased canonical form is name
++// again; otherwise it reports false.
++func canonicalHeaderKey(name string, buf []byte) ([]byte, bool) {
++	upper := true
++	for i := 0; i < len(name); i++ {
++		c := name[i]
++		if !validHeaderFieldByte(c) {
++			// CanonicalMIMEHeaderKey returns such names unchanged
++			for j := 0; j < len(name); j++ {
++				if c := name[j]; c >= utf8.RuneSelf || ('A' <= c && c <= 'Z') {
++					return nil, false
++				}
++			}
++			return append(buf, name...), true
++		}
++		if 'A' <= c && c <= 'Z' {
++			return nil, false
++		}
++		if upper && 'a' <= c && c <= 'z' {
++			c -= 'a' - 'A'
++		}
++		buf = append(buf, c)
++		upper = c == '-'
++	}
++	return buf, true
++}
++
++// validHeaderFieldByte reports whether b is a valid byte in a header
++// field name, as defined by package net/textproto.
++func validHeaderFieldByte(b byte) bool {
++	return int(b) < len(isTokenTable) && isTokenTable[b]
++}
++
++var isTokenTable = func() (t [127]bool) {
++	for c := '0'; c <= '9'; c++ {
++		t[c] = true
++	}
++	for c := 'a'; c <= 'z'; c++ {
++		t[c] = true
++		t[c-'a'+'A'] = true
++	}
++	for _, c := range "!#$%&'*+-.^_`|~" {
++		t[c] = true
++	}
++	return
++}()
++
++// lookupQuery returns the comma-joined values of the given
++// parameter as parsed by url.ParseQuery from rawQuery.
++func lookupQuery(rawQuery, param string) (string, bool) {
++	var first string
++	var more []string
++	found := false
++	for rawQuery != "" {
++		key := rawQuery
++		if i := strings.IndexAny(key, "&;"); i >= 0 {
++			key, rawQuery = key[:i], key[i+1:]
++		} else {
++			rawQuery = ""
++		}
++		if key == "" {
++			continue
++		}
++		value := ""
++		if i := strings.IndexByte(key, '='); i >= 0 {
++			key, value = key[:i], key[i+1:]
++		}
++		key, err := url.QueryUnescape(key)
++		if err != nil || key != param {
++			continue
++		}
++		value, err = url.QueryUnescape(value)
++		if err != nil {
++			continue
++		}
++		if !found {
++			first, found = value, true
++		} else {
++			if more == nil {
++				more = []string{first}
++			}
++			more = append(more, value)
++		}
++	}
++	if more != nil {
++		return strings.Join(more, ","), true
++	}
++	return first, found
++}
++
++// lookupCookie returns the value of the last cookie with the given
++// name in the Cookie header, as parsed by (*http.Request).Cookies.
++func lookupCookie(hdr http.Header, name string) (string, bool) {
++	if name == "" {
++		return "", false
++	}
++	for i := 0; i < len(name); i++ {
++		if !validHeaderFieldByte(name[i]) {
++			return "", false // invalid cookie name
++		}
++	}
++	var val string
++	found := false
++	for _, line := range hdr["Cookie"] {
++		line = textproto.TrimString(line)
++		var part string
++		for len(line) > 0 {
++			if i := strings.IndexByte(line, ';'); i > 0 {
++				part, line = line[:i], line[i+1:]
++			} else {
++				part, line = line, ""
++			}
++			part = textproto.TrimString(part)
++			if len(part) == 0 {
++				continue
++			}
++			n, v := part, ""
++			if j := strings.IndexByte(part, '='); j >= 0 {
++				n, v = n[:j], n[j+1:]
++			}
++			if n != name {
++				continue
++			}
++			if v, ok := parseCookieValue(v); ok {
++				val, found = v, true
++			}
++		}
++	}
++	return val, found
++}
++
++// parseCookieValue is like the unexported function of
++// the same name in net/http, allowing double quotes.
++func parseCookieValue(raw string) (string, bool) {
++	// Strip the quotes, if present.
++	if len(raw) > 1 && raw[0] == '"' && raw[len(raw)-1] == '"' {
++		raw = raw[1 : len(raw)-1]
++	}
++	for i := 0; i < len(raw); i++ {
++		if b := raw[i]; b < 0x20 || b >= 0x7f || b == '"' || b == ';' || b == '\\' {
++			return "", false
++		}
++	}
++	return raw, true
++}
++
++// lowerEquals reports whether strings.ToLower(s) == lower,
++// without allocating when s is ASCII.
++func lowerEquals(s, lower string) bool {
++	if len(s) != len(lower) {
++		for i := 0; i < len(s); i++ {
++			if s[i] >= utf8.RuneSelf {
++				return strings.ToLower(s) == lower
++			}
++		}
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c >= utf8.RuneSelf {
++			return strings.ToLower(s) == lower
++		}
++		if 'A' <= c && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		if c != lower[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// parseIndex parses s as a non-negative integer that
++// must be in the form produced by strconv.Itoa.
++func parseIndex(s string) (int, bool) {
++	idx, err := strconv.Atoi(s)
++	if err != nil || idx < 0 || strconv.Itoa(idx) != s {
++		return 0, false
++	}
++	return idx, true
++}
++
++// nthPart returns the n-th (0-based) element of strings.Split(s, sep);
++// n must be less than the number of elements.
++func nthPart(s, sep string, n int) string {
++	for ; n > 0; n-- {
++		s = s[strings.Index(s, sep)+len(sep):]
++	}
++	if i := strings.Index(s, sep); i >= 0 {
++		return s[:i]
++	}
++	return s
++}
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..56ade5f 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,7 +15,7 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -73,7 +73,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 
+ 	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		io.WriteString(w, repl.ReplaceAll(s.Body, ""))
+ 	}
+ 
+ 	return nil
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..d56bd68 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -31,30 +31,59 @@ type Replacer interface {
+ 
+ // NewReplacer returns a new Replacer.
+ func NewReplacer() Replacer {
+-	rep := &replacer{
+-		static: make(map[string]string),
+-	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
+-		func() map[string]string { return rep.static },
+-	}
++	rep := new(replacer)
++	rep.providerBuf[0] = replacementProvider{lookup: defaultLookup}
++	rep.providerBuf[1] = replacementProvider{static: true}
++	rep.providers = rep.providerBuf[:2]
+ 	return rep
+ }
+ 
++// ReplacementLookupFunc returns the value of the given
++// variable and whether the variable is known. It is
++// evaluated only at replace-time, once per placeholder.
++type ReplacementLookupFunc func(key string) (string, bool)
++
++// LookupMapper is implemented by Replacers that can
++// resolve variables on demand, one key at a time,
++// which is cheaper than building a whole map of
++// replacements with Map.
++type LookupMapper interface {
++	MapLookup(ReplacementLookupFunc)
++}
++
++// replacementProvider is a source of replacement values;
++// exactly one of its fields is set.
++type replacementProvider struct {
++	mapFunc ReplacementsFunc
++	lookup  ReplacementLookupFunc
++	static  bool
++}
++
+ type replacer struct {
+-	providers []ReplacementsFunc
+-	static    map[string]string
++	providers   []replacementProvider
++	providerBuf [3]replacementProvider
++	static      map[string]string // created on first Set
+ }
+ 
+ // Map augments the map of replacements with those returned
+ // by the given replacements function. The function is only
+ // executed at replace-time.
+ func (r *replacer) Map(replacements func() map[string]string) {
+-	r.providers = append(r.providers, replacements)
++	r.providers = append(r.providers, replacementProvider{mapFunc: replacements})
++}
++
++// MapLookup augments the replacements with those resolved
++// by the given lookup function. The function is only
++// executed at replace-time.
++func (r *replacer) MapLookup(lookup ReplacementLookupFunc) {
++	r.providers = append(r.providers, replacementProvider{lookup: lookup})
+ }
+ 
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
++	if r.static == nil {
++		r.static = make(map[string]string)
++	}
+ 	r.static[variable] = value
+ }
+ 
+@@ -68,18 +97,94 @@ func (r *replacer) Delete(variable string) {
+ // Values that are empty string will be substituted with the
+ // empty parameter.
+ func (r *replacer) ReplaceAll(input, empty string) string {
+-	if !strings.Contains(input, phOpen) {
++	i := strings.IndexByte(input, phOpen)
++	if i < 0 {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
++
++	// maps from Map providers are computed at most
++	// once per call, and only if needed
++	var maps []map[string]string
++
++	// first find all the replacements, so that the
++	// output can be allocated at once
++	var replBuf [16]replacement
++	repls := replBuf[:0]
++	size := len(input)
++	for i >= 0 {
++		j := strings.IndexByte(input[i+1:], phClose)
++		if j < 0 {
++			break
++		}
++		j += i + 1
++		// the placeholder starts at the last opening
++		// brace before the closing brace
++		if k := strings.LastIndexByte(input[i+1:j], phOpen); k >= 0 {
++			i += 1 + k
++		}
++
++		if val, ok := r.lookup(input[i+1:j], &maps); ok {
+ 			if val == "" {
+ 				val = empty
+ 			}
+-			input = strings.ReplaceAll(input, phOpen+key+phClose, val)
++			repls = append(repls, replacement{start: i, end: j + 1, val: val})
++			size += len(val) - (j + 1 - i)
++		}
++
++		next := strings.IndexByte(input[j+1:], phOpen)
++		if next < 0 {
++			break
+ 		}
++		i = j + 1 + next
+ 	}
+-	return input
++
++	if len(repls) == 0 {
++		return input
++	}
++
++	var sb strings.Builder
++	sb.Grow(size)
++	last := 0
++	for _, rp := range repls {
++		sb.WriteString(input[last:rp.start])
++		sb.WriteString(rp.val)
++		last = rp.end
++	}
++	sb.WriteString(input[last:])
++	return sb.String()
++}
++
++// replacement is a placeholder at input[start:end] to replace with val.
++type replacement struct {
++	start, end int
++	val        string
++}
++
++// lookup finds the value of key from the first provider that knows it.
++func (r *replacer) lookup(key string, maps *[]map[string]string) (string, bool) {
++	mapIdx := 0
++	for _, p := range r.providers {
++		switch {
++		case p.lookup != nil:
++			if val, ok := p.lookup(key); ok {
++				return val, true
++			}
++		case p.static:
++			if val, ok := r.static[key]; ok {
++				return val, true
++			}
++		case p.mapFunc != nil:
++			if mapIdx == len(*maps) {
++				*maps = append(*maps, p.mapFunc())
++			}
++			val, ok := (*maps)[mapIdx][key]
++			mapIdx++
++			if ok {
++				return val, true
++			}
++		}
++	}
++	return "", false
+ }
+ 
+ // ReplacementsFunc is a function that returns replacements,
+@@ -88,31 +193,39 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ // the most current values are mapped.
+ type ReplacementsFunc func() map[string]string
+ 
+-var defaultReplacements = func() map[string]string {
+-	m := map[string]string{
+-		"system.hostname": func() string {
+-			// OK if there is an error; just return empty string
+-			name, _ := os.Hostname()
+-			return name
+-		}(),
+-		"system.slash": string(filepath.Separator),
+-		"system.os":    runtime.GOOS,
+-		"system.arch":  runtime.GOARCH,
++// defaultLookup resolves the global (system and environment) variables.
++func defaultLookup(key string) (string, bool) {
++	switch key {
++	case "system.hostname":
++		// OK if there is an error; just return empty string
++		name, _ := os.Hostname()
++		return name, true
++	case "system.slash":
++		return string(filepath.Separator), true
++	case "system.os":
++		return runtime.GOOS, true
++	case "system.arch":
++		return runtime.GOARCH, true
+ 	}
+-
+-	// add environment variables
+-	for _, keyval := range os.Environ() {
+-		parts := strings.SplitN(keyval, "=", 2)
+-		if len(parts) != 2 {
+-			continue
++	if strings.HasPrefix(key, "env.") {
++		name := key[len("env."):]
++		var val string
++		var found bool
++		for _, keyval := range os.Environ() {
++			eq := strings.IndexByte(keyval, '=')
++			if eq < 0 {
++				continue
++			}
++			if strings.ToLower(keyval[:eq]) == name {
++				val, found = keyval[eq+1:], true
++			}
+ 		}
+-		m["env."+strings.ToLower(parts[0])] = parts[1]
++		return val, found
+ 	}
+-
+-	return m
++	return "", false
+ }
+ 
+ // ReplacerCtxKey is the context key for a replacer.
+ const ReplacerCtxKey CtxKey = "replacer"
+ 
+-const phOpen, phClose = "{", "}"
++const phOpen, phClose = '{', '}'

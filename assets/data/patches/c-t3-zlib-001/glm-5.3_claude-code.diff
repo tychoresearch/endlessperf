@@ -1,0 +1,175 @@
+diff --git a/adler32.c b/adler32.c
+index 04b81d2..7201667 100644
+--- a/adler32.c
++++ b/adler32.c
+@@ -57,6 +57,158 @@
+ #  define MOD63(a) a %= BASE
+ #endif
+ 
++#ifdef __AVX2__
++#include <immintrin.h>
++/* =========================================================================
++ * Vectorized Adler-32 for AVX2 machines.
++ *
++ * The scalar algorithm does s1 += b and s2 += s1 for each byte.  For a block
++ * of n bytes (n a multiple of 32) that starts with sums (s1, s2), that
++ * recurrence works out to
++ *
++ *     s1' = s1 + sum(b[i])
++ *     s2' = s2 + n*s1 + sum((n - i) * b[i])       (i = 0..n-1)
++ *
++ * so both sums can be accumulated with deferred modulo.  The block is
++ * processed 32 bytes at a time: the plain byte sum comes almost for free from
++ * vpsadbw (four 64-bit lanes), and the weighted sum splits into a dot product
++ * of each 32-byte group with the weights 32..1 (vpmaddubsw + vpmaddwd) plus
++ * the cross term 32 * (sum of the running byte total before each group),
++ * which is one more 64-bit add per group.  All accumulators are 64-bit (or
++ * 32-bit lanes that cannot reach 2^31), so the moduli are deferred to the end
++ * of each 1 MiB block, where they cost a handful of cycles.
++ */
++
++/* 32-byte groups per deferred-modulo block: 32768 * 32 = 1 MiB.  With this
++   size the worst-case contents of every accumulator stay far below 2^63:
++   each 64-bit sad lane <= 2040*32768, the cross-term accumulator <= 2^43, the
++   weighted-sum lanes <= 2^30, and the folded s2 expression <= 2^48. */
++#define ADLER_VEC_GROUPS 32768
++#define ADLER_VEC_BYTES  ((z_size_t)ADLER_VEC_GROUPS << 5)
++
++/* horizontal sum of the four 64-bit lanes of v */
++local unsigned long adler_lsum64(const __m256i v) {
++    __m128i s = _mm_add_epi64(_mm256_castsi256_si128(v),
++                              _mm256_extracti128_si256(v, 1));
++    s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
++    return (unsigned long)_mm_cvtsi128_si64(s);
++}
++
++/* horizontal sum of the eight 32-bit lanes of v */
++local unsigned long adler_lsum32(const __m256i v) {
++    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
++                              _mm256_extracti128_si256(v, 1));
++    s = _mm_hadd_epi32(s, s);
++    s = _mm_hadd_epi32(s, s);
++    return (unsigned long)(unsigned)_mm_cvtsi128_si32(s);
++}
++
++/* Adler-32 of buf[0..len-1] given the split initial sums; len >= 32.
++   Returns the combined new checksum.
++
++   The input is processed as three interleaved streams, one 32-byte group
++   round-robin from each, starting at buf, buf+seg and buf+2*seg
++   (seg = region/3).  A single sequential stream keeps the L2 streamer's
++   prefetch window alone and so runs far below the DRAM read rate; three
++   advancing cursors give it three streams to track, which sustains close to
++   the maximum read bandwidth of one P-core.  The three partial sums are
++   combined with one fold at the end of each region. */
++local uLong adler32_vec(unsigned long adler, unsigned long sum2,
++                        const Bytef *buf, z_size_t len) {
++    const __m256i zeroes = _mm256_setzero_si256();
++    /* weights 32..1 for a 32-byte group (data bytes are unsigned, the
++       weights signed, and 255*(32+31) cannot saturate vpmaddubsw) */
++    const __m256i wt = _mm256_setr_epi8(
++        32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
++        16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
++    const __m256i ones = _mm256_set1_epi16(1);
++    unsigned long s1 = adler;
++
++    /* process deferred-modulo regions of up to 1 MiB */
++    while (len >= 96) {
++        z_size_t region = len < ADLER_VEC_BYTES ? len : ADLER_VEC_BYTES;
++        const Bytef *p0, *p1, *p2;
++        z_size_t seg, groups, r;
++        __m256i s1a = zeroes, pa = zeroes, wa = zeroes;
++        __m256i s1b = zeroes, pb = zeroes, wb = zeroes;
++        __m256i s1c = zeroes, pc = zeroes, wc = zeroes;
++        unsigned long Ta, Tb, Tc, Ra, Rb, Rc, Wa, Wb, Wc, C;
++
++        region -= region % 96;      /* multiple of 3 * 32 */
++        seg = region / 3;
++        p0 = buf;  p1 = buf + seg;  p2 = buf + 2 * seg;
++        groups = seg >> 5;
++
++        /* 96 bytes per iteration: one 32-byte group from each stream.
++           Software prefetch ~1 KiB ahead of each cursor keeps the L2 streamer
++           from draining during DRAM-latency spikes. */
++        for (r = 0; r < groups; r++) {
++            const __m256i a = _mm256_loadu_si256((const __m256i *)p0);
++            const __m256i b = _mm256_loadu_si256((const __m256i *)p1);
++            const __m256i c = _mm256_loadu_si256((const __m256i *)p2);
++            __builtin_prefetch(p0 + 32 * 24, 0, 0);
++            __builtin_prefetch(p1 + 32 * 24, 0, 0);
++            __builtin_prefetch(p2 + 32 * 24, 0, 0);
++            pa = _mm256_add_epi64(pa, s1a);
++            s1a = _mm256_add_epi64(s1a, _mm256_sad_epu8(a, zeroes));
++            wa = _mm256_add_epi32(wa, _mm256_madd_epi16(
++                        _mm256_maddubs_epi16(a, wt), ones));
++            pb = _mm256_add_epi64(pb, s1b);
++            s1b = _mm256_add_epi64(s1b, _mm256_sad_epu8(b, zeroes));
++            wb = _mm256_add_epi32(wb, _mm256_madd_epi16(
++                        _mm256_maddubs_epi16(b, wt), ones));
++            pc = _mm256_add_epi64(pc, s1c);
++            s1c = _mm256_add_epi64(s1c, _mm256_sad_epu8(c, zeroes));
++            wc = _mm256_add_epi32(wc, _mm256_madd_epi16(
++                        _mm256_maddubs_epi16(c, wt), ones));
++            p0 += 32;  p1 += 32;  p2 += 32;
++        }
++
++        /* fold: with the streams in address-block order a, b, c, the sum of
++           the running byte total over all groups is
++           C = Ra + Rb + Rc + m*(2*Ta + Tb)  (m = groups per stream),
++           Ta..Tc being the byte sums of each stream. */
++        Ta = adler_lsum64(s1a);  Rb = adler_lsum64(pb);  Wb = adler_lsum32(wb);
++        Tb = adler_lsum64(s1b);  Rc = adler_lsum64(pc);  Wc = adler_lsum32(wc);
++        Tc = adler_lsum64(s1c);
++        Ra = adler_lsum64(pa);   Wa = adler_lsum32(wa);
++        C = (Ra + Rb + Rc) + groups * (2UL * Ta + Tb);
++        sum2 = (sum2 + region * s1 + 32UL * C + Wa + Wb + Wc) % BASE;
++        s1 = (s1 + Ta + Tb + Tc) % BASE;
++        buf += region;
++        len -= region;
++    }
++
++    /* remaining groups (len < 96): single stream, one deferred modulo */
++    if (len >= 32) {
++        z_size_t n0 = len & ~(z_size_t)31;
++        __m256i vs1 = zeroes, vp = zeroes, vw = zeroes;
++        while (len >= 32) {
++            const __m256i v = _mm256_loadu_si256((const __m256i *)buf);
++            vp = _mm256_add_epi64(vp, vs1);
++            vs1 = _mm256_add_epi64(vs1, _mm256_sad_epu8(v, zeroes));
++            vw = _mm256_add_epi32(vw, _mm256_madd_epi16(
++                        _mm256_maddubs_epi16(v, wt), ones));
++            buf += 32;
++            len -= 32;
++        }
++        sum2 = (sum2 + n0 * s1 + 32UL * adler_lsum64(vp) +
++                adler_lsum32(vw)) % BASE;
++        s1 = (s1 + adler_lsum64(vs1)) % BASE;
++    }
++
++    /* remaining 0..31 bytes */
++    while (len--) {
++        s1 += *buf++;
++        sum2 += s1;
++    }
++    s1 %= BASE;
++    sum2 %= BASE;
++    return s1 | (sum2 << 16);
++}
++
++#endif /* __AVX2__ */
++
+ /* ========================================================================= */
+ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     unsigned long sum2;
+@@ -81,6 +233,11 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
+     if (buf == Z_NULL)
+         return 1L;
+ 
++#ifdef __AVX2__
++    if (len >= 32)
++        return adler32_vec(adler, sum2, buf, len);
++#endif
++
+     /* in case short lengths are provided, keep it somewhat fast */
+     if (len < 16) {
+         while (len--) {

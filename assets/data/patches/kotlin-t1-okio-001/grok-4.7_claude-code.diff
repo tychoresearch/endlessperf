@@ -1,0 +1,638 @@
+diff --git a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+index ccb92bb..ad5389e 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+@@ -1401,12 +1401,31 @@ internal inline fun Buffer.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    if (this[offset + i] != bytes[bytesOffset + i]) {
+-      return false
++  if (byteCount == 0) return true
++
++  // Seek once, then compare contiguous segment slices. Per-byte get() restarts the seek.
++  return seek(offset) { segment, segmentOffset ->
++    var s = segment!!
++    var pos = (s.pos + (offset - segmentOffset)).toInt()
++    var remaining = byteCount
++    var bOff = bytesOffset
++    while (remaining > 0) {
++      val available = s.limit - pos
++      if (available <= 0) {
++        s = s.next!!
++        pos = s.pos
++        continue
++      }
++      val count = if (available < remaining) available else remaining
++      if (!bytes.rangeEquals(bOff, s.data, pos, count)) return@seek false
++      remaining -= count
++      bOff += count
++      if (remaining == 0) return@seek true
++      s = s.next!!
++      pos = s.pos
+     }
++    true
+   }
+-  return true
+ }
+ 
+ internal inline fun Buffer.commonEquals(other: Any?): Boolean {
+diff --git a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+index 6341b11..8ad7c4b 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+@@ -425,10 +425,21 @@ internal inline fun RealBufferedSource.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
++  if (byteCount == 0) return true
++
++  // Anything already buffered is compared in one shot (and must not pull further bytes). Bytes
++  // past the buffer are still requested one at a time so a mismatch does not read ahead.
++  var i = 0
++  val end = offset + byteCount
++  while (i < byteCount) {
+     val bufferOffset = offset + i
+-    if (!request(bufferOffset + 1)) return false
+-    if (buffer[bufferOffset] != bytes[bytesOffset + i]) return false
++    if (end >= offset && buffer.size > bufferOffset) {
++      val available = (minOf(buffer.size, end) - bufferOffset).toInt()
++      if (!buffer.rangeEquals(bufferOffset, bytes, bytesOffset + i, available)) return false
++      i += available
++    } else {
++      if (!request(bufferOffset + 1)) return false
++    }
+   }
+   return true
+ }
+diff --git a/okio/src/jvmMain/kotlin/okio/Buffer.kt b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+index 0fa10d7..aa84d06 100644
+--- a/okio/src/jvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+@@ -23,6 +23,7 @@ import java.io.OutputStream
+ import java.nio.ByteBuffer
+ import java.nio.channels.ByteChannel
+ import java.nio.charset.Charset
++import java.util.Arrays
+ import java.security.InvalidKeyException
+ import java.security.MessageDigest
+ import javax.crypto.Mac
+@@ -73,12 +74,36 @@ import okio.internal.commonWriteShort
+ import okio.internal.commonWriteUtf8
+ import okio.internal.commonWriteUtf8CodePoint
+ 
++/** Above this many segments, [Buffer] indexes every Nth segment instead of every segment. */
++private const val INDEX_STRIDE_LIMIT = 8192
++
++/** [Segment.SIZE] is 8192, so a chain of full segments is addressable by a shift. */
++private const val SEG_SHIFT = 13
++
++private val LONG_ARRAY_EMPTY = LongArray(0)
++
+ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+   @JvmField internal actual var head: Segment? = null
+ 
++  /**
++   * Segment index for [rangeEquals] on a stable buffer. Rebuilt only after the same segment
++   * structure has been observed twice, and dropped on any size change (which covers every
++   * structural edit except an in-place cursor unshare, and that case is detected by linkage
++   * checks when the index is used).
++   */
++  private var rangeIndex: RangeIndex? = null
++  private var rangeSeenHead: Segment? = null
++  private var rangeSeenSize: Long = -1L
++
+   @get:JvmName("size")
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      field = value
++      if (rangeIndex != null || rangeSeenHead != null) {
++        rangeIndex = null
++        rangeSeenHead = null
++      }
++    }
+ 
+   override fun buffer() = this
+ 
+@@ -494,15 +519,457 @@ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+   actual override fun indexOfElement(targetBytes: ByteString, fromIndex: Long): Long =
+     commonIndexOfElement(targetBytes, fromIndex)
+ 
+-  actual override fun rangeEquals(offset: Long, bytes: ByteString) =
+-    rangeEquals(offset, bytes, 0, bytes.size)
++  actual override fun rangeEquals(offset: Long, bytes: ByteString): Boolean {
++    val byteCount = bytes.size
++    if (offset < 0L || size - offset < byteCount) return false
++    if (byteCount == 0) return true
++    if (bytes.javaClass === ByteString::class.java) {
++      val direct = rangeEqualsDirect(offset, bytes.data, 0, byteCount)
++      if (direct >= 0) return direct != 0
++      val headHit = rangeEqualsHead(offset, bytes.data, 0, byteCount)
++      if (headHit >= 0) return headHit != 0
++      val fast = rangeEqualsAligned(offset, bytes.data, 0, byteCount)
++      if (fast >= 0) return fast != 0
++    }
++    return rangeEqualsSlow(offset, bytes, 0, byteCount)
++  }
+ 
+   actual override fun rangeEquals(
+     offset: Long,
+     bytes: ByteString,
+     bytesOffset: Int,
+     byteCount: Int,
+-  ): Boolean = commonRangeEquals(offset, bytes, bytesOffset, byteCount)
++  ): Boolean {
++    if (offset < 0L ||
++      bytesOffset < 0 ||
++      byteCount < 0 ||
++      size - offset < byteCount ||
++      bytes.size - bytesOffset < byteCount
++    ) {
++      return false
++    }
++    if (byteCount == 0) return true
++    if (bytes.javaClass === ByteString::class.java) {
++      val direct = rangeEqualsDirect(offset, bytes.data, bytesOffset, byteCount)
++      if (direct >= 0) return direct != 0
++      val headHit = rangeEqualsHead(offset, bytes.data, bytesOffset, byteCount)
++      if (headHit >= 0) return headHit != 0
++      val fast = rangeEqualsAligned(offset, bytes.data, bytesOffset, byteCount)
++      if (fast >= 0) return fast != 0
++    }
++    return rangeEqualsSlow(offset, bytes, bytesOffset, byteCount)
++  }
++
++  /**
++   * Single-segment compare through the shift index.
++   *
++   * @return 1 equal, 0 not equal, -1 if this slice is not one indexed segment.
++   */
++  private fun rangeEqualsDirect(
++    offset: Long,
++    data: ByteArray,
++    bytesOffset: Int,
++    byteCount: Int,
++  ): Int {
++    val index = rangeIndex ?: return -1
++    if (index.shift == 0 || index.size != size || index.head !== head) return -1
++    val headLen = index.headLen
++    val delta = if (offset < headLen) -1 else ((offset - headLen) ushr SEG_SHIFT).toInt()
++    val i = delta + 1
++    val segs = index.segs
++    if (i < 0 || i >= segs.size) {
++      rangeIndex = null
++      return -1
++    }
++    val seg = segs[i]
++    val prev = seg.prev
++    if (prev == null || prev.next !== seg) {
++      rangeIndex = null
++      return -1
++    }
++    val segStart = if (delta < 0) 0L else headLen + (delta.toLong() shl SEG_SHIFT)
++    val pos = seg.pos + (offset - segStart).toInt()
++    val limit = seg.limit
++    if (pos < seg.pos || pos > limit) {
++      rangeIndex = null
++      return -1
++    }
++    val avail = limit - pos
++    if (byteCount <= avail) {
++      return if (Arrays.equals(data, bytesOffset, bytesOffset + byteCount, seg.data, pos, pos + byteCount)) 1 else 0
++    }
++    return rangeEqualsNext(seg, data, bytesOffset, pos, byteCount, avail)
++  }
++
++  /** Slice crosses from [seg] into the following segment. Same return codes as [rangeEqualsDirect]. */
++  private fun rangeEqualsNext(
++    seg: Segment,
++    data: ByteArray,
++    bytesOffset: Int,
++    pos: Int,
++    byteCount: Int,
++    avail: Int,
++  ): Int {
++    val next = seg.next
++    if (next == null || next.prev !== seg) {
++      rangeIndex = null
++      return -1
++    }
++    val rest = byteCount - avail
++    val nextPos = next.pos
++    if (rest > next.limit - nextPos) return -1
++    if (!Arrays.equals(data, bytesOffset, bytesOffset + avail, seg.data, pos, pos + avail)) return 0
++    return if (Arrays.equals(data, bytesOffset + avail, bytesOffset + byteCount, next.data, nextPos, nextPos + rest)) 1 else 0
++  }
++
++  /** Whole slice is inside the head segment. Same return codes as [rangeEqualsDirect]. */
++  private fun rangeEqualsHead(
++    offset: Long,
++    data: ByteArray,
++    bytesOffset: Int,
++    byteCount: Int,
++  ): Int {
++    val h = head ?: return -1
++    val headPos = h.pos
++    val headLimit = h.limit
++    if (offset >= (headLimit - headPos).toLong()) return -1
++    val pos = headPos + offset.toInt()
++    if (byteCount > headLimit - pos) return -1
++    return if (Arrays.equals(data, bytesOffset, bytesOffset + byteCount, h.data, pos, pos + byteCount)) 1 else 0
++  }
++
++  /**
++   * Direct compare for a plain [ByteString] when the slice sits in the head, the tail, or a
++   * shift-addressable segment index.
++   *
++   * @return 1 equal, 0 not equal, -1 if the caller should use [rangeEqualsSlow].
++   */
++  private fun rangeEqualsAligned(
++    offset: Long,
++    data: ByteArray,
++    bytesOffset: Int,
++    byteCount: Int,
++  ): Int {
++    val h = head ?: return -1
++    val index = rangeIndex
++    if (index != null && index.shift != 0 && index.size == size && index.head === h) {
++      val headLen = index.headLen
++      val i: Int
++      val segStart: Long
++      if (offset < headLen) {
++        i = 0
++        segStart = 0L
++      } else {
++        val delta = ((offset - headLen) ushr SEG_SHIFT).toInt()
++        i = delta + 1
++        segStart = headLen + (delta.toLong() shl SEG_SHIFT)
++      }
++      val segs = index.segs
++      if (i < 0 || i >= segs.size) {
++        rangeIndex = null
++        return -1
++      }
++      var seg = segs[i]
++      val prev = seg.prev
++      if (prev == null || prev.next !== seg) {
++        rangeIndex = null
++        return -1
++      }
++      var pos = seg.pos + (offset - segStart).toInt()
++      if (pos < seg.pos || pos >= seg.limit) {
++        rangeIndex = null
++        return -1
++      }
++      var remaining = byteCount
++      var bOff = bytesOffset
++      while (true) {
++        val avail = seg.limit - pos
++        if (avail <= 0) {
++          rangeIndex = null
++          return -1
++        }
++        val count = if (avail < remaining) avail else remaining
++        if (!Arrays.equals(data, bOff, bOff + count, seg.data, pos, pos + count)) return 0
++        remaining -= count
++        if (remaining == 0) return 1
++        bOff += count
++        val next = seg.next
++        if (next == null || next.prev !== seg) {
++          rangeIndex = null
++          return -1
++        }
++        seg = next
++        pos = seg.pos
++      }
++    }
++
++    val headPos = h.pos
++    val headLimit = h.limit
++    if (offset < (headLimit - headPos).toLong()) {
++      val pos = headPos + offset.toInt()
++      if (byteCount <= headLimit - pos) {
++        return if (Arrays.equals(data, bytesOffset, bytesOffset + byteCount, h.data, pos, pos + byteCount)) {
++          1
++        } else {
++          0
++        }
++      }
++      return -1
++    }
++
++    val tail = h.prev
++    if (tail != null) {
++      val tailLen = (tail.limit - tail.pos).toLong()
++      val tailStart = size - tailLen
++      if (offset >= tailStart) {
++        val pos = tail.pos + (offset - tailStart).toInt()
++        if (pos >= tail.pos && byteCount <= tail.limit - pos) {
++          return if (Arrays.equals(data, bytesOffset, bytesOffset + byteCount, tail.data, pos, pos + byteCount)) {
++            1
++          } else {
++            0
++          }
++        }
++      }
++    }
++    return -1
++  }
++
++  private fun rangeEqualsSlow(
++    offset: Long,
++    bytes: ByteString,
++    bytesOffset: Int,
++    byteCount: Int,
++  ): Boolean {
++    var seg = locateForRange(offset)
++    var segStart = locatedStart
++    var pos = (seg.pos + (offset - segStart)).toInt()
++    var remaining = byteCount
++    var bOff = bytesOffset
++    // Plain ByteString stores its bytes in [ByteString.data]. Subclasses (only
++    // SegmentedByteString inside this module, plus anything that overrides get) must go through
++    // rangeEquals/get so we observe the same bytes as the historical per-index loop.
++    if (bytes.javaClass === ByteString::class.java) {
++      val data = bytes.data
++      while (remaining > 0) {
++        val available = seg.limit - pos
++        if (available <= 0) {
++          seg = seg.next!!
++          pos = seg.pos
++          continue
++        }
++        val count = if (available < remaining) available else remaining
++        if (!Arrays.equals(data, bOff, bOff + count, seg.data, pos, pos + count)) return false
++        remaining -= count
++        bOff += count
++        if (remaining == 0) return true
++        seg = seg.next!!
++        pos = seg.pos
++      }
++      return true
++    }
++
++    while (remaining > 0) {
++      val available = seg.limit - pos
++      if (available <= 0) {
++        seg = seg.next!!
++        pos = seg.pos
++        continue
++      }
++      val count = if (available < remaining) available else remaining
++      if (!bytes.rangeEquals(bOff, seg.data, pos, count)) return false
++      remaining -= count
++      bOff += count
++      if (remaining == 0) return true
++      seg = seg.next!!
++      pos = seg.pos
++    }
++    return true
++  }
++
++  /** Start offset of [located] within this buffer. Valid only immediately after [locateForRange]. */
++  private var locatedStart: Long = 0L
++
++  /**
++   * Returns the segment containing [offset] and sets [locatedStart] to that segment's buffer
++   * offset. [offset] is in `0..size`.
++   */
++  private fun locateForRange(offset: Long): Segment {
++    val head = this.head!!
++    val headLen = (head.limit - head.pos).toLong()
++    if (offset < headLen) {
++      locatedStart = 0L
++      return head
++    }
++    val tail = head.prev!!
++    val tailStart = size - (tail.limit - tail.pos).toLong()
++    if (offset >= tailStart) {
++      locatedStart = tailStart
++      return tail
++    }
++
++    val sz = size
++    val index = rangeIndex
++    if (index != null && index.head === head && index.size == sz) {
++      if (locateIndexed(index, offset)) return locatedSeg!!
++      rangeIndex = null
++      rangeSeenHead = null
++    }
++    // Second middle-of-buffer probe of an unchanged buffer: walking the chain from the nearer
++    // end is the expensive part, so remember where each segment starts.
++    if (rangeSeenHead === head && rangeSeenSize == sz) {
++      val built = buildRangeIndex(head, sz)
++      rangeIndex = built
++      if (locateIndexed(built, offset)) return locatedSeg!!
++      rangeIndex = null
++    }
++    rangeSeenHead = head
++    rangeSeenSize = sz
++    locateLinear(head, offset)
++    return locatedSeg!!
++  }
++
++  private var locatedSeg: Segment? = null
++
++  private fun locateLinear(head: Segment, offset: Long) {
++    var s = head
++    if (size - offset < offset) {
++      var segStart = size
++      while (segStart > offset) {
++        s = s.prev!!
++        segStart -= (s.limit - s.pos).toLong()
++      }
++      locatedSeg = s
++      locatedStart = segStart
++    } else {
++      var segStart = 0L
++      while (true) {
++        val nextOffset = segStart + (s.limit - s.pos)
++        if (nextOffset > offset) break
++        s = s.next!!
++        segStart = nextOffset
++      }
++      locatedSeg = s
++      locatedStart = segStart
++    }
++  }
++
++  private fun locateIndexed(index: RangeIndex, offset: Long): Boolean {
++    var lo = 0
++    var segStart: Long
++    if (index.shift != 0) {
++      val headLen = index.headLen
++      if (offset < headLen) {
++        segStart = 0L
++      } else {
++        val delta = ((offset - headLen) ushr index.shift).toInt()
++        lo = delta + 1
++        segStart = headLen + (delta.toLong() shl index.shift)
++      }
++      if (lo < 0 || lo >= index.segs.size) return false
++    } else {
++      val starts = index.starts
++      var hi = starts.size - 1
++      while (lo < hi) {
++        val mid = (lo + hi + 1) ushr 1
++        if (starts[mid] <= offset) lo = mid else hi = mid - 1
++      }
++      segStart = starts[lo]
++    }
++
++    var seg = index.segs[lo]
++    val prev = seg.prev
++    val next = seg.next
++    if (prev == null || next == null || prev.next !== seg || next.prev !== seg) return false
++
++    val windowEnd = if (index.shift != 0) {
++      index.size
++    } else if (lo + 1 < index.starts.size) {
++      index.starts[lo + 1]
++    } else {
++      index.size
++    }
++    var guard = index.stride + 2
++    while (guard-- > 0) {
++      val len = (seg.limit - seg.pos).toLong()
++      if (len > 0 && offset < segStart + len) {
++        locatedSeg = seg
++        locatedStart = segStart
++        return true
++      }
++      if (segStart >= windowEnd) return false
++      val n = seg.next
++      if (n == null || n === head) return false
++      segStart += len
++      seg = n
++    }
++    return false
++  }
++
++  private fun buildRangeIndex(head: Segment, size: Long): RangeIndex {
++    var count = 1
++    var s = head.next!!
++    val headLen = (head.limit - head.pos).toLong()
++    // O(1) layout: any head length, every later segment full (8 KiB) except a short tail.
++    var aligned = headLen > 0L
++    while (s !== head) {
++      val len = s.limit - s.pos
++      val isTail = s.next === head
++      if (len <= 0 || len > Segment.SIZE || (!isTail && len != Segment.SIZE)) aligned = false
++      count++
++      s = s.next!!
++    }
++    if (aligned) {
++      val segs = arrayOfNulls<Segment>(count)
++      s = head
++      for (e in 0 until count) {
++        segs[e] = s
++        s = s.next!!
++      }
++      @Suppress("UNCHECKED_CAST")
++      return RangeIndex(
++        segs as Array<Segment>,
++        LONG_ARRAY_EMPTY,
++        1,
++        head,
++        size,
++        SEG_SHIFT,
++        headLen,
++      )
++    }
++
++    val stride = if (count <= INDEX_STRIDE_LIMIT) 1 else (count + INDEX_STRIDE_LIMIT - 1) / INDEX_STRIDE_LIMIT
++    val entries = (count + stride - 1) / stride
++    val segs = arrayOfNulls<Segment>(entries)
++    val starts = LongArray(entries)
++    s = head
++    var offset = 0L
++    var seen = 0
++    for (e in 0 until entries) {
++      segs[e] = s
++      starts[e] = offset
++      val steps = if (stride < count - seen) stride else count - seen
++      var i = 0
++      while (i < steps) {
++        offset += (s.limit - s.pos).toLong()
++        s = s.next!!
++        i++
++      }
++      seen += steps
++    }
++    @Suppress("UNCHECKED_CAST")
++    return RangeIndex(segs as Array<Segment>, starts, stride, head, size, 0, 0L)
++  }
++
++  private class RangeIndex(
++    @JvmField val segs: Array<Segment>,
++    @JvmField val starts: LongArray,
++    @JvmField val stride: Int,
++    @JvmField val head: Segment,
++    @JvmField val size: Long,
++    @JvmField val shift: Int,
++    @JvmField val headLen: Long,
++  )
+ 
+   actual override fun flush() {}
+ 
+diff --git a/okio/src/jvmMain/kotlin/okio/SegmentedByteString.kt b/okio/src/jvmMain/kotlin/okio/SegmentedByteString.kt
+index fe64afd..4905352 100644
+--- a/okio/src/jvmMain/kotlin/okio/SegmentedByteString.kt
++++ b/okio/src/jvmMain/kotlin/okio/SegmentedByteString.kt
+@@ -19,6 +19,7 @@ import java.io.IOException
+ import java.io.OutputStream
+ import java.nio.ByteBuffer
+ import java.nio.charset.Charset
++import java.util.Arrays
+ import java.security.InvalidKeyException
+ import java.security.MessageDigest
+ import javax.crypto.Mac
+@@ -30,6 +31,7 @@ import okio.internal.commonHashCode
+ import okio.internal.commonInternalGet
+ import okio.internal.commonRangeEquals
+ import okio.internal.commonSubstring
++import okio.internal.segment
+ import okio.internal.commonToByteArray
+ import okio.internal.commonWrite
+ import okio.internal.forEachSegment
+@@ -107,7 +109,36 @@ internal actual class SegmentedByteString internal actual constructor(
+     other: ByteArray,
+     otherOffset: Int,
+     byteCount: Int,
+-  ): Boolean = commonRangeEquals(offset, other, otherOffset, byteCount)
++  ): Boolean {
++    if (offset < 0 ||
++      offset > size - byteCount ||
++      otherOffset < 0 ||
++      otherOffset > other.size - byteCount
++    ) {
++      return false
++    }
++    if (byteCount == 0) return true
++
++    // Same segment walk as commonRangeEquals, but each slice uses the vectorized array compare.
++    var s = segment(offset)
++    var pos = offset
++    var otherOff = otherOffset
++    val end = offset + byteCount
++    while (pos < end) {
++      val segmentOffset = if (s == 0) 0 else directory[s - 1]
++      val segmentPos = directory[segments.size + s]
++      val count = minOf(end, directory[s]) - pos
++      if (count <= 0) return false
++      val arrayOff = segmentPos + (pos - segmentOffset)
++      if (!Arrays.equals(segments[s], arrayOff, arrayOff + count, other, otherOff, otherOff + count)) {
++        return false
++      }
++      otherOff += count
++      pos += count
++      s++
++    }
++    return true
++  }
+ 
+   override fun copyInto(
+     offset: Int,

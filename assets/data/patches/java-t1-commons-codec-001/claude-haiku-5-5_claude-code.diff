@@ -1,0 +1,160 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..996136c 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -19,6 +19,8 @@ package org.apache.commons.codec.binary;
+ 
+ import java.math.BigInteger;
+ import java.util.Arrays;
++import java.util.HashMap;
++import java.util.Map;
+ import java.util.function.BiConsumer;
+ 
+ /**
+@@ -93,6 +95,16 @@ public class Base58 extends BaseNCodec {
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+ 
++    /**
++     * Number of Base58 digits folded into one step of decoding. 58^5 = 656356768 fits in 30 bits, so each limb update stays within a {@code long}.
++     */
++    private static final int DECODE_CHUNK_DIGITS = 5;
++
++    /**
++     * Longest digit run decoded directly with limb arithmetic. Longer runs are split in halves and recombined with BigInteger multiplication.
++     */
++    private static final int DECODE_LEAF_DIGITS = 1024;
++
+     /**
+      * Base58 alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+      * (excludes: 0, I, O, l).
+@@ -219,8 +231,8 @@ public class Base58 extends BaseNCodec {
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * Uses limb arithmetic for short runs and divide-and-conquer BigInteger arithmetic for long runs. Leading characters that match the first Base58
++     * alphabet entry represent leading zero bytes in the binary data.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+@@ -228,7 +240,6 @@ public class Base58 extends BaseNCodec {
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+     private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
+         int leadingZeros = 0;
+         final int zero = encodeTable[0] & 0xff;
+         for (final byte b : base58) {
+@@ -237,22 +248,99 @@ public class Base58 extends BaseNCodec {
+             }
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
++        // Validate from the end, so the reported character is the same as before this conversion was optimized.
+         for (int i = base58.length - 1; i >= leadingZeros; i--) {
+             final int b = base58[i] & 0xff;
+-            final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+-            if (digit < 0) {
++            if ((b < decodeTable.length ? decodeTable[b] : -1) < 0) {
+                 throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
+-        final byte[] result = new byte[leadingZeros + decoded.length];
+-        System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
+-        final byte[] buffer = ensureBufferSize(result.length, context);
+-        System.arraycopy(result, 0, buffer, context.pos, result.length);
+-        context.pos += result.length;
++        final byte[] magnitude = base58.length - leadingZeros <= DECODE_LEAF_DIGITS
++                ? toMagnitude(base58, leadingZeros, base58.length)
++                : toUnsignedBytes(toBigInteger(base58, leadingZeros, base58.length, new HashMap<Integer, BigInteger>()));
++        final int size = leadingZeros + magnitude.length;
++        final byte[] buffer = ensureBufferSize(size, context);
++        Arrays.fill(buffer, context.pos, context.pos + leadingZeros, (byte) 0);
++        System.arraycopy(magnitude, 0, buffer, context.pos + leadingZeros, magnitude.length);
++        context.pos += size;
++    }
++
++    /**
++     * Converts the Base58 digits in {@code [from, to)} to their minimal big-endian magnitude, using Horner's method on base 2^32 limbs.
++     * <p>
++     * This is quadratic in the number of digits, so it is only used for short runs.
++     * </p>
++     *
++     * @param base58 The Base58 encoded data.
++     * @param from   The index of the first digit, inclusive.
++     * @param to     The index of the last digit, exclusive.
++     * @return The magnitude bytes, empty for zero.
++     */
++    private byte[] toMagnitude(final byte[] base58, final int from, final int to) {
++        // Each digit adds at most log2(58) < 6 bits, so this many 32-bit limbs always suffice.
++        final int[] limbs = new int[(int) ((6L * (to - from) + 31) / 32)];
++        int length = 0;
++        for (int i = from; i < to;) {
++            final int chunk = Math.min(DECODE_CHUNK_DIGITS, to - i);
++            int multiplier = 1;
++            int addend = 0;
++            for (int k = 0; k < chunk; k++, i++) {
++                multiplier *= ENCODING_TABLE_LENGTH;
++                addend = addend * ENCODING_TABLE_LENGTH + decodeTable[base58[i] & 0xff];
++            }
++            length = multiplyAdd(limbs, length, multiplier, addend);
++        }
++        final int magnitudeLength = length == 0 ? 0
++                : (length - 1) * Integer.BYTES + (Integer.SIZE - Integer.numberOfLeadingZeros(limbs[length - 1]) + 7) / 8;
++        final byte[] magnitude = new byte[magnitudeLength];
++        for (int k = 0; k < magnitudeLength; k++) {
++            magnitude[magnitudeLength - 1 - k] = (byte) (limbs[k / Integer.BYTES] >>> ((k % Integer.BYTES) * Byte.SIZE));
++        }
++        return magnitude;
++    }
++
++    /**
++     * Converts the Base58 digits in {@code [from, to)} to a BigInteger by splitting the run in halves: {@code high * 58^(low length) + low}.
++     * <p>
++     * The powers of 58 are memoized by exponent, so each distinct split length is computed once.
++     * </p>
++     *
++     * @param base58 The Base58 encoded data.
++     * @param from   The index of the first digit, inclusive.
++     * @param to     The index of the last digit, exclusive.
++     * @param powers The memoized powers of 58 for this conversion.
++     * @return The value of the digits.
++     */
++    private BigInteger toBigInteger(final byte[] base58, final int from, final int to, final Map<Integer, BigInteger> powers) {
++        if (to - from <= DECODE_LEAF_DIGITS) {
++            return new BigInteger(1, toMagnitude(base58, from, to));
++        }
++        final int mid = from + (to - from) / 2;
++        final BigInteger power = powers.computeIfAbsent(to - mid, e -> BASE.pow(e));
++        return toBigInteger(base58, from, mid, powers).multiply(power).add(toBigInteger(base58, mid, to, powers));
++    }
++
++    /**
++     * Computes {@code limbs = limbs * multiplier + addend} in place, where {@code limbs} is a little-endian base 2^32 number.
++     *
++     * @param limbs      The little-endian limbs, with room for one more limb than the result needs.
++     * @param length     The number of significant limbs.
++     * @param multiplier The multiplier, at most 58^5.
++     * @param addend     The non-negative addend, less than 58^5.
++     * @return The new number of significant limbs.
++     */
++    private static int multiplyAdd(final int[] limbs, final int length, final int multiplier, final int addend) {
++        long carry = addend;
++        for (int j = 0; j < length; j++) {
++            final long product = (limbs[j] & 0xffffffffL) * multiplier + carry;
++            limbs[j] = (int) product;
++            carry = product >>> Integer.SIZE;
++        }
++        if (carry == 0) {
++            return length;
++        }
++        limbs[length] = (int) carry;
++        return length + 1;
+     }
+ 
+     /**

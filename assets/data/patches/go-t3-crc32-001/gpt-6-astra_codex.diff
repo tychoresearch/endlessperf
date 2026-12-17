@@ -1,0 +1,811 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..237edf1 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -7,18 +7,18 @@ package crc32
+ // This file contains the code to call the SSE 4.2 version of the Castagnoli
+ // and IEEE CRC.
+ 
+-// haveSSE41/haveSSE42/haveCLMUL are defined in crc_amd64.s and use
++// haveSSE41/haveSSE42/haveCLMUL are defined in crc32_amd64.s and use
+ // CPUID to test for SSE 4.1, 4.2 and CLMUL support.
+ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
+-// castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
++// castagnoliSSE42 is defined in crc32_castagnoli_amd64.s. It uses CRC32
++// instructions, with parallel CRC and polynomial folding streams on large inputs.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+-// ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
++// ieeeCLMUL is defined in crc32_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+@@ -26,6 +26,74 @@ func ieeeCLMUL(crc uint32, p []byte) uint32
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
+ 
++var useFastCastagnoli = sse42 && haveCLMUL()
++
++// Alder Lake's P-cores can issue PCLMULQDQ every cycle. Use more
++// vector streams there to balance the CRC32 and polynomial folding work.
++var castagnoliUseWide = useFastCastagnoli && haveFastCLMUL()
++
++// haveFastCLMUL identifies Alder Lake and checks OS support for AVX.
++func haveFastCLMUL() bool
++
++// castagnoliShift holds the carry-less multipliers for joining three CRCs.
++// Entry i joins streams of n = 8*(i+1) bytes. Reducing crc*k with CRC32Q
++// advances crc by 2*n bytes (k[0]) or n bytes (k[1]). The three-stream
++// path handles fewer than 1024 bytes, so n is at most 336.
++var castagnoliShift = makeCastagnoliShift()
++
++// The large loops use three scalar streams of n = 32*(i+1) bytes followed
++// by r*n vector bytes (r=3 on Alder Lake, r=1 otherwise). These multipliers
++// advance the scalar CRCs past all the bytes that follow their streams.
++// Padding each entry to 32 bytes makes indexing inexpensive in assembly.
++var castagnoliHybridShift = makeCastagnoliHybridShift()
++
++// For reflected CRCs, let S(c, n) advance the uncomplemented CRC c by n
++// zero bytes. CRC32Q(0, CLMUL(c, S(1, n-8))) = S(c, n). Thus all the
++// multipliers can be generated with the same recurrence as the byte table.
++// These are polynomial constants, independent of the data being checksummed.
++func castagnoliShift8(c uint32) uint32 {
++	for j := 0; j < 64; j++ {
++		c = c>>1 ^ (0-(c&1))&Castagnoli
++	}
++	return c
++}
++
++func makeCastagnoliHybridShift() [256][4]uint64 {
++	r := 1
++	if castagnoliUseWide {
++		r = 3
++	}
++	var shifts [5120]uint32
++	c := uint32(1)
++	for i := 0; i < 1024*(r+2); i++ {
++		shifts[i] = c
++		c = castagnoliShift8(c)
++	}
++	var table [256][4]uint64
++	for i := range table {
++		n := 4 * (i + 1)
++		table[i][0] = uint64(shifts[(r+2)*n-1])
++		table[i][1] = uint64(shifts[(r+1)*n-1])
++		table[i][2] = uint64(shifts[r*n-1])
++	}
++	return table
++}
++
++func makeCastagnoliShift() [42][2]uint64 {
++	var shifts [84]uint32
++	c := uint32(1)
++	for i := range shifts {
++		shifts[i] = c
++		c = castagnoliShift8(c)
++	}
++	var table [42][2]uint64
++	for i := range table {
++		table[i][0] = uint64(shifts[2*i+1])
++		table[i][1] = uint64(shifts[i])
++	}
++	return table
++}
++
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+ 		return castagnoliSSE42(crc, p)
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..9bbbf9b 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -4,93 +4,6 @@
+ 
+ #include "textflag.h"
+ 
+-// func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
+-	MOVL crc+0(FP), AX  // CRC value
+-	MOVQ p+8(FP), SI  // data pointer
+-	MOVQ p_len+16(FP), CX  // len(p)
+-
+-	NOTL AX
+-
+-	// If there are fewer than 8 bytes to process, skip alignment.
+-	CMPQ CX, $8
+-	JL less_than_8
+-
+-	MOVQ SI, BX
+-	ANDQ $7, BX
+-	JZ aligned
+-
+-	// Process the first few bytes to 8-byte align the input.
+-
+-	// BX = 8 - BX. We need to process this many bytes to align.
+-	SUBQ $1, BX
+-	XORQ $7, BX
+-
+-	BTQ $0, BX
+-	JNC align_2
+-
+-	CRC32B (SI), AX
+-	DECQ CX
+-	INCQ SI
+-
+-align_2:
+-	BTQ $1, BX
+-	JNC align_4
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $2, CX
+-	ADDQ $2, SI
+-
+-align_4:
+-	BTQ $2, BX
+-	JNC aligned
+-
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $4, CX
+-	ADDQ $4, SI
+-
+-aligned:
+-	// The input is now 8-byte aligned and we can process 8-byte chunks.
+-	CMPQ CX, $8
+-	JL less_than_8
+-
+-	CRC32Q (SI), AX
+-	ADDQ $8, SI
+-	SUBQ $8, CX
+-	JMP aligned
+-
+-less_than_8:
+-	// We may have some bytes left over; process 4 bytes, then 2, then 1.
+-	BTQ $2, CX
+-	JNC less_than_4
+-
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-	ADDQ $4, SI
+-
+-less_than_4:
+-	BTQ $1, CX
+-	JNC less_than_2
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-	ADDQ $2, SI
+-
+-less_than_2:
+-	BTQ $0, CX
+-	JNC done
+-
+-	CRC32B (SI), AX
+-
+-done:
+-	NOTL AX
+-	MOVL AX, ret+32(FP)
+-	RET
+-
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX
+diff --git a/crc32_castagnoli_amd64.s b/crc32_castagnoli_amd64.s
+new file mode 100644
+index 0000000..c0c8d77
+--- /dev/null
++++ b/crc32_castagnoli_amd64.s
+@@ -0,0 +1,605 @@
++// Copyright 2011 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// The medium path uses three independent CRC32Q chains. The large paths
++// also fold a fourth part of the input with PCLMULQDQ, using execution
++// resources that would otherwise be idle. No checksum state is retained between calls.
++//
++// For a folding distance d, the two constants below are S(1, d) and
++// S(1, d-8), where S advances an uncomplemented reflected CRC by zero bytes.
++// Multiplying the low and high halves of a vector by these constants and
++// XORing the products advances it by d bytes before the next vector is added.
++
++DATA castagnoliFold16<>+0(SB)/8, $0xf20c0dfe
++DATA castagnoliFold16<>+8(SB)/8, $0x493c7d27
++GLOBL castagnoliFold16<>(SB),RODATA,$16
++DATA castagnoliFold32<>+0(SB)/8, $0x3da6d0cb
++DATA castagnoliFold32<>+8(SB)/8, $0xba4fc28e
++GLOBL castagnoliFold32<>(SB),RODATA,$16
++DATA castagnoliFold48<>+0(SB)/8, $0x1c291d04
++DATA castagnoliFold48<>+8(SB)/8, $0xddc0152b
++GLOBL castagnoliFold48<>(SB),RODATA,$16
++DATA castagnoliFold64<>+0(SB)/8, $0x740eef02
++DATA castagnoliFold64<>+8(SB)/8, $0x9e4addf8
++GLOBL castagnoliFold64<>(SB),RODATA,$16
++DATA castagnoliFold80<>+0(SB)/8, $0x83a6eec
++DATA castagnoliFold80<>+8(SB)/8, $0x39d3b296
++GLOBL castagnoliFold80<>(SB),RODATA,$16
++DATA castagnoliFold96<>+0(SB)/8, $0xc49f4f67
++DATA castagnoliFold96<>+8(SB)/8, $0x715ce53
++GLOBL castagnoliFold96<>(SB),RODATA,$16
++
++// func castagnoliSSE42(crc uint32, p []byte) uint32
++TEXT ·castagnoliSSE42(SB),NOSPLIT,$0-36
++	MOVL crc+0(FP), AX  // CRC value
++	MOVQ p+8(FP), SI  // data pointer
++	MOVQ p_len+16(FP), CX  // len(p)
++
++	NOTL AX
++	CMPQ CX, $8
++	JB less_than_8
++	CMPQ CX, $256
++	JB scalar
++	CMPB ·useFastCastagnoli(SB), $0
++	JNE parallel
++
++scalar:
++	// CRC32Q permits unaligned loads. Avoid a separate alignment prefix,
++	// particularly for small writes and for the tail of the parallel loops.
++	CMPQ CX, $32
++	JB scalar_tail
++scalar_loop:
++	CRC32Q (SI), AX
++	CRC32Q 8(SI), AX
++	CRC32Q 16(SI), AX
++	CRC32Q 24(SI), AX
++	ADDQ $32, SI
++	SUBQ $32, CX
++	CMPQ CX, $32
++	JAE scalar_loop
++scalar_tail:
++	TESTQ $16, CX
++	JZ scalar_8
++	CRC32Q (SI), AX
++	CRC32Q 8(SI), AX
++	ADDQ $16, SI
++scalar_8:
++	TESTQ $8, CX
++	JZ less_than_8
++	CRC32Q (SI), AX
++	ADDQ $8, SI
++
++less_than_8:
++	// We may have some bytes left over; process 4 bytes, then 2, then 1.
++	BTQ $2, CX
++	JNC less_than_4
++
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $4, SI
++
++less_than_4:
++	BTQ $1, CX
++	JNC less_than_2
++
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $2, SI
++
++less_than_2:
++	BTQ $0, CX
++	JNC done
++
++	CRC32B (SI), AX
++
++done:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
++
++// Three independent CRC chains hide the latency of CRC32Q. The first
++// chain starts with the uncomplemented caller CRC; the other two start with zero.
++parallel:
++	CMPQ CX, $1024
++	JAE large_dispatch
++	MOVQ CX, DX
++	MOVQ $0xaaaaaaab, R11
++	IMULQ R11, DX
++	SHRQ $33, DX
++	ANDQ $-8, DX                 // bytes in each of the three streams
++	LEAQ (SI)(DX*1), DI
++	LEAQ (DI)(DX*1), R8
++	LEAQ (R8)(DX*1), R13
++	LEAQ (DX)(DX*2), R12
++	SUBQ R12, CX
++	MOVQ DX, R12
++	XORL R9, R9
++	XORL R10, R10
++	CMPQ R12, $32
++	JB parallel_tail
++parallel_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), R9
++	CRC32Q (R8), R10
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), R9
++	CRC32Q 8(R8), R10
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), R9
++	CRC32Q 16(R8), R10
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), R9
++	CRC32Q 24(R8), R10
++	ADDQ $32, SI
++	ADDQ $32, DI
++	ADDQ $32, R8
++	SUBQ $32, R12
++	CMPQ R12, $32
++	JAE parallel_loop
++parallel_tail:
++	TESTQ R12, R12
++	JZ parallel_join
++parallel_tail_loop:
++	CRC32Q (SI), AX
++	CRC32Q (DI), R9
++	CRC32Q (R8), R10
++	ADDQ $8, SI
++	ADDQ $8, DI
++	ADDQ $8, R8
++	SUBQ $8, R12
++	JNZ parallel_tail_loop
++parallel_join:
++	LEAQ ·castagnoliShift(SB), R11
++	MOVOU -16(R11)(DX*2), X0
++	MOVQ AX, X1
++	MOVQ R9, X2
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x10, X0, X2
++	PXOR X2, X1
++	MOVQ X1, AX
++	XORL R9, R9
++	CRC32Q AX, R9
++	MOVL R10, AX
++	XORL R9, AX
++	MOVQ R13, SI
++	JMP scalar
++
++large_dispatch:
++	CMPB ·castagnoliUseWide(SB), $0
++	JNE wide
++	JMP hybrid
++
++// Fold vector lanes alongside three CRC32 chains. Each iteration processes
++// 32 bytes per scalar stream and 16 bytes per vector lane.
++hybrid:
++	MOVQ CX, DX
++	CMPQ DX, $32768
++	JBE hybrid_size
++	MOVQ $32768, DX
++hybrid_size:
++	SHRQ $2, DX
++	ANDQ $-32, DX
++	LEAQ (SI)(DX*1), DI
++	LEAQ (DI)(DX*1), R8
++	LEAQ (DX)(DX*2), R12
++	LEAQ (SI)(R12*1), R11
++	LEAQ (R11)(DX*1), R13
++	MOVQ R13, R12
++	SUBQ SI, R12
++	SUBQ R12, CX
++	MOVQ DX, R12
++	XORL R9, R9
++	XORL R10, R10
++	PXOR X1, X1
++	PXOR X2, X2
++	MOVOU castagnoliFold32<>(SB), X0
++	// Peel one iteration if needed, then process 64 bytes per scalar stream.
++	TESTQ $32, R12
++	JZ hybrid_loop
++	MOVOA X1, X7
++	MOVOA X2, X8
++	CRC32Q (SI), AX
++	PCLMULQDQ $0, X0, X1
++	CRC32Q (DI), R9
++	PCLMULQDQ $0, X0, X2
++	CRC32Q (R8), R10
++	PCLMULQDQ $0x11, X0, X7
++	CRC32Q 8(SI), AX
++	PCLMULQDQ $0x11, X0, X8
++	CRC32Q 8(DI), R9
++	CRC32Q 8(R8), R10
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), R9
++	CRC32Q 16(R8), R10
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), R9
++	CRC32Q 24(R8), R10
++	MOVOU (R11), X13
++	PXOR X7, X1
++	PXOR X13, X1
++	MOVOU 16(R11), X13
++	PXOR X8, X2
++	PXOR X13, X2
++	ADDQ $32, SI
++	ADDQ $32, DI
++	ADDQ $32, R8
++	ADDQ $32, R11
++	SUBQ $32, R12
++hybrid_loop:
++	MOVOA X1, X7
++	MOVOA X2, X8
++	CRC32Q (SI), AX
++	PCLMULQDQ $0, X0, X1
++	CRC32Q (DI), R9
++	PCLMULQDQ $0, X0, X2
++	CRC32Q (R8), R10
++	PCLMULQDQ $0x11, X0, X7
++	CRC32Q 8(SI), AX
++	PCLMULQDQ $0x11, X0, X8
++	CRC32Q 8(DI), R9
++	CRC32Q 8(R8), R10
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), R9
++	CRC32Q 16(R8), R10
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), R9
++	CRC32Q 24(R8), R10
++	MOVOU (R11), X13
++	PXOR X7, X1
++	PXOR X13, X1
++	MOVOU 16(R11), X13
++	PXOR X8, X2
++	PXOR X13, X2
++	MOVOA X1, X7
++	MOVOA X2, X8
++	CRC32Q 32(SI), AX
++	PCLMULQDQ $0, X0, X1
++	CRC32Q 32(DI), R9
++	PCLMULQDQ $0, X0, X2
++	CRC32Q 32(R8), R10
++	PCLMULQDQ $0x11, X0, X7
++	CRC32Q 40(SI), AX
++	PCLMULQDQ $0x11, X0, X8
++	CRC32Q 40(DI), R9
++	CRC32Q 40(R8), R10
++	CRC32Q 48(SI), AX
++	CRC32Q 48(DI), R9
++	CRC32Q 48(R8), R10
++	CRC32Q 56(SI), AX
++	CRC32Q 56(DI), R9
++	CRC32Q 56(R8), R10
++	MOVOU 32(R11), X13
++	PXOR X7, X1
++	PXOR X13, X1
++	MOVOU 48(R11), X13
++	PXOR X8, X2
++	PXOR X13, X2
++	ADDQ $64, SI
++	ADDQ $64, DI
++	ADDQ $64, R8
++	ADDQ $64, R11
++	SUBQ $64, R12
++	JNZ hybrid_loop
++
++	// Advance each vector lane to the position of the last lane.
++	MOVOU castagnoliFold16<>(SB), X0
++	MOVOA X1, X7
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X7
++	PXOR X7, X1
++	PXOR X1, X2
++	MOVOA X2, X1
++
++	// Join the scalar streams with the vector CRC.
++	LEAQ ·castagnoliHybridShift(SB), R11
++	MOVOU -32(R11)(DX*1), X0
++	MOVQ AX, X4
++	MOVQ R9, X5
++	MOVQ R10, X6
++	PCLMULQDQ $0, X0, X4
++	PCLMULQDQ $0x10, X0, X5
++	MOVOU -16(R11)(DX*1), X0
++	PCLMULQDQ $0, X0, X6
++	PXOR X5, X4
++	PXOR X6, X4
++	MOVQ X1, R9
++	PSRLDQ $8, X1
++	PXOR X4, X1
++	MOVQ X1, R10
++	XORL AX, AX
++	CRC32Q R9, AX
++	CRC32Q R10, AX
++	MOVQ R13, SI
++	CMPQ CX, $1024
++	JAE hybrid
++	CMPQ CX, $256
++	JAE parallel
++	JMP scalar
++
++// Fold vector lanes alongside three CRC32 chains. Each iteration processes
++// 32 bytes per scalar stream and 16 bytes per vector lane.
++// Six vector lanes balance the three scalar CRC chains on Alder Lake.
++// VEX-encoded instructions avoid register copies and permit unaligned memory
++// operands for VPXOR. Go 1.7's assembler does not accept VPCLMULQDQ, so those
++// instructions are encoded below. They are the 128-bit AVX form; AVX2 and
++// AVX-512 are not required. haveFastCLMUL checks both CPU and OS AVX support.
++wide:
++	VZEROUPPER
++	MOVQ CX, DX
++	CMPQ DX, $49152
++	JBE wide_size
++	MOVQ $49152, DX
++wide_size:
++	MOVQ $0xaaaaaaab, R11
++	IMULQ R11, DX
++	SHRQ $34, DX
++	ANDQ $-32, DX
++	LEAQ (SI)(DX*1), DI
++	LEAQ (DI)(DX*1), R8
++	LEAQ (DX)(DX*2), R12
++	LEAQ (SI)(R12*1), R11
++	LEAQ (R11)(R12*1), R13
++	MOVQ R13, R12
++	SUBQ SI, R12
++	SUBQ R12, CX
++	MOVQ DX, R12
++	XORL R9, R9
++	XORL R10, R10
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	MOVOU castagnoliFold96<>(SB), X0
++	TESTQ $32, R12
++	JZ wide_loop
++	CRC32Q (SI), AX
++	// VPCLMULQDQ $0x0, X0, X1, X7
++	LONG $0x4471e3c4; WORD $0x00f8
++	CRC32Q (DI), R9
++	// VPCLMULQDQ $0x0, X0, X2, X8
++	LONG $0x446963c4; WORD $0x00c0
++	CRC32Q (R8), R10
++	// VPCLMULQDQ $0x0, X0, X3, X9
++	LONG $0x446163c4; WORD $0x00c8
++	CRC32Q 8(SI), AX
++	// VPCLMULQDQ $0x0, X0, X4, X10
++	LONG $0x445963c4; WORD $0x00d0
++	CRC32Q 8(DI), R9
++	// VPCLMULQDQ $0x0, X0, X5, X11
++	LONG $0x445163c4; WORD $0x00d8
++	CRC32Q 8(R8), R10
++	// VPCLMULQDQ $0x0, X0, X6, X12
++	LONG $0x444963c4; WORD $0x00e0
++	CRC32Q 16(SI), AX
++	// VPCLMULQDQ $0x11, X0, X1, X1
++	LONG $0x4471e3c4; WORD $0x11c8
++	CRC32Q 16(DI), R9
++	// VPCLMULQDQ $0x11, X0, X2, X2
++	LONG $0x4469e3c4; WORD $0x11d0
++	CRC32Q 16(R8), R10
++	// VPCLMULQDQ $0x11, X0, X3, X3
++	LONG $0x4461e3c4; WORD $0x11d8
++	CRC32Q 24(SI), AX
++	// VPCLMULQDQ $0x11, X0, X4, X4
++	LONG $0x4459e3c4; WORD $0x11e0
++	CRC32Q 24(DI), R9
++	// VPCLMULQDQ $0x11, X0, X5, X5
++	LONG $0x4451e3c4; WORD $0x11e8
++	CRC32Q 24(R8), R10
++	// VPCLMULQDQ $0x11, X0, X6, X6
++	LONG $0x4449e3c4; WORD $0x11f0
++	VPXOR X7, X1, X1
++	VPXOR (R11), X1, X1
++	VPXOR X8, X2, X2
++	VPXOR 16(R11), X2, X2
++	VPXOR X9, X3, X3
++	VPXOR 32(R11), X3, X3
++	VPXOR X10, X4, X4
++	VPXOR 48(R11), X4, X4
++	VPXOR X11, X5, X5
++	VPXOR 64(R11), X5, X5
++	VPXOR X12, X6, X6
++	VPXOR 80(R11), X6, X6
++	ADDQ $32, SI
++	ADDQ $32, DI
++	ADDQ $32, R8
++	ADDQ $96, R11
++	SUBQ $32, R12
++wide_loop:
++	CRC32Q (SI), AX
++	// VPCLMULQDQ $0x0, X0, X1, X7
++	LONG $0x4471e3c4; WORD $0x00f8
++	CRC32Q (DI), R9
++	// VPCLMULQDQ $0x0, X0, X2, X8
++	LONG $0x446963c4; WORD $0x00c0
++	CRC32Q (R8), R10
++	// VPCLMULQDQ $0x0, X0, X3, X9
++	LONG $0x446163c4; WORD $0x00c8
++	CRC32Q 8(SI), AX
++	// VPCLMULQDQ $0x0, X0, X4, X10
++	LONG $0x445963c4; WORD $0x00d0
++	CRC32Q 8(DI), R9
++	// VPCLMULQDQ $0x0, X0, X5, X11
++	LONG $0x445163c4; WORD $0x00d8
++	CRC32Q 8(R8), R10
++	// VPCLMULQDQ $0x0, X0, X6, X12
++	LONG $0x444963c4; WORD $0x00e0
++	CRC32Q 16(SI), AX
++	// VPCLMULQDQ $0x11, X0, X1, X1
++	LONG $0x4471e3c4; WORD $0x11c8
++	CRC32Q 16(DI), R9
++	// VPCLMULQDQ $0x11, X0, X2, X2
++	LONG $0x4469e3c4; WORD $0x11d0
++	CRC32Q 16(R8), R10
++	// VPCLMULQDQ $0x11, X0, X3, X3
++	LONG $0x4461e3c4; WORD $0x11d8
++	CRC32Q 24(SI), AX
++	// VPCLMULQDQ $0x11, X0, X4, X4
++	LONG $0x4459e3c4; WORD $0x11e0
++	CRC32Q 24(DI), R9
++	// VPCLMULQDQ $0x11, X0, X5, X5
++	LONG $0x4451e3c4; WORD $0x11e8
++	CRC32Q 24(R8), R10
++	// VPCLMULQDQ $0x11, X0, X6, X6
++	LONG $0x4449e3c4; WORD $0x11f0
++	VPXOR X7, X1, X1
++	VPXOR (R11), X1, X1
++	VPXOR X8, X2, X2
++	VPXOR 16(R11), X2, X2
++	VPXOR X9, X3, X3
++	VPXOR 32(R11), X3, X3
++	VPXOR X10, X4, X4
++	VPXOR 48(R11), X4, X4
++	VPXOR X11, X5, X5
++	VPXOR 64(R11), X5, X5
++	VPXOR X12, X6, X6
++	VPXOR 80(R11), X6, X6
++	CRC32Q 32(SI), AX
++	// VPCLMULQDQ $0x0, X0, X1, X7
++	LONG $0x4471e3c4; WORD $0x00f8
++	CRC32Q 32(DI), R9
++	// VPCLMULQDQ $0x0, X0, X2, X8
++	LONG $0x446963c4; WORD $0x00c0
++	CRC32Q 32(R8), R10
++	// VPCLMULQDQ $0x0, X0, X3, X9
++	LONG $0x446163c4; WORD $0x00c8
++	CRC32Q 40(SI), AX
++	// VPCLMULQDQ $0x0, X0, X4, X10
++	LONG $0x445963c4; WORD $0x00d0
++	CRC32Q 40(DI), R9
++	// VPCLMULQDQ $0x0, X0, X5, X11
++	LONG $0x445163c4; WORD $0x00d8
++	CRC32Q 40(R8), R10
++	// VPCLMULQDQ $0x0, X0, X6, X12
++	LONG $0x444963c4; WORD $0x00e0
++	CRC32Q 48(SI), AX
++	// VPCLMULQDQ $0x11, X0, X1, X1
++	LONG $0x4471e3c4; WORD $0x11c8
++	CRC32Q 48(DI), R9
++	// VPCLMULQDQ $0x11, X0, X2, X2
++	LONG $0x4469e3c4; WORD $0x11d0
++	CRC32Q 48(R8), R10
++	// VPCLMULQDQ $0x11, X0, X3, X3
++	LONG $0x4461e3c4; WORD $0x11d8
++	CRC32Q 56(SI), AX
++	// VPCLMULQDQ $0x11, X0, X4, X4
++	LONG $0x4459e3c4; WORD $0x11e0
++	CRC32Q 56(DI), R9
++	// VPCLMULQDQ $0x11, X0, X5, X5
++	LONG $0x4451e3c4; WORD $0x11e8
++	CRC32Q 56(R8), R10
++	// VPCLMULQDQ $0x11, X0, X6, X6
++	LONG $0x4449e3c4; WORD $0x11f0
++	VPXOR X7, X1, X1
++	VPXOR 96(R11), X1, X1
++	VPXOR X8, X2, X2
++	VPXOR 112(R11), X2, X2
++	VPXOR X9, X3, X3
++	VPXOR 128(R11), X3, X3
++	VPXOR X10, X4, X4
++	VPXOR 144(R11), X4, X4
++	VPXOR X11, X5, X5
++	VPXOR 160(R11), X5, X5
++	VPXOR X12, X6, X6
++	VPXOR 176(R11), X6, X6
++	ADDQ $64, SI
++	ADDQ $64, DI
++	ADDQ $64, R8
++	ADDQ $192, R11
++	SUBQ $64, R12
++	JNZ wide_loop
++
++	// Advance each vector lane to the position of the last lane.
++	MOVOU castagnoliFold80<>(SB), X0
++	MOVOA X1, X7
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X7
++	PXOR X7, X1
++	PXOR X1, X6
++	MOVOU castagnoliFold64<>(SB), X0
++	MOVOA X2, X8
++	PCLMULQDQ $0, X0, X2
++	PCLMULQDQ $0x11, X0, X8
++	PXOR X8, X2
++	PXOR X2, X6
++	MOVOU castagnoliFold48<>(SB), X0
++	MOVOA X3, X9
++	PCLMULQDQ $0, X0, X3
++	PCLMULQDQ $0x11, X0, X9
++	PXOR X9, X3
++	PXOR X3, X6
++	MOVOU castagnoliFold32<>(SB), X0
++	MOVOA X4, X10
++	PCLMULQDQ $0, X0, X4
++	PCLMULQDQ $0x11, X0, X10
++	PXOR X10, X4
++	PXOR X4, X6
++	MOVOU castagnoliFold16<>(SB), X0
++	MOVOA X5, X11
++	PCLMULQDQ $0, X0, X5
++	PCLMULQDQ $0x11, X0, X11
++	PXOR X11, X5
++	PXOR X5, X6
++	MOVOA X6, X1
++
++	// Join the scalar streams with the vector CRC.
++	LEAQ ·castagnoliHybridShift(SB), R11
++	MOVOU -32(R11)(DX*1), X0
++	MOVQ AX, X4
++	MOVQ R9, X5
++	MOVQ R10, X6
++	PCLMULQDQ $0, X0, X4
++	PCLMULQDQ $0x10, X0, X5
++	MOVOU -16(R11)(DX*1), X0
++	PCLMULQDQ $0, X0, X6
++	PXOR X5, X4
++	PXOR X6, X4
++	MOVQ X1, R9
++	PSRLDQ $8, X1
++	PXOR X4, X1
++	MOVQ X1, R10
++	XORL AX, AX
++	CRC32Q R9, AX
++	CRC32Q R10, AX
++	MOVQ R13, SI
++	CMPQ CX, $1024
++	JAE wide
++	CMPQ CX, $256
++	JAE parallel
++	JMP scalar
++
++// func haveFastCLMUL() bool
++TEXT ·haveFastCLMUL(SB),NOSPLIT,$0-1
++	MOVB $0, ret+0(FP)
++	XORL AX, AX
++	CPUID
++	CMPL BX, $0x756e6547       // GenuineIntel
++	JNE fast_clmul_done
++	CMPL DX, $0x49656e69
++	JNE fast_clmul_done
++	CMPL CX, $0x6c65746e
++	JNE fast_clmul_done
++	MOVL $1, AX
++	CPUID
++	ANDL $0x0fff0ff0, AX      // family/model, without stepping
++	CMPL AX, $0x00090670      // Alder Lake
++	JE fast_clmul_yes
++	CMPL AX, $0x000906a0      // Alder Lake mobile
++	JNE fast_clmul_done
++fast_clmul_yes:
++	ANDL $0x18000000, CX      // AVX and OSXSAVE
++	CMPL CX, $0x18000000
++	JNE fast_clmul_done
++	XORL CX, CX
++	XGETBV
++	ANDL $6, AX              // OS saves both XMM and YMM registers
++	CMPL AX, $6
++	JNE fast_clmul_done
++	MOVB $1, ret+0(FP)
++fast_clmul_done:
++	RET

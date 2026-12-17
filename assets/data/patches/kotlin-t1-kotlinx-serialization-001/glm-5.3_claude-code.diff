@@ -1,0 +1,644 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..9e19b4c 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -1,10 +1,12 @@
+ /*
+- * Copyright 2017-2022 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
++ * Copyright 2017-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
+  */
+ 
+ package kotlinx.serialization.json.io.internal
+ 
+ import kotlinx.io.*
++import kotlinx.io.UnsafeIoApi
++import kotlinx.io.unsafe.UnsafeBufferOperations
+ import kotlinx.serialization.json.internal.*
+ 
+ private const val QUOTE_CODE = '"'.code
+@@ -34,7 +36,227 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++/**
++ * An [InternalJsonReader] over a [Source] that decodes UTF-8 in bulk from the source's buffer
++ * head instead of one code point at a time.
++ *
++ * [Source.readCodePointValue] performs buffer bookkeeping (require/get/skip) for every single
++ * character of the input — even for plain ASCII payloads, where one byte equals one char and no
++ * multi-byte sequence is ever seen. This reader instead accesses the head segment of the source's
++ * [Buffer] through the public [UnsafeBufferOperations.readFromHead] API, decodes a whole window
++ * of bytes at a time into the lexer's character buffer, and lets [readFromHead] consume them with
++ * a single skip. Wrapped (non-[Buffer]) sources use the per-code-point API, which refills from
++ * upstream exactly like the portable reader.
++ *
++ * Decoding semantics are kept identical to [Source.readCodePointValue]:
++ *  - a malformed lead byte, or a sequence whose continuation bytes are broken, consumes the lead
++ *    byte together with the valid continuation bytes preceding the offending one and yields U+FFFD,
++ *  - a well-formed sequence that decodes to an out-of-range, surrogate, or overlong code point
++ *    consumes its full byte width and yields U+FFFD,
++ *  - a multi-byte sequence straddling the end of a segment is decoded through
++ *    [Source.readCodePointValue], which pulls more bytes — or throws the same EOFException the
++ *    old reader would if the stream ends mid-sequence.
++ */
++@OptIn(UnsafeIoApi::class)
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++
++    private var bufferedChar: Char? = null
++
++    /** Characters decoded by the latest [fillFromHead] (which itself returns bytes consumed). */
++    private var headChars: Int = 0
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        val buffered = bufferedChar
++        if (buffered != null) {
++            buffer[bufferOffset] = buffered
++            bufferedChar = null
++            if (count == 0) return 1 // mirrors InternalJsonReaderCodePointImpl.read
++        }
++        if (count == 0) return -1
++        var total = if (buffered != null) 1 else 0
++
++        while (total < count) {
++            val src = source as? Buffer
++            if (src == null || src.size == 0L) {
++                // Not a plain Buffer, or drained: decode through the per-code-point API, which
++                // refills from upstream (or reports EOF) exactly like the portable reader.
++                if (total > 0) return total
++                return readCodePoints(buffer, bufferOffset, count)
++            }
++            val bytes = fillFromHead(src, buffer, bufferOffset + total, count - total)
++            if (bytes > 0) {
++                total += headChars
++                continue
++            }
++            // bytes == 0: a multi-byte sequence straddles the head segment end (or the destination
++            // has room for a single char and the next code point is a surrogate pair). Decode one
++            // code point through the per-code-point API, which also refills when needed.
++            val codePoint = source.readCodePointValue()
++            if (codePoint <= Char.MAX_VALUE.code) {
++                buffer[bufferOffset + total] = codePoint.toChar()
++                total++
++            } else {
++                buffer[bufferOffset + total] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                total++
++                if (total < count) {
++                    buffer[bufferOffset + total] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                    total++
++                } else {
++                    bufferedChar = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                }
++            }
++        }
++        return total
++    }
++
++    /**
++     * Fallback path mirroring the portable code-point reader ([InternalJsonReaderCodePointImpl]);
++     * used for non-[Buffer] sources and sequences straddling a segment end.
++     */
++    private fun readCodePoints(buffer: CharArray, offset: Int, count: Int): Int {
++        var i = 0
++        while (i < count && !source.exhausted()) {
++            val codePoint = source.readCodePointValue()
++            if (codePoint <= Char.MAX_VALUE.code) {
++                buffer[offset + i] = codePoint.toChar()
++                i++
++            } else {
++                buffer[offset + i] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                i++
++                if (i < count) {
++                    buffer[offset + i] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                    i++
++                } else {
++                    bufferedChar = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                }
++            }
++        }
++        return if (i > 0) i else -1
++    }
++
++    /**
++     * Decodes up to [count] characters into `buffer[offset, offset + count)` straight from the
++     * head segment of [src]. The consumed byte prefix is removed from the buffer by [readFromHead],
++     * so the lambda returns bytes consumed; the number of decoded characters is reported through
++     * [headChars].
++     *
++     * @return the number of consumed bytes, `0` if decoding must defer to the per-code-point
++     *   API (caller falls back, nothing is consumed), or `-1` if the buffer drained with nothing
++     *   decoded.
++     */
++    private fun fillFromHead(src: Buffer, buffer: CharArray, offset: Int, count: Int): Int {
++        headChars = 0
++        val result = UnsafeBufferOperations.readFromHead(src) { data, start, end ->
++            val charLimit = offset + count
++            var i = 0
++            var pos = start
++            while (pos < end) {
++                val b0 = data[pos].toInt() and 0xff
++                if (b0 < 0x80) { // plain ASCII: the overwhelmingly common case
++                    if (offset + i >= charLimit) {
++                        headChars = i
++                        return@readFromHead pos - start
++                    }
++                    buffer[offset + i++] = b0.toChar()
++                    pos++
++                    continue
++                }
++                val width = when {
++                    b0 and 0xE0 == 0xC0 -> 2
++                    b0 and 0xF0 == 0xE0 -> 3
++                    b0 and 0xF8 == 0xF0 -> 4
++                    else -> { // malformed lead byte: consume it, yield U+FFFD
++                        if (offset + i >= charLimit) {
++                            headChars = i
++                            return@readFromHead pos - start
++                        }
++                        buffer[offset + i++] = REPLACEMENT_CHAR
++                        pos++
++                        continue
++                    }
++                }
++                if (end - pos < width) { // sequence straddles the segment end: defer
++                    headChars = i
++                    return@readFromHead pos - start
++                }
++                var codePoint = when (width) {
++                    2 -> b0 and 0x1F
++                    3 -> b0 and 0x0F
++                    else -> b0 and 0x07
++                }
++                var k = 1
++                var broken = false
++                while (k < width) {
++                    val b = data[pos + k].toInt() and 0xff
++                    if (b and 0xC0 != 0x80) {
++                        // Broken continuation: consume the lead byte together with the valid
++                        // continuation bytes preceding the offending one, and yield U+FFFD.
++                        broken = true
++                        break
++                    }
++                    codePoint = codePoint shl 6 or (b and 0x3F)
++                    k++
++                }
++                if (broken) {
++                    if (offset + i >= charLimit) {
++                        headChars = i
++                        return@readFromHead pos - start
++                    }
++                    pos += k
++                    buffer[offset + i++] = REPLACEMENT_CHAR
++                    continue
++                }
++                if (isInvalidCodePoint(codePoint, width)) {
++                    // Overlong / surrogate / out of range: consume the sequence, yield U+FFFD.
++                    if (offset + i >= charLimit) {
++                        headChars = i
++                        return@readFromHead pos - start
++                    }
++                    buffer[offset + i++] = REPLACEMENT_CHAR
++                    pos += width
++                } else if (codePoint > Char.MAX_VALUE.code) {
++                    if (offset + i + 1 >= charLimit) { // no room for the surrogate pair: defer
++                        headChars = i
++                        return@readFromHead pos - start
++                    }
++                    buffer[offset + i++] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                    buffer[offset + i++] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                    pos += width
++                } else {
++                    if (offset + i >= charLimit) {
++                        headChars = i
++                        return@readFromHead pos - start
++                    }
++                    buffer[offset + i++] = codePoint.toChar()
++                    pos += width
++                }
++            }
++            headChars = i
++            pos - start
++        }
++        // readFromHead throws on an empty buffer, so it is never entered with nothing to read;
++        // a result of 0 always means "defer to the per-code-point path" (nothing consumed).
++        return result
++    }
++
++    private companion object {
++        const val REPLACEMENT_CHAR = '\uFFFD'
++        const val HIGH_SURROGATE_HEADER = 0xd800 - (0x010000 ushr 10)
++        const val LOW_SURROGATE_HEADER = 0xdc00
++        const val MAX_CODE_POINT = 0x10FFFF
++        const val MIN_SURROGATE = 0xD800
++        const val MAX_SURROGATE = 0xDFFF
++
++        /** Range checks equivalent to those [Source.readCodePointValue] applies. */
++        fun isInvalidCodePoint(codePoint: Int, width: Int): Boolean {
++            val min = when (width) {
++                2 -> 0x80
++                3 -> 0x800
++                else -> 0x10000
++            }
++            if (codePoint > MAX_CODE_POINT) return true
++            if (codePoint in MIN_SURROGATE..MAX_SURROGATE) return true
++            return codePoint < min
++        }
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/OkioStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/OkioStreams.kt
+index 968f533..ad817eb 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/OkioStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/OkioStreams.kt
+@@ -10,7 +10,7 @@ import kotlinx.serialization.json.Json
+ import kotlinx.serialization.json.internal.*
+ import kotlinx.serialization.json.okio.internal.JsonToOkioStreamWriter
+ import kotlinx.serialization.json.internal.decodeToSequenceByReader
+-import kotlinx.serialization.json.okio.internal.OkioSerialReader
++import kotlinx.serialization.json.okio.internal.okioSerialReader
+ import okio.*
+ 
+ /**
+@@ -60,7 +60,7 @@ public fun <T> Json.decodeFromBufferedSource(
+     deserializer: DeserializationStrategy<T>,
+     source: BufferedSource
+ ): T {
+-    return decodeByReader(this, deserializer, OkioSerialReader(source))
++    return decodeByReader(this, deserializer, okioSerialReader(source))
+ }
+ 
+ /**
+@@ -99,7 +99,7 @@ public fun <T> Json.decodeBufferedSourceToSequence(
+     deserializer: DeserializationStrategy<T>,
+     format: DecodeSequenceMode = DecodeSequenceMode.AUTO_DETECT
+ ): Sequence<T> {
+-    return decodeToSequenceByReader(this, OkioSerialReader(source), deserializer, format)
++    return decodeToSequenceByReader(this, okioSerialReader(source), deserializer, format)
+ }
+ 
+ /**
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..a8bffc6 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,6 +33,8 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
++internal expect fun okioSerialReader(source: BufferedSource): InternalJsonReader
++
+ internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+     override fun exhausted(): Boolean = source.exhausted()
+     override fun nextCodePoint(): Int = source.readUtf8CodePoint()
+diff --git a/formats/json-okio/jsMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJs.kt b/formats/json-okio/jsMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJs.kt
+new file mode 100644
+index 0000000..64cfeef
+--- /dev/null
++++ b/formats/json-okio/jsMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJs.kt
+@@ -0,0 +1,11 @@
++/*
++ * Copyright 2017-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package kotlinx.serialization.json.okio.internal
++
++import kotlinx.serialization.json.internal.InternalJsonReader
++import okio.BufferedSource
++
++/** JS targets use the portable code-point reader. */
++internal actual fun okioSerialReader(source: BufferedSource): InternalJsonReader = OkioSerialReader(source)
+diff --git a/formats/json-okio/jvmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJvm.kt b/formats/json-okio/jvmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJvm.kt
+new file mode 100644
+index 0000000..1ef1ee1
+--- /dev/null
++++ b/formats/json-okio/jvmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsJvm.kt
+@@ -0,0 +1,229 @@
++/*
++ * Copyright 2017-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package kotlinx.serialization.json.okio.internal
++
++import kotlinx.serialization.json.internal.InternalJsonReader
++import okio.Buffer
++import okio.BufferedSource
++import okio.Buffer.UnsafeCursor
++
++/**
++ * JVM-optimized [InternalJsonReader] over a [BufferedSource].
++ *
++ * The portable implementation ([OkioSerialReader]) reads UTF-8 one code point at a time via
++ * [BufferedSource.readUtf8CodePoint], which walks okio's segment list and performs buffer
++ * bookkeeping for every single character of the input — even though virtually all JSON payloads
++ * are plain ASCII, where one byte equals one char.
++ *
++ * This reader instead iterates the source's buffer ([BufferedSource.buffer]) directly with a
++ * reusable [UnsafeCursor] (okio's public zero-copy access API) and decodes a whole window of bytes
++ * at a time into the lexer's character buffer, consuming them with a single [Buffer.skip] per
++ * window. When the buffered data is drained, [BufferedSource.request] pulls more bytes from the
++ * underlying stream, so wrapped sources (not just plain [Buffer]s) take the fast path as well.
++ *
++ * Decoding semantics are kept identical to [BufferedSource.readUtf8CodePoint]:
++ *  - a malformed lead byte, or a sequence whose continuation bytes are broken, consumes the lead
++ *    byte together with the valid continuation bytes preceding the offending one and yields U+FFFD,
++ *  - a well-formed sequence that decodes to an out-of-range, surrogate, or overlong code point
++ *    consumes its full byte width and yields U+FFFD,
++ *  - a multi-byte sequence straddling the end of the buffered data is decoded through
++ *    [BufferedSource.readUtf8CodePoint], which pulls more bytes — or throws the same EOFException
++ *    the portable reader would if the stream ends mid-sequence.
++ */
++internal class OkioSerialReaderJvm(private val source: BufferedSource) : InternalJsonReader {
++
++    private var bufferedChar: Char? = null
++    private var cursor: UnsafeCursor? = null
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        val buffered = bufferedChar
++        if (buffered != null) {
++            buffer[bufferOffset] = buffered
++            bufferedChar = null
++            if (count == 0) return 1 // mirrors InternalJsonReaderCodePointImpl.read
++        }
++        if (count == 0) return -1
++        var total = if (buffered != null) 1 else 0
++
++        val src = source.buffer
++        while (total < count) {
++            if (src.size == 0L) {
++                if (!source.request(1)) return if (total == 0) -1 else total
++                continue
++            }
++            val fast = fillFromBuffer(src, buffer, bufferOffset + total, count - total)
++            if (fast != 0) {
++                if (fast == -1) continue // drained during fill; re-check size/request above
++                total += fast
++                continue
++            }
++            // A multi-byte sequence straddles the end of the buffered data (or the destination has
++            // room for a single char and the next code point is a surrogate pair): decode one code
++            // point through the per-code-point API, which also refills from upstream when needed.
++            val codePoint = source.readUtf8CodePoint()
++            if (codePoint <= Char.MAX_VALUE.code) {
++                buffer[bufferOffset + total] = codePoint.toChar()
++                total++
++            } else {
++                buffer[bufferOffset + total] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                total++
++                if (total < count) {
++                    buffer[bufferOffset + total] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                    total++
++                } else {
++                    bufferedChar = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                }
++            }
++        }
++        return total
++    }
++
++    /**
++     * Decodes up to [count] characters into `buffer[offset, offset + count)` straight from the head
++     * segments of [src], consuming the decoded bytes with one [Buffer.skip].
++     *
++     * @return the number of decoded characters, `0` if decoding must defer to the per-code-point
++     *   API (caller falls back), or `-1` if the buffer drained with nothing decoded.
++     */
++    private fun fillFromBuffer(src: Buffer, buffer: CharArray, offset: Int, count: Int): Int {
++        var i = 0
++        var consumedBytes = 0L
++
++        val cur = cursor ?: UnsafeCursor().also { cursor = it }
++        src.readUnsafe(cur)
++        try {
++            while (true) {
++                val window = cur.next()
++                if (window == -1) return if (i == 0) -1 else i
++                val data = checkNotNull(cur.data)
++                var pos = cur.start
++                val limit = cur.end
++                val charLimit = offset + count
++
++                while (pos < limit) {
++                    val b0 = data[pos].toInt() and 0xff
++                    if (b0 < 0x80) { // plain ASCII: the overwhelmingly common case
++                        val room = charLimit - (offset + i) // chars the destination can still take
++                        if (room == 0) {
++                            consumedBytes += (pos - cur.start)
++                            return i
++                        }
++                        // Bulk-copy the whole ASCII run ahead without per-char bounds checks.
++                        var runEnd = pos + 1 // this byte is ASCII and room >= 1
++                        val runLimit = minOf(pos + room, limit)
++                        while (runEnd < runLimit && data[runEnd].toInt() and 0x80 == 0) runEnd++
++                        var p = pos
++                        var o = offset + i
++                        while (p < runEnd) buffer[o++] = (data[p++].toInt() and 0xff).toChar()
++                        i += runEnd - pos
++                        pos = runEnd
++                        if (offset + i >= charLimit) {
++                            consumedBytes += (pos - cur.start)
++                            return i
++                        }
++                        continue
++                    }
++                    val width = when {
++                        b0 and 0xE0 == 0xC0 -> 2
++                        b0 and 0xF0 == 0xE0 -> 3
++                        b0 and 0xF8 == 0xF0 -> 4
++                        else -> { // malformed lead byte: consume it, yield U+FFFD
++                            if (offset + i >= charLimit) {
++                                consumedBytes += (pos - cur.start)
++                                return i
++                            }
++                            buffer[offset + i++] = REPLACEMENT_CHAR
++                            pos++
++                            continue
++                        }
++                    }
++                    if (limit - pos < width) { // sequence straddles the window end: defer
++                        consumedBytes += (pos - cur.start)
++                        return i
++                    }
++                    var codePoint = when (width) {
++                        2 -> b0 and 0x1F
++                        3 -> b0 and 0x0F
++                        else -> b0 and 0x07
++                    }
++                    var k = 1
++                    while (k < width) {
++                        val b = data[pos + k].toInt() and 0xff
++                        if (b and 0xC0 != 0x80) {
++                            // Broken continuation: consume the lead byte together with the valid
++                            // continuation bytes preceding the offending one, yield U+FFFD.
++                            if (offset + i >= charLimit) {
++                                consumedBytes += (pos - cur.start)
++                                return i
++                            }
++                            pos += k
++                            buffer[offset + i++] = REPLACEMENT_CHAR
++                            break
++                        }
++                        codePoint = codePoint shl 6 or (b and 0x3F)
++                        k++
++                    }
++                    if (k == width) { // fully valid sequence
++                        if (isInvalidCodePoint(codePoint, width)) {
++                            // Overlong / surrogate / out of range: consume the sequence, yield U+FFFD.
++                            if (offset + i >= charLimit) {
++                                consumedBytes += (pos - cur.start)
++                                return i
++                            }
++                            buffer[offset + i++] = REPLACEMENT_CHAR
++                            pos += width
++                        } else if (codePoint > Char.MAX_VALUE.code) {
++                            if (offset + i + 1 >= charLimit) { // no room for the surrogate pair
++                                consumedBytes += (pos - cur.start)
++                                return i
++                            }
++                            buffer[offset + i++] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                            buffer[offset + i++] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                            pos += width
++                        } else {
++                            if (offset + i >= charLimit) {
++                                consumedBytes += (pos - cur.start)
++                                return i
++                            }
++                            buffer[offset + i++] = codePoint.toChar()
++                            pos += width
++                        }
++                    }
++                    // note: k < width only after the "broken continuation" break, which advanced pos
++                }
++                consumedBytes += (limit - cur.start)
++            }
++        } finally {
++            if (consumedBytes > 0L) src.skip(consumedBytes)
++            // Detach so the cached cursor can be re-attached on the next fill
++            // (UnsafeCursor.readUnsafe throws "already attached" otherwise).
++            cur.close()
++        }
++    }
++
++    private companion object {
++        const val REPLACEMENT_CHAR = '\uFFFD'
++        const val HIGH_SURROGATE_HEADER = 0xd800 - (0x010000 ushr 10)
++        const val LOW_SURROGATE_HEADER = 0xdc00
++        const val MAX_CODE_POINT = 0x10FFFF
++        const val MIN_SURROGATE = 0xD800
++        const val MAX_SURROGATE = 0xDFFF
++
++        /** Range checks equivalent to those [BufferedSource.readUtf8CodePoint] applies. */
++        fun isInvalidCodePoint(codePoint: Int, width: Int): Boolean {
++            val min = when (width) {
++                2 -> 0x80
++                3 -> 0x800
++                else -> 0x10000
++            }
++            if (codePoint > MAX_CODE_POINT) return true
++            if (codePoint in MIN_SURROGATE..MAX_SURROGATE) return true
++            return codePoint < min
++        }
++    }
++}
++
++/** On JVM, decode through the segment-direct reader; other platforms use the code-point loop. */
++internal actual fun okioSerialReader(source: BufferedSource): InternalJsonReader = OkioSerialReaderJvm(source)
+diff --git a/formats/json-okio/nativeMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsNative.kt b/formats/json-okio/nativeMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsNative.kt
+new file mode 100644
+index 0000000..8e8fea7
+--- /dev/null
++++ b/formats/json-okio/nativeMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsNative.kt
+@@ -0,0 +1,11 @@
++/*
++ * Copyright 2017-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package kotlinx.serialization.json.okio.internal
++
++import kotlinx.serialization.json.internal.InternalJsonReader
++import okio.BufferedSource
++
++/** Native targets use the portable code-point reader. */
++internal actual fun okioSerialReader(source: BufferedSource): InternalJsonReader = OkioSerialReader(source)
+diff --git a/formats/json-okio/wasmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsWasm.kt b/formats/json-okio/wasmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsWasm.kt
+new file mode 100644
+index 0000000..d6eacf0
+--- /dev/null
++++ b/formats/json-okio/wasmMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreamsWasm.kt
+@@ -0,0 +1,11 @@
++/*
++ * Copyright 2017-2026 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package kotlinx.serialization.json.okio.internal
++
++import kotlinx.serialization.json.internal.InternalJsonReader
++import okio.BufferedSource
++
++/** Wasm targets use the portable code-point reader. */
++internal actual fun okioSerialReader(source: BufferedSource): InternalJsonReader = OkioSerialReader(source)
+diff --git a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+index f9b73a4..8f6b28e 100644
+--- a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
++++ b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+@@ -170,39 +170,34 @@ internal open class ReaderJsonLexer(
+ 
+     override fun consumeKeyString(): String {
+         /*
+-         * For strings we assume that escaped symbols are rather an exception, so firstly
+-         * we optimistically scan for closing quote via intrinsified and blazing-fast 'indexOf',
+-         * than do our pessimistic check for backslash and fallback to slow-path if necessary.
++         * For strings we assume that escaped symbols are rather an exception, so we optimistically
++         * scan for the closing quote, checking for escape sequences in the same single pass
++         * (a CharArray cannot benefit from String.indexOf intrinsics, so a fused scan is fastest).
+          */
+         consumeNextToken(STRING)
+-        var current = currentPosition
+-        val closingQuote = indexOf('"', current)
+-        if (closingQuote == -1) {
+-            current = prefetchOrEof(current)
+-            if (current == -1) fail(TC_STRING)
+-            // it's also possible just to resize buffer,
+-            // instead of falling back to slow path,
+-            // not sure what is better
+-            else return consumeString(source, currentPosition, current)
+-        }
+-        // Now we _optimistically_ know where the string ends (it might have been an escaped quote)
+-        for (i in current until closingQuote) {
+-            // Encountered escape sequence, should fallback to "slow" path and symmbolic scanning
+-            if (source[i] == STRING_ESC) {
++        val current = currentPosition
++        val src = source
++        val len = src.length
++        var i = current
++        while (i < len) {
++            val c = src[i]
++            if (c == STRING) {
++                // Unescaped string: the fast path
++                currentPosition = i + 1
++                return substring(current, i)
++            }
++            if (c == STRING_ESC) {
++                // Encountered escape sequence, should fallback to "slow" path and symbolic scanning
+                 return consumeString(source, currentPosition, i)
+             }
++            i++
+         }
+-        this.currentPosition = closingQuote + 1
+-        return substring(current, closingQuote)
++        // No closing quote within the currently buffered data: take the slow path and let it
++        // reload the buffer as it goes (it is also possible just to resize the buffer instead,
++        // not sure what is better)
++        return consumeString(source, current, current)
+     }
+ 
+-    override fun indexOf(char: Char, startPos: Int): Int {
+-        val src = source
+-        for (i in startPos until src.length) {
+-            if (src[i] == char) return i
+-        }
+-        return -1
+-    }
+ 
+     override fun substring(startPos: Int, endPos: Int): String {
+         return source.substring(startPos, endPos)

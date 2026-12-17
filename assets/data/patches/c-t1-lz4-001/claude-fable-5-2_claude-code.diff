@@ -1,0 +1,120 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+index ee915ca7..3f4ddc00 100644
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -718,6 +718,10 @@ unsigned LZ4_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* pInLimit)
+ **************************************/
+ static const int LZ4_64Klimit = ((64 KB) + (MFLIMIT-1));
+ static const U32 LZ4_skipTrigger = 6;  /* Increase this value ==> compression run slower on incompressible data */
++/* A reused table (not cleared) starts full of stale indexes, which get replaced as input is scanned.
++ * Below this amount of data (in bytes), (almost) all candidates are still stale : see dictSmall.
++ * Beyond, stale and valid candidates are interleaved : see dictSmallMixed. */
++static const U32 LZ4_staleMixThreshold = 384;
+ 
+ 
+ /*-************************************
+@@ -749,7 +753,27 @@ typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
+  *                   ->dictCtx->hashTable.
+  */
+ typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
+-typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
++
++/**
++ * This enum tells whether the table may hold stale indexes,
++ * referring to positions before the valid prefix or dictionary
++ * (below prefixIdxLimit), which must not be selected as matches.
++ *
++ * - noDictIssue     : no such index.
++ * - dictSmall       : stale indexes are detected by testing the index
++ *                     before reading the candidate.
++ *                     Fastest when (almost) all indexes are stale,
++ *                     since the test is then well predicted.
++ * - dictSmallMixed  : stale indexes are redirected to the lowest valid
++ *                     position, and only tested once 4 bytes match.
++ *                     This removes a branch which is unpredictable
++ *                     when stale and valid indexes are interleaved,
++ *                     typically while a reused table gets refilled.
++ *                     Only for a single memory segment
++ *                     (noDict or withPrefix64k).
++ * Both dictSmall modes select the same matches.
++ */
++typedef enum { noDictIssue = 0, dictSmall, dictSmallMixed } dictIssue_directive;
+ 
+ 
+ /*-************************************
+@@ -967,7 +991,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+         (dictDirective == usingDictCtx) ? startIndex - dictCtx->currentOffset : 0;   /* make indexes in dictCtx comparable with indexes in current context */
+ 
+     int const maybe_extMem = (dictDirective == usingExtDict) || (dictDirective == usingDictCtx);
+-    U32 const prefixIdxLimit = startIndex - dictSize;   /* used when dictDirective == dictSmall */
++    U32 const prefixIdxLimit = startIndex - dictSize;   /* used when dictIssue != noDictIssue */
+     const BYTE* const dictEnd = dictionary ? dictionary + dictSize : dictionary;
+     const BYTE* anchor = (const BYTE*) source;
+     const BYTE* const iend = ip + inputSize;
+@@ -991,6 +1015,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+     assert(ip != NULL);
+     if (tableType == byU16) assert(inputSize<LZ4_64Klimit);  /* Size too large (not within 64K limit) */
+     if (tableType == byPtr) assert(dictDirective==noDict);   /* only supported use case with byPtr */
++    if (dictIssue == dictSmallMixed) assert(!maybe_extMem && tableType != byPtr);
+     /* If init conditions are not met, we don't have to mark stream
+      * as having dirty context, since no action was taken yet */
+     if (outputDirective == fillOutput && maxOutputSize < 1) { return 0; } /* Impossible to store anything */
+@@ -1089,6 +1114,10 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                         match = base + matchIndex;
+                         lowLimit = (const BYTE*)source;
+                     }
++                } else if (dictIssue == dictSmallMixed) {
++                    /* a stale index reads the start of the prefix instead :
++                     * always readable, and (matchIndex < prefixIdxLimit) is tested later */
++                    match = base + ((matchIndex < prefixIdxLimit) ? prefixIdxLimit : matchIndex);
+                 } else {   /* single continuous memory segment */
+                     match = base + matchIndex;
+                 }
+@@ -1096,7 +1125,8 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                 LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+ 
+                 DEBUGLOG(7, "candidate at pos=%u  (offset=%u \n", matchIndex, current - matchIndex);
+-                if ((dictIssue == dictSmall) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
++                if ((dictIssue == dictSmallMixed) && (LZ4_read32(match) != LZ4_read32(ip))) { continue; }
++                if ((dictIssue != noDictIssue) && (matchIndex < prefixIdxLimit)) { continue; }    /* match outside of valid area */
+                 assert(matchIndex < current);
+                 if ( ((tableType != byU16) || (LZ4_DISTANCE_MAX < LZ4_DISTANCE_ABSOLUTE_MAX))
+                   && (matchIndex+LZ4_DISTANCE_MAX < current)) {
+@@ -1288,12 +1318,15 @@ _next_match:
+                     match = base + matchIndex;
+                     lowLimit = (const BYTE*)source;   /* required for match length counter */
+                 }
++            } else if (dictIssue == dictSmallMixed) {
++                match = base + ((matchIndex < prefixIdxLimit) ? prefixIdxLimit : matchIndex);
+             } else {   /* single memory segment */
+                 match = base + matchIndex;
+             }
+             LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+             assert(matchIndex < current);
+-            if ( ((dictIssue==dictSmall) ? (matchIndex >= prefixIdxLimit) : 1)
++            if ( ((dictIssue==dictSmallMixed) ? (LZ4_read32(match) == LZ4_read32(ip)) : 1)
++              && ((dictIssue!=noDictIssue) ? (matchIndex >= prefixIdxLimit) : 1)
+               && (((tableType==byU16) && (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ? 1 : (matchIndex+LZ4_DISTANCE_MAX >= current))
+               && (LZ4_read32(match) == LZ4_read32(ip)) ) {
+                 token=op++;
+@@ -1755,9 +1788,17 @@ int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
+ 
+     /* prefix mode : source data follows dictionary */
+     if (dictEnd == source) {
+-        if ((streamPtr->dictSize < 64 KB) && (streamPtr->dictSize < streamPtr->currentOffset))
+-            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, dictSmall, acceleration);
+-        else
++        if ((streamPtr->dictSize < 64 KB) && (streamPtr->dictSize < streamPtr->currentOffset)) {
++            /* The table may hold stale indexes, typically when the stream is reused
++             * (LZ4_resetStream_fast() doesn't clear the table).
++             * As long as few positions got inserted since the stream started,
++             * they are almost all stale. Beyond that, stale and valid indexes are mixed. */
++            if (streamPtr->dictSize + (U32)inputSize < LZ4_staleMixThreshold)
++                return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, dictSmall, acceleration);
++            if (maxOutputSize >= LZ4_compressBound(inputSize))   /* compression success is guaranteed */
++                return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, 0, notLimited, tableType, withPrefix64k, dictSmallMixed, acceleration);
++            return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, dictSmallMixed, acceleration);
++        } else
+             return LZ4_compress_generic(streamPtr, source, dest, inputSize, NULL, maxOutputSize, limitedOutput, tableType, withPrefix64k, noDictIssue, acceleration);
+     }
+ 

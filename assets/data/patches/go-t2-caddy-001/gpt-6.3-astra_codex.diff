@@ -1,0 +1,703 @@
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..97c7110 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -15,86 +15,303 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"bytes"
++	"io"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"path"
++	"strconv"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/caddyserver/caddy/v2"
++	"golang.org/x/net/http/httpguts"
+ )
+ 
+ // TODO: A simple way to format or escape or encode each value would be nice
+ // ... TODO: Should we just use templates? :-/ yeesh...
+ 
++type bufferedReplacer interface {
++	MapWithFastPath(caddy.ReplacementsFunc, func(string, string, *bytes.Buffer) (string, bool))
++	WriteReplaced(io.Writer, string, string) (int, error)
++}
++
+ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
+-	httpVars := func() map[string]string {
+-		m := make(map[string]string)
+-		if req != nil {
+-			m["http.request.host"] = func() string {
+-				host, _, err := net.SplitHostPort(req.Host)
+-				if err != nil {
+-					return req.Host // OK; there probably was no port
+-				}
+-				return host
+-			}()
+-			m["http.request.hostport"] = req.Host // may include both host and port
+-			m["http.request.method"] = req.Method
+-			m["http.request.port"] = func() string {
+-				// if there is no port, there will be an error; in
+-				// that case, port is the empty string anyway
+-				_, port, _ := net.SplitHostPort(req.Host)
+-				return port
+-			}()
+-			m["http.request.scheme"] = func() string {
+-				if req.TLS != nil {
+-					return "https"
+-				}
+-				return "http"
+-			}()
+-			m["http.request.uri"] = req.URL.RequestURI()
+-			m["http.request.uri.path"] = req.URL.Path
+-			m["http.request.uri.path.file"] = func() string {
+-				_, file := path.Split(req.URL.Path)
+-				return file
+-			}()
+-			m["http.request.uri.path.dir"] = func() string {
+-				dir, _ := path.Split(req.URL.Path)
+-				return dir
+-			}()
+-			m["http.request.uri.query"] = req.URL.RawQuery
+-
+-			for param, vals := range req.URL.Query() {
+-				m["http.request.uri.query."+param] = strings.Join(vals, ",")
+-			}
+-			for field, vals := range req.Header {
+-				m["http.request.header."+strings.ToLower(field)] = strings.Join(vals, ",")
+-			}
+-			for _, cookie := range req.Cookies() {
+-				m["http.request.cookie."+cookie.Name] = cookie.Value
+-			}
++	vars := &httpVars{req: req, resp: w}
++	if mapper, ok := repl.(bufferedReplacer); ok {
++		mapper.MapWithFastPath(vars.all, vars.tryReplace)
++	} else {
++		repl.Map(vars.all)
++	}
++}
+ 
+-			hostLabels := strings.Split(req.Host, ".")
+-			for i, label := range hostLabels {
+-				key := fmt.Sprintf("http.request.host.labels.%d", len(hostLabels)-i-1)
+-				m[key] = label
+-			}
++type httpVars struct {
++	req  *http.Request
++	resp http.ResponseWriter
++
++	mu            sync.Mutex
++	rawQuery      string
++	params        url.Values
++	queryHasBrace bool
++}
++
++type httpLookup struct {
++	*httpVars
++	query          url.Values
++	queryHasBrace  bool
++	cookies        []*http.Cookie
++	requestFields  headerLookup
++	responseFields headerLookup
++	uri            string
++	hostLabels     []string
++	pathParts      []string
++}
+ 
+-			pathParts := strings.Split(req.URL.Path, "/")
+-			for i, label := range pathParts {
+-				key := fmt.Sprintf("http.request.uri.path.%d", i)
+-				m[key] = label
++const (
++	requestHeaderPrefix  = "http.request.header."
++	responseHeaderPrefix = "http.response.header."
++	queryPrefix          = "http.request.uri.query."
++	cookiePrefix         = "http.request.cookie."
++	hostLabelPrefix      = "http.request.host.labels."
++	pathPartPrefix       = "http.request.uri.path."
++)
++
++func (vars *httpVars) tryReplace(input, empty string, dst *bytes.Buffer) (string, bool) {
++	lookup := httpLookup{httpVars: vars}
++	var local bytes.Buffer
++	if dst == nil {
++		dst = &local
++	}
++	var written int
++	for pos := 0; pos < len(input); {
++		start := strings.Index(input[pos:], "{http.")
++		if start < 0 {
++			break
++		}
++		start += pos
++		end := strings.IndexByte(input[start:], '}')
++		if end < 0 {
++			break
++		}
++		end += start
++		pos = end + 1
++		key := input[start+1 : end]
++		if strings.IndexByte(key, '{') >= 0 {
++			return "", false
++		}
++		val, ok := lookup.get(key)
++		if !ok {
++			continue
++		}
++		if val == "" {
++			val = empty
++		}
++		if strings.IndexByte(val, '{') >= 0 || strings.IndexByte(val, '}') >= 0 {
++			return "", false
++		}
++		if start == 0 && pos == len(input) {
++			return val, true
++		}
++		dst.WriteString(input[written:start])
++		dst.WriteString(val)
++		written = pos
++	}
++	if lookup.queryHasBrace || lookup.requestFields.hasBrace || lookup.responseFields.hasBrace {
++		return "", false
++	}
++	if written == 0 {
++		return input, true
++	}
++	dst.WriteString(input[written:])
++	if dst == &local {
++		return local.String(), true
++	}
++	return "", true
++}
++
++func (vars *httpVars) queryParams() (url.Values, bool) {
++	vars.mu.Lock()
++	defer vars.mu.Unlock()
++	if vars.params == nil || vars.rawQuery != vars.req.URL.RawQuery {
++		vars.params = vars.req.URL.Query()
++		vars.rawQuery = vars.req.URL.RawQuery
++		vars.queryHasBrace = false
++		for name := range vars.params {
++			if strings.IndexByte(name, '}') >= 0 {
++				vars.queryHasBrace = true
++				break
+ 			}
+ 		}
++	}
++	return vars.params, vars.queryHasBrace
++}
+ 
+-		if w != nil {
+-			for field, vals := range w.Header() {
+-				m["http.response.header."+strings.ToLower(field)] = strings.Join(vals, ",")
++func (vars *httpLookup) get(key string) (string, bool) {
++	if vars.resp != nil && strings.HasPrefix(key, responseHeaderPrefix) {
++		return vars.responseFields.get(vars.resp.Header(), key[len(responseHeaderPrefix):])
++	}
++	req := vars.req
++	if req == nil {
++		return "", false
++	}
++	switch key {
++	case "http.request.host":
++		host, _, err := net.SplitHostPort(req.Host)
++		if err != nil {
++			return req.Host, true
++		}
++		return host, true
++	case "http.request.hostport":
++		return req.Host, true
++	case "http.request.method":
++		return req.Method, true
++	case "http.request.port":
++		_, port, _ := net.SplitHostPort(req.Host)
++		return port, true
++	case "http.request.scheme":
++		if req.TLS != nil {
++			return "https", true
++		}
++		return "http", true
++	case "http.request.uri":
++		if vars.uri == "" {
++			vars.uri = req.URL.RequestURI()
++		}
++		return vars.uri, true
++	case "http.request.uri.path":
++		return req.URL.Path, true
++	case "http.request.uri.path.file":
++		_, file := path.Split(req.URL.Path)
++		return file, true
++	case "http.request.uri.path.dir":
++		dir, _ := path.Split(req.URL.Path)
++		return dir, true
++	case "http.request.uri.query":
++		return req.URL.RawQuery, true
++	}
++	switch {
++	case strings.HasPrefix(key, requestHeaderPrefix):
++		return vars.requestFields.get(req.Header, key[len(requestHeaderPrefix):])
++	case strings.HasPrefix(key, queryPrefix):
++		if vars.query == nil {
++			vars.query, vars.queryHasBrace = vars.queryParams()
++		}
++		vals, ok := vars.query[key[len(queryPrefix):]]
++		return strings.Join(vals, ","), ok
++	case strings.HasPrefix(key, cookiePrefix):
++		name := key[len(cookiePrefix):]
++		if vars.cookies == nil {
++			vars.cookies = req.Cookies()
++		}
++		for index := len(vars.cookies) - 1; index >= 0; index-- {
++			if vars.cookies[index].Name == name {
++				return vars.cookies[index].Value, true
+ 			}
+ 		}
++	case strings.HasPrefix(key, hostLabelPrefix):
++		if vars.hostLabels == nil {
++			vars.hostLabels = strings.Split(req.Host, ".")
++		}
++		return indexedPart(vars.hostLabels, key[len(hostLabelPrefix):], true)
++	case strings.HasPrefix(key, pathPartPrefix):
++		if vars.pathParts == nil {
++			vars.pathParts = strings.Split(req.URL.Path, "/")
++		}
++		return indexedPart(vars.pathParts, key[len(pathPartPrefix):], false)
++	}
++	return "", false
++}
+ 
+-		return m
++func indexedPart(parts []string, suffix string, reverse bool) (string, bool) {
++	index, err := strconv.Atoi(suffix)
++	if err != nil || index < 0 || index >= len(parts) || strconv.Itoa(index) != suffix {
++		return "", false
+ 	}
++	if reverse {
++		index = len(parts) - 1 - index
++	}
++	return parts[index], true
++}
+ 
+-	repl.Map(httpVars)
++type headerLookup struct {
++	checked      bool
++	hasBrace     bool
++	nonCanonical http.Header
++}
++
++func (fields *headerLookup) get(header http.Header, name string) (string, bool) {
++	key := []byte(name)
++	upper := true
++	for index, ch := range key {
++		if ch >= 'A' && ch <= 'Z' {
++			return "", false
++		}
++		if ch >= 128 {
++			if strings.ToLower(name) != name {
++				return "", false
++			}
++			break
++		}
++		if upper && ch >= 'a' && ch <= 'z' {
++			key[index] -= 'a' - 'A'
++		}
++		upper = ch == '-'
++	}
++	if vals, ok := header[string(key)]; ok {
++		return strings.Join(vals, ","), true
++	}
++	if !fields.checked {
++		for field, vals := range header {
++			if http.CanonicalHeaderKey(field) != field || !httpguts.ValidHeaderFieldName(field) {
++				if strings.IndexByte(field, '}') >= 0 {
++					fields.hasBrace = true
++				}
++				if fields.nonCanonical == nil {
++					fields.nonCanonical = make(http.Header)
++				}
++				fields.nonCanonical[strings.ToLower(field)] = vals
++			}
++		}
++		fields.checked = true
++	}
++	vals, ok := fields.nonCanonical[name]
++	return strings.Join(vals, ","), ok
++}
++
++func (vars *httpVars) all() map[string]string {
++	values := make(map[string]string)
++	if req := vars.req; req != nil {
++		lookup := httpLookup{httpVars: vars}
++		for _, key := range []string{
++			"http.request.host", "http.request.hostport", "http.request.method",
++			"http.request.port", "http.request.scheme", "http.request.uri",
++			"http.request.uri.path", "http.request.uri.path.file",
++			"http.request.uri.path.dir", "http.request.uri.query",
++		} {
++			values[key], _ = lookup.get(key)
++		}
++		for param, vals := range req.URL.Query() {
++			values[queryPrefix+param] = strings.Join(vals, ",")
++		}
++		for field, vals := range req.Header {
++			values[requestHeaderPrefix+strings.ToLower(field)] = strings.Join(vals, ",")
++		}
++		for _, cookie := range req.Cookies() {
++			values[cookiePrefix+cookie.Name] = cookie.Value
++		}
++		labels := strings.Split(req.Host, ".")
++		for index, label := range labels {
++			values[hostLabelPrefix+strconv.Itoa(len(labels)-index-1)] = label
++		}
++		for index, part := range strings.Split(req.URL.Path, "/") {
++			values[pathPartPrefix+strconv.Itoa(index)] = part
++		}
++	}
++	if vars.resp != nil {
++		for field, vals := range vars.resp.Header() {
++			values[responseHeaderPrefix+strings.ToLower(field)] = strings.Join(vals, ",")
++		}
++	}
++	return values
+ }
+diff --git a/modules/caddyhttp/routes.go b/modules/caddyhttp/routes.go
+index b0672b1..eecf28c 100644
+--- a/modules/caddyhttp/routes.go
++++ b/modules/caddyhttp/routes.go
+@@ -34,6 +34,7 @@ type ServerRoute struct {
+ 	// decoded values
+ 	matcherSets []MatcherSet
+ 	handlers    []MiddlewareHandler
++	compiled    HandlerFunc
+ }
+ 
+ // Empty returns true if the route has all zero/default values.
+@@ -101,6 +102,7 @@ func (routes RouteList) Provision(ctx caddy.Context) error {
+ 			routes[i].handlers = append(routes[i].handlers, mh.(MiddlewareHandler))
+ 		}
+ 		routes[i].Handle = nil // allow GC to deallocate - TODO: Does this help?
++		routes[i].compiled = routes[i].wrap(emptyHandler)
+ 	}
+ 	return nil
+ }
+@@ -112,10 +114,11 @@ func (routes RouteList) BuildCompositeRoute(req *http.Request) Handler {
+ 		return emptyHandler
+ 	}
+ 
+-	var mid []Middleware
++	matched := make([]*ServerRoute, 0, 8)
+ 	groups := make(map[string]struct{})
+ 
+-	for _, route := range routes {
++	for index := range routes {
++		route := &routes[index]
+ 		// route must match at least one of the matcher sets
+ 		if !route.anyMatcherSetMatches(req) {
+ 			continue
+@@ -134,15 +137,8 @@ func (routes RouteList) BuildCompositeRoute(req *http.Request) Handler {
+ 			groups[route.Group] = struct{}{}
+ 		}
+ 
+-		// apply the rest of the route
+-		for _, mh := range route.handlers {
+-			// we have to be sure to wrap mh outside
+-			// of our current stack frame so that the
+-			// reference to this mh isn't overwritten
+-			// on the next iteration, leaving the last
+-			// middleware in the chain as the ONLY
+-			// middleware in the chain!
+-			mid = append(mid, wrapMiddleware(mh))
++		if len(route.handlers) > 0 {
++			matched = append(matched, route)
+ 		}
+ 
+ 		// if this route is supposed to be last, don't
+@@ -154,13 +150,25 @@ func (routes RouteList) BuildCompositeRoute(req *http.Request) Handler {
+ 
+ 	// build the middleware chain, with the responder at the end
+ 	stack := emptyHandler
+-	for i := len(mid) - 1; i >= 0; i-- {
+-		stack = mid[i](stack)
++	for index := len(matched) - 1; index >= 0; index-- {
++		route := matched[index]
++		if index == len(matched)-1 && route.compiled != nil {
++			stack = route.compiled
++		} else {
++			stack = route.wrap(stack)
++		}
+ 	}
+ 
+ 	return stack
+ }
+ 
++func (sr *ServerRoute) wrap(stack HandlerFunc) HandlerFunc {
++	for index := len(sr.handlers) - 1; index >= 0; index-- {
++		stack = wrapMiddleware(sr.handlers[index])(stack)
++	}
++	return stack
++}
++
+ // wrapMiddleware wraps m such that it can be correctly
+ // appended to a list of middleware. We can't do this
+ // directly in a loop because it relies on a reference
+diff --git a/modules/caddyhttp/server.go b/modules/caddyhttp/server.go
+index d79d8d3..e419d6d 100644
+--- a/modules/caddyhttp/server.go
++++ b/modules/caddyhttp/server.go
+@@ -119,10 +119,9 @@ func (s *Server) executeCompositeRoute(w http.ResponseWriter, r *http.Request, r
+ 		// changed version of the request, so compile
+ 		// the handler stack anew in each iteration
+ 		stack := routeList.BuildCompositeRoute(r)
+-		stack = s.wrapPrimaryRoute(stack)
+ 
+ 		// only loop if rehandling is required
+-		err = stack.ServeHTTP(w, r)
++		err = s.enforcementHandler(w, r, stack)
+ 		if err != ErrRehandle {
+ 			break
+ 		}
+@@ -133,14 +132,6 @@ func (s *Server) executeCompositeRoute(w http.ResponseWriter, r *http.Request, r
+ 	return err
+ }
+ 
+-// wrapPrimaryRoute wraps stack (a compiled middleware handler chain)
+-// in s.enforcementHandler which performs crucial security checks, etc.
+-func (s *Server) wrapPrimaryRoute(stack Handler) Handler {
+-	return HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+-		return s.enforcementHandler(w, r, stack)
+-	})
+-}
+-
+ // enforcementHandler is an implicit middleware which performs
+ // standard checks before executing the HTTP middleware chain.
+ func (s *Server) enforcementHandler(w http.ResponseWriter, r *http.Request, next Handler) error {
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..9fe9b02 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,7 +15,7 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -44,13 +44,18 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 	r.Close = s.Close
+ 
+ 	// set all headers
++	var count int
++	for _, vals := range s.Headers {
++		count += len(vals)
++	}
++	values := make([]string, count)
+ 	for field, vals := range s.Headers {
+ 		field = repl.ReplaceAll(field, "")
+-		newVals := make([]string, len(vals))
+-		for i := range vals {
+-			newVals[i] = repl.ReplaceAll(vals[i], "")
++		for index, val := range vals {
++			values[index] = repl.ReplaceAll(val, "")
+ 		}
+-		w.Header()[field] = newVals
++		w.Header()[field] = values[:len(vals):len(vals)]
++		values = values[len(vals):]
+ 	}
+ 
+ 	// do not allow Go to sniff the content-type
+@@ -73,7 +78,11 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 
+ 	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		if buffered, ok := repl.(bufferedReplacer); ok {
++			buffered.WriteReplaced(w, s.Body, "")
++		} else {
++			io.WriteString(w, repl.ReplaceAll(s.Body, ""))
++		}
+ 	}
+ 
+ 	return nil
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..dbcc003 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -15,10 +15,13 @@
+ package caddy
+ 
+ import (
++	"bytes"
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"sync"
+ )
+ 
+ // Replacer can replace values in strings.
+@@ -31,30 +34,35 @@ type Replacer interface {
+ 
+ // NewReplacer returns a new Replacer.
+ func NewReplacer() Replacer {
+-	rep := &replacer{
+-		static: make(map[string]string),
+-	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
+-		func() map[string]string { return rep.static },
+-	}
+-	return rep
++	return new(replacer)
+ }
+ 
+ type replacer struct {
+-	providers []ReplacementsFunc
++	providers []replacementProvider
+ 	static    map[string]string
+ }
+ 
++type replacementProvider struct {
++	all        ReplacementsFunc
++	tryReplace func(input, empty string, dst *bytes.Buffer) (string, bool)
++}
++
+ // Map augments the map of replacements with those returned
+ // by the given replacements function. The function is only
+ // executed at replace-time.
+ func (r *replacer) Map(replacements func() map[string]string) {
+-	r.providers = append(r.providers, replacements)
++	r.MapWithFastPath(replacements, nil)
++}
++
++func (r *replacer) MapWithFastPath(all ReplacementsFunc, tryReplace func(string, string, *bytes.Buffer) (string, bool)) {
++	r.providers = append(r.providers, replacementProvider{all: all, tryReplace: tryReplace})
+ }
+ 
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
++	if r.static == nil {
++		r.static = make(map[string]string)
++	}
+ 	r.static[variable] = value
+ }
+ 
+@@ -71,13 +79,65 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ 	if !strings.Contains(input, phOpen) {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
+-			if val == "" {
+-				val = empty
+-			}
+-			input = strings.ReplaceAll(input, phOpen+key+phClose, val)
++	return r.replaceAll(input, empty, nil)
++}
++
++var replacementBuffers = sync.Pool{New: func() interface{} { return new(bytes.Buffer) }}
++
++func (r *replacer) WriteReplaced(w io.Writer, input, empty string) (int, error) {
++	if !strings.Contains(input, phOpen) {
++		return io.WriteString(w, input)
++	}
++	buf := replacementBuffers.Get().(*bytes.Buffer)
++	result := r.replaceAll(input, empty, buf)
++	var written int
++	var err error
++	if buf.Len() == 0 {
++		written, err = io.WriteString(w, result)
++	} else {
++		written, err = w.Write(buf.Bytes())
++	}
++	if buf.Cap() <= 256*1024 {
++		buf.Reset()
++		replacementBuffers.Put(buf)
++	}
++	return written, err
++}
++
++func (r *replacer) replaceAll(input, empty string, dst *bytes.Buffer) string {
++	if env := strings.Contains(input, "{env."); env || strings.Contains(input, "{system.") {
++		input = replaceFromMap(input, empty, defaultReplacements(input, env))
++	}
++	if len(r.static) > 0 {
++		input = replaceFromMap(input, empty, r.static)
++	}
++	for index, provider := range r.providers {
++		if index == len(r.providers)-1 {
++			return provider.replace(input, empty, dst)
+ 		}
++		input = provider.replace(input, empty, nil)
++	}
++	return input
++}
++
++func (provider replacementProvider) replace(input, empty string, dst *bytes.Buffer) string {
++	if provider.tryReplace != nil {
++		if result, ok := provider.tryReplace(input, empty, dst); ok {
++			return result
++		}
++		if dst != nil {
++			dst.Reset()
++		}
++	}
++	return replaceFromMap(input, empty, provider.all())
++}
++
++func replaceFromMap(input, empty string, replacements map[string]string) string {
++	for key, val := range replacements {
++		if val == "" {
++			val = empty
++		}
++		input = strings.ReplaceAll(input, phOpen+key+phClose, val)
+ 	}
+ 	return input
+ }
+@@ -88,25 +148,29 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ // the most current values are mapped.
+ type ReplacementsFunc func() map[string]string
+ 
+-var defaultReplacements = func() map[string]string {
++func defaultReplacements(input string, env bool) map[string]string {
+ 	m := map[string]string{
+-		"system.hostname": func() string {
+-			// OK if there is an error; just return empty string
+-			name, _ := os.Hostname()
+-			return name
+-		}(),
+ 		"system.slash": string(filepath.Separator),
+ 		"system.os":    runtime.GOOS,
+ 		"system.arch":  runtime.GOARCH,
+ 	}
++	if env || strings.Contains(input, "{system.hostname}") {
++		// OK if there is an error; just return empty string
++		name, _ := os.Hostname()
++		m["system.hostname"] = name
++		env = env || name == "" || strings.ContainsAny(name, "{}")
++	}
++	if !env {
++		return m
++	}
+ 
+ 	// add environment variables
+ 	for _, keyval := range os.Environ() {
+-		parts := strings.SplitN(keyval, "=", 2)
+-		if len(parts) != 2 {
++		sep := strings.IndexByte(keyval, '=')
++		if sep < 0 {
+ 			continue
+ 		}
+-		m["env."+strings.ToLower(parts[0])] = parts[1]
++		m["env."+strings.ToLower(keyval[:sep])] = keyval[sep+1:]
+ 	}
+ 
+ 	return m

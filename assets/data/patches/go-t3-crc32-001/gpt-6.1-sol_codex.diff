@@ -1,0 +1,677 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..29d9b32 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -7,17 +7,28 @@ package crc32
+ // This file contains the code to call the SSE 4.2 version of the Castagnoli
+ // and IEEE CRC.
+ 
+-// haveSSE41/haveSSE42/haveCLMUL are defined in crc_amd64.s and use
+-// CPUID to test for SSE 4.1, 4.2 and CLMUL support.
++// The assembly feature checks use CPUID, and XGETBV for AVX OS support.
+ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
++func haveAVX() bool
++func haveSlowCLMUL() bool
+ 
+-// castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
++// castagnoliSSE42 uses CRC32 for small inputs and dispatches larger inputs
++// to the parallel implementations when their instructions are available.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
++// castagnoliSSE42CLMUL processes three independent CRC32 chains and uses
++// carry-less multiplication to combine them. Requires SSE4.2 and PCLMULQDQ.
++//go:noescape
++func castagnoliSSE42CLMUL(crc uint32, p []byte) uint32
++
++// castagnoliSSE42Hybrid runs CRC32 and 128-bit polynomial folding in
++// parallel. Requires SSE4.2, PCLMULQDQ and AVX, including OS support.
++//go:noescape
++func castagnoliSSE42Hybrid(crc uint32, p []byte) uint32
++
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+@@ -25,6 +36,53 @@ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
++var useFastCastagnoli = sse42 && haveCLMUL()
++var useHybridCastagnoli = useFastCastagnoli && haveAVX()
++var slowCLMUL = haveSlowCLMUL()
++
++// Each entry contains the multipliers for advancing a raw CRC by 2*n and
++// n bytes, where n = 8*(index+1). CRC32Q(0, clmul(crc, multiplier))
++// performs the advance. The extra eight bytes are supplied by CRC32Q.
++// These input-independent polynomial constants are initialized once and
++// only read by the assembly implementations.
++var castagnoliFactors [2048][2]uint64
++
++// Hybrid entries hold shifts by 5*n, 4*n, ..., n, with n = 64*(index+1).
++// The sixth word pads each entry for three 16-byte loads.
++var castagnoliHybridFactors [256][6]uint64
++
++func init() {
++	if !useFastCastagnoli {
++		return
++	}
++	tab := makeTable(Castagnoli)
++	advance := func(crc uint32, n int) uint32 {
++		for i := 0; i < n; i++ {
++			crc = tab[byte(crc)] ^ (crc >> 8)
++		}
++		return crc
++	}
++	a, b := uint32(1), advance(1, 8)
++	for i := range castagnoliFactors {
++		castagnoliFactors[i][0] = uint64(b)
++		castagnoliFactors[i][1] = uint64(a)
++		a = advance(a, 8)
++		b = advance(b, 16)
++	}
++	if !useHybridCastagnoli {
++		return
++	}
++	var factors [5]uint32
++	for j := range factors {
++		factors[j] = advance(1, 64*(5-j)-8)
++	}
++	for i := range castagnoliHybridFactors {
++		for j := range factors {
++			castagnoliHybridFactors[i][j] = uint64(factors[j])
++			factors[j] = advance(factors[j], 64*(5-j))
++		}
++	}
++}
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..d965502 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -5,92 +5,90 @@
+ #include "textflag.h"
+ 
+ // func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
+-	MOVL crc+0(FP), AX  // CRC value
+-	MOVQ p+8(FP), SI  // data pointer
+-	MOVQ p_len+16(FP), CX  // len(p)
+-
++TEXT ·castagnoliSSE42(SB),NOSPLIT,$0-36
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
+ 	NOTL AX
+-
+-	// If there are fewer than 8 bytes to process, skip alignment.
+-	CMPQ CX, $8
+-	JL less_than_8
+-
+-	MOVQ SI, BX
+-	ANDQ $7, BX
+-	JZ aligned
+-
+-	// Process the first few bytes to 8-byte align the input.
+-
+-	// BX = 8 - BX. We need to process this many bytes to align.
+-	SUBQ $1, BX
+-	XORQ $7, BX
+-
+-	BTQ $0, BX
+-	JNC align_2
+-
+-	CRC32B (SI), AX
+-	DECQ CX
+-	INCQ SI
+-
+-align_2:
+-	BTQ $1, BX
+-	JNC align_4
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $2, CX
+-	ADDQ $2, SI
+-
+-align_4:
+-	BTQ $2, BX
+-	JNC aligned
+-
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $4, CX
+-	ADDQ $4, SI
+-
+-aligned:
+-	// The input is now 8-byte aligned and we can process 8-byte chunks.
+ 	CMPQ CX, $8
+-	JL less_than_8
+-
++	JB small4
++	CMPQ CX, $32
++	JAE small_at_least32
++	TESTQ $16, CX
++	JNZ small16_data
++	JMP small8_data
++small_at_least32:
++	CMPQ CX, $64
++	JB small32_data
++	CMPQ CX, $256
++	JAE castagnoli_large
++small64:
++	CRC32Q 0(SI), AX
++	CRC32Q 8(SI), AX
++	CRC32Q 16(SI), AX
++	CRC32Q 24(SI), AX
++	CRC32Q 32(SI), AX
++	CRC32Q 40(SI), AX
++	CRC32Q 48(SI), AX
++	CRC32Q 56(SI), AX
++	ADDQ $64, SI
++	SUBQ $64, CX
++	CMPQ CX, $64
++	JAE small64
++small32:
++	TESTQ $32, CX
++	JZ small16
++small32_data:
++	CRC32Q 0(SI), AX
++	CRC32Q 8(SI), AX
++	CRC32Q 16(SI), AX
++	CRC32Q 24(SI), AX
++	ADDQ $32, SI
++small16:
++	TESTQ $16, CX
++	JZ small8
++small16_data:
++	CRC32Q (SI), AX
++	CRC32Q 8(SI), AX
++	ADDQ $16, SI
++small8:
++	TESTQ $8, CX
++	JZ small4
++small8_data:
+ 	CRC32Q (SI), AX
+ 	ADDQ $8, SI
+-	SUBQ $8, CX
+-	JMP aligned
+-
+-less_than_8:
+-	// We may have some bytes left over; process 4 bytes, then 2, then 1.
+-	BTQ $2, CX
+-	JNC less_than_4
+-
++small4:
++	TESTQ $4, CX
++	JZ small2
+ 	// CRC32L (SI), AX
+ 	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+ 	ADDQ $4, SI
+-
+-less_than_4:
+-	BTQ $1, CX
+-	JNC less_than_2
+-
++small2:
++	TESTQ $2, CX
++	JZ small1
+ 	// CRC32W (SI), AX
+ 	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+ 	ADDQ $2, SI
+-
+-less_than_2:
+-	BTQ $0, CX
+-	JNC done
+-
++small1:
++	TESTQ $1, CX
++	JZ small_done
+ 	CRC32B (SI), AX
+-
+-done:
++small_done:
+ 	NOTL AX
+ 	MOVL AX, ret+32(FP)
+ 	RET
+ 
++castagnoli_large:
++	CMPB ·useFastCastagnoli(SB), $0
++	JE small64
++	CMPQ CX, $4096
++	JB castagnoli_three
++	CMPB ·useHybridCastagnoli(SB), $0
++	JE castagnoli_three
++	JMP ·castagnoliSSE42Hybrid(SB)
++castagnoli_three:
++	JMP ·castagnoliSSE42CLMUL(SB)
++
+ // func haveSSE42() bool
+ TEXT ·haveSSE42(SB),NOSPLIT,$0
+ 	XORQ AX, AX
+diff --git a/crc32_castagnoli_amd64.s b/crc32_castagnoli_amd64.s
+new file mode 100644
+index 0000000..509ba3d
+--- /dev/null
++++ b/crc32_castagnoli_amd64.s
+@@ -0,0 +1,155 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// func castagnoliSSE42CLMUL(crc uint32, p []byte) uint32
++// Requires at least 256 bytes. The first chain starts with ^crc. The other
++// two start with zero. Linearity lets us concatenate them by shifting the
++// first two CRCs by the lengths of the following chains and XORing.
++TEXT ·castagnoliSSE42CLMUL(SB),NOSPLIT,$0-36
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++	NOTL AX
++	LEAQ ·castagnoliFactors(SB), R11
++
++triple:
++	MOVL AX, R12
++	MOVQ $16384, R9
++	CMPQ CX, $49152
++	JAE length_ready
++	// Below 48 KiB, choose the largest multiple of 8 <= len(p)/3.
++	MOVL CX, R9
++	MOVL $0xaaaaaaab, R13
++	IMULQ R13, R9
++	SHRQ $33, R9
++	ANDQ $-8, R9
++length_ready:
++	LEAQ (SI)(R9*1), DI
++	LEAQ (DI)(R9*1), R8
++	LEAQ (R8)(R9*1), R10
++	MOVQ R9, R13
++	SHLQ $1, R13
++	MOVOU -16(R11)(R13*1), X0
++	MOVL R12, AX
++	XORL BX, BX
++	XORL DX, DX
++	// Subtract the entire three-chain block from the remaining length.
++	SUBQ R9, CX
++	SUBQ R9, CX
++	SUBQ R9, CX
++	MOVQ R9, R14
++	ANDQ $-64, R14
++
++triple_loop:
++	CRC32Q 0(SI), AX
++	CRC32Q 0(DI), BX
++	CRC32Q 0(R8), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), BX
++	CRC32Q 8(R8), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), BX
++	CRC32Q 16(R8), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), BX
++	CRC32Q 24(R8), DX
++	CRC32Q 32(SI), AX
++	CRC32Q 32(DI), BX
++	CRC32Q 32(R8), DX
++	CRC32Q 40(SI), AX
++	CRC32Q 40(DI), BX
++	CRC32Q 40(R8), DX
++	CRC32Q 48(SI), AX
++	CRC32Q 48(DI), BX
++	CRC32Q 48(R8), DX
++	CRC32Q 56(SI), AX
++	CRC32Q 56(DI), BX
++	CRC32Q 56(R8), DX
++	ADDQ $64, SI
++	ADDQ $64, DI
++	ADDQ $64, R8
++	SUBQ $64, R14
++	JNZ triple_loop
++	ANDQ $63, R9
++	TESTQ $32, R9
++	JZ triple_last16
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), BX
++	CRC32Q 8(R8), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 16(DI), BX
++	CRC32Q 16(R8), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 24(DI), BX
++	CRC32Q 24(R8), DX
++	ADDQ $32, SI
++	ADDQ $32, DI
++	ADDQ $32, R8
++triple_last16:
++	TESTQ $16, R9
++	JZ triple_last8
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 8(DI), BX
++	CRC32Q 8(R8), DX
++	ADDQ $16, SI
++	ADDQ $16, DI
++	ADDQ $16, R8
++triple_last8:
++	TESTQ $8, R9
++	JZ triple_combine
++	CRC32Q (SI), AX
++	CRC32Q (DI), BX
++	CRC32Q (R8), DX
++
++triple_combine:
++	MOVL AX, X1
++	MOVL BX, X2
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x10, X0, X2
++	PXOR X2, X1
++	MOVQ X1, AX
++	XORL BX, BX
++	CRC32Q AX, BX
++	MOVL DX, AX
++	XORL BX, AX
++	MOVQ R10, SI
++	CMPQ CX, $256
++	JAE triple
++
++	// Finish the short remainder without another function call.
++tail8:
++	CMPQ CX, $8
++	JB tail4
++	CRC32Q (SI), AX
++	ADDQ $8, SI
++	SUBQ $8, CX
++	JMP tail8
++tail4:
++	TESTQ $4, CX
++	JZ tail2
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $4, SI
++tail2:
++	TESTQ $2, CX
++	JZ tail1
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $2, SI
++tail1:
++	TESTQ $1, CX
++	JZ done
++	CRC32B (SI), AX
++done:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
+diff --git a/crc32_hybrid_amd64.s b/crc32_hybrid_amd64.s
+new file mode 100644
+index 0000000..d060d3d
+--- /dev/null
++++ b/crc32_hybrid_amd64.s
+@@ -0,0 +1,253 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// Fold a 128-bit state forward by 16 bytes: multiply its low and high
++// 64-bit halves by CRC(1, 16 zero bytes) and CRC(1, 8 zero bytes).
++// XORing the two 128-bit products preserves the raw CRC of the state
++// followed by 16 zero bytes. XOR in the next input vector afterwards.
++DATA castagnoliFold<>+0(SB)/8, $0xf20c0dfe
++DATA castagnoliFold<>+8(SB)/8, $0x493c7d27
++GLOBL castagnoliFold<>(SB),RODATA,$16
++
++// func castagnoliSSE42Hybrid(crc uint32, p []byte) uint32
++// Requires at least 4096 bytes. Three CRC32 streams and three folding
++// streams cover equal amounts of input while using separate execution
++// units. Only the first CRC32 stream includes the incoming CRC. All six
++// results are concatenated with the same linear shift used by the
++// three-stream implementation. No input alignment is required.
++TEXT ·castagnoliSSE42Hybrid(SB),NOSPLIT,$0-36
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++	NOTL AX
++	VZEROUPPER
++	MOVOU castagnoliFold<>(SB), X0
++
++hybrid:
++	MOVQ $16384, R12
++	CMPQ CX, $98304
++	JAE hybrid_length
++	// Each of the six streams has a multiple of 64 bytes.
++	MOVL CX, R12
++	MOVL $0xaaaaaaab, R13
++	IMULQ R13, R12
++	SHRQ $34, R12
++	ANDQ $-64, R12
++hybrid_length:
++	// Load the five concatenation factors (5*length down to length).
++	MOVQ R12, R13
++	SHRQ $6, R13
++	DECQ R13
++	IMULQ $48, R13
++	LEAQ ·castagnoliHybridFactors(SB), R14
++	MOVOU (R14)(R13*1), X8
++	MOVOU 16(R14)(R13*1), X9
++	MOVOU 32(R14)(R13*1), X10
++	MOVQ R12, R13
++	IMULQ $6, R13
++	SUBQ R13, CX
++	// Pointers to the ends of the six streams, sharing a negative index.
++	ADDQ R12, SI
++	LEAQ (SI)(R12*1), DI
++	LEAQ (DI)(R12*1), R8
++	LEAQ (R8)(R12*1), R9
++	LEAQ (R9)(R12*1), R10
++	LEAQ (R10)(R12*1), R11
++	MOVQ R12, R13
++	NEGQ R13
++	XORL BX, BX
++	XORL DX, DX
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	CMPB ·slowCLMUL(SB), $0
++	JNE hybrid_four_crc
++hybrid_loop:
++	// VPCLMULQDQ is not named by the Go 1.7 assembler. VEX encodings
++	// let the two products share their source without a register copy.
++	// VPCLMULQDQ $0x11, X0, X1, X4
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x71; BYTE $0x44; BYTE $0xe0; BYTE $0x11
++	// VPCLMULQDQ $0, X0, X1, X1
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x71; BYTE $0x44; BYTE $0xc8; BYTE $0
++	CRC32Q (SI)(R13*1), AX
++	CRC32Q (DI)(R13*1), BX
++	// VPCLMULQDQ $0x11, X0, X2, X5
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x69; BYTE $0x44; BYTE $0xe8; BYTE $0x11
++	// VPCLMULQDQ $0, X0, X2, X2
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x69; BYTE $0x44; BYTE $0xd0; BYTE $0
++	CRC32Q 8(SI)(R13*1), AX
++	CRC32Q 8(DI)(R13*1), BX
++	// VPCLMULQDQ $0x11, X0, X3, X6
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x61; BYTE $0x44; BYTE $0xf0; BYTE $0x11
++	// VPCLMULQDQ $0, X0, X3, X3
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x61; BYTE $0x44; BYTE $0xd8; BYTE $0
++	CRC32Q (R8)(R13*1), DX
++	CRC32Q 8(R8)(R13*1), DX
++	VPXOR X4, X1, X1
++	VPXOR X5, X2, X2
++	VPXOR X6, X3, X3
++	VPXOR (R9)(R13*1), X1, X1
++	VPXOR (R10)(R13*1), X2, X2
++	VPXOR (R11)(R13*1), X3, X3
++	ADDQ $16, R13
++	JNZ hybrid_loop
++	JMP hybrid_combine
++
++// AMD's carry-less multiply has lower throughput. Four CRC streams and
++// two folding streams balance the two instruction pipelines there.
++hybrid_four_crc:
++	XORL R15, R15
++hybrid_four_loop:
++	// VPCLMULQDQ $0x11, X0, X2, X5
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x69; BYTE $0x44; BYTE $0xe8; BYTE $0x11
++	// VPCLMULQDQ $0, X0, X2, X2
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x69; BYTE $0x44; BYTE $0xd0; BYTE $0
++	CRC32Q (SI)(R13*1), AX
++	CRC32Q (DI)(R13*1), BX
++	CRC32Q (R8)(R13*1), DX
++	CRC32Q (R9)(R13*1), R15
++	// VPCLMULQDQ $0x11, X0, X3, X6
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x61; BYTE $0x44; BYTE $0xf0; BYTE $0x11
++	// VPCLMULQDQ $0, X0, X3, X3
++	BYTE $0xc4; BYTE $0xe3; BYTE $0x61; BYTE $0x44; BYTE $0xd8; BYTE $0
++	CRC32Q 8(SI)(R13*1), AX
++	CRC32Q 8(DI)(R13*1), BX
++	CRC32Q 8(R8)(R13*1), DX
++	CRC32Q 8(R9)(R13*1), R15
++	VPXOR X5, X2, X2
++	VPXOR X6, X3, X3
++	VPXOR (R10)(R13*1), X2, X2
++	VPXOR (R11)(R13*1), X3, X3
++	ADDQ $16, R13
++	JNZ hybrid_four_loop
++
++hybrid_combine:
++	// Shift and combine the three scalar CRCs.
++	MOVL AX, X7
++	MOVL BX, X4
++	MOVL DX, X5
++	PCLMULQDQ $0, X8, X7
++	PCLMULQDQ $0x10, X8, X4
++	PCLMULQDQ $0, X9, X5
++	PXOR X4, X7
++	PXOR X5, X7
++	// Reduce the folded streams in parallel, after the original scalar
++	// CRCs have been consumed. Two CRC32Q operations reduce 128 bits.
++	XORL BX, BX
++	XORL DX, DX
++	CMPB ·slowCLMUL(SB), $0
++	JNE hybrid_reduce_two
++	XORL AX, AX
++	MOVQ X1, R14
++	CRC32Q R14, AX
++	MOVQ X2, R14
++	CRC32Q R14, BX
++	MOVQ X3, R14
++	CRC32Q R14, DX
++	PSRLDQ $8, X1
++	PSRLDQ $8, X2
++	PSRLDQ $8, X3
++	MOVQ X1, R14
++	CRC32Q R14, AX
++	MOVQ X2, R14
++	CRC32Q R14, BX
++	MOVQ X3, R14
++	CRC32Q R14, DX
++	JMP hybrid_reduced
++hybrid_reduce_two:
++	MOVL R15, AX
++	MOVQ X2, R14
++	CRC32Q R14, BX
++	MOVQ X3, R14
++	CRC32Q R14, DX
++	PSRLDQ $8, X2
++	PSRLDQ $8, X3
++	MOVQ X2, R14
++	CRC32Q R14, BX
++	MOVQ X3, R14
++	CRC32Q R14, DX
++hybrid_reduced:
++	MOVL AX, X4
++	MOVL BX, X5
++	PCLMULQDQ $0x10, X9, X4
++	PCLMULQDQ $0, X10, X5
++	PXOR X4, X7
++	PXOR X5, X7
++	MOVQ X7, R14
++	XORL AX, AX
++	CRC32Q R14, AX
++	XORL DX, AX
++	MOVQ R11, SI
++	CMPQ CX, $4096
++	JAE hybrid
++
++	// Finish the remaining bytes in three CRC32 chains where possible.
++	CMPQ CX, $256
++	JB hybrid_tail8
++	MOVQ SI, p+8(FP)
++	MOVQ CX, p_len+16(FP)
++	NOTL AX
++	MOVL AX, crc+0(FP)
++	JMP ·castagnoliSSE42CLMUL(SB)
++hybrid_tail8:
++	CMPQ CX, $8
++	JB hybrid_tail4
++	CRC32Q (SI), AX
++	ADDQ $8, SI
++	SUBQ $8, CX
++	JMP hybrid_tail8
++hybrid_tail4:
++	TESTQ $4, CX
++	JZ hybrid_tail2
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $4, SI
++hybrid_tail2:
++	TESTQ $2, CX
++	JZ hybrid_tail1
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	ADDQ $2, SI
++hybrid_tail1:
++	TESTQ $1, CX
++	JZ hybrid_done
++	CRC32B (SI), AX
++hybrid_done:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
++
++// AVX needs both CPU support and OS support for saving XMM/YMM state.
++TEXT ·haveAVX(SB),NOSPLIT,$0-1
++	MOVL $1, AX
++	CPUID
++	ANDL $0x18000000, CX
++	CMPL CX, $0x18000000
++	JNE no_avx
++	XORL CX, CX
++	XGETBV
++	ANDL $6, AX
++	CMPL AX, $6
++	JNE no_avx
++	MOVB $1, ret+0(FP)
++	RET
++no_avx:
++	MOVB $0, ret+0(FP)
++	RET
++
++TEXT ·haveSlowCLMUL(SB),NOSPLIT,$0-1
++	// CPUID vendor string "AuthenticAMD" (BX, DX, CX).
++	XORL AX, AX
++	CPUID
++	CMPL BX, $0x68747541
++	JNE fast_clmul
++	CMPL DX, $0x69746e65
++	JNE fast_clmul
++	CMPL CX, $0x444d4163
++	JNE fast_clmul
++	MOVB $1, ret+0(FP)
++	RET
++fast_clmul:
++	MOVB $0, ret+0(FP)
++	RET

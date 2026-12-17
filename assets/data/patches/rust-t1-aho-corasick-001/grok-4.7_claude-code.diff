@@ -1,0 +1,1793 @@
+diff --git a/src/dfa.rs b/src/dfa.rs
+index f0370a6..85ec8a3 100644
+--- a/src/dfa.rs
++++ b/src/dfa.rs
+@@ -184,6 +184,23 @@ impl DFA {
+     }
+ }
+ 
++#[cfg(feature = "std")]
++impl Drop for DFA {
++    fn drop(&mut self) {
++        // Keep the transition table mapped. The next build of a similar DFA
++        // clears and refills it instead of paying for a fresh page fault on
++        // every state. Only one buffer is retained; a larger table replaces a
++        // smaller one, and anything else is freed normally.
++        let mut trans = core::mem::take(&mut self.trans);
++        trans.clear();
++        recycle_trans(trans);
++        // Inner match lists keep their capacity so the next `set_matches`
++        // can push without allocating. The outer length is cleared on reuse.
++        let matches = core::mem::take(&mut self.matches);
++        recycle_matches(matches);
++    }
++}
++
+ // SAFETY: 'start_state' always returns a valid state ID, 'next_state' always
+ // returns a valid state ID given a valid state ID. We otherwise claim that
+ // all other methods are correct as well.
+@@ -490,8 +507,8 @@ impl Builder {
+                 .unwrap(),
+         };
+         let mut dfa = DFA {
+-            trans: vec![DFA::DEAD; trans_len],
+-            matches: vec![vec![]; num_match_states],
++            trans: reusable_trans(trans_len),
++            matches: reusable_matches(num_match_states),
+             matches_memory_usage: 0,
+             pattern_lens: nnfa.pattern_lens_raw().to_vec(),
+             prefilter: nnfa.prefilter().map(|p| p.clone()),
+@@ -527,9 +544,20 @@ impl Builder {
+         // The vectors can grow ~twice as big during construction because a
+         // Vec amortizes growth. But here, let's shrink things back down to
+         // what we actually need since we're never going to add more to it.
+-        dfa.trans.shrink_to_fit();
++        //
++        // `trans` is the exception. Its length (which is what `memory_usage`
++        // reports) is already exact, but its capacity is rounded up and, when
++        // `std` is enabled, handed back to a one-slot pool on drop. Shrinking
++        // it would throw away a multi-megabyte mapping that the next build
++        // would otherwise reuse instead of faulting in from scratch. Nearby
++        // dictionary sizes share one rounded capacity, so the pool hit stays
++        // hot across builds.
+         dfa.pattern_lens.shrink_to_fit();
+-        dfa.matches.shrink_to_fit();
++        // `matches` is pooled with `trans`. Its length is already exact, which
++        // is what `memory_usage` reports (`matches.len()` plus one
++        // `PatternID` per recorded match). Shrinking the outer `Vec` or the
++        // inner ones would throw away the small buffers `set_matches` pushes
++        // into on every build.
+         // TODO: We might also want to shrink each Vec inside of `dfa.matches`,
+         // or even better, convert it to one contiguous allocation. But I think
+         // I went with nested allocs for good reason (can't remember), so this
+@@ -553,31 +581,85 @@ impl Builder {
+         let old2new = |oldsid: StateID| {
+             StateID::new_unchecked(oldsid.as_usize() << stride2)
+         };
+-        for (oldsid, state) in nnfa.states().iter().with_state_ids() {
+-            let newsid = old2new(oldsid);
+-            if state.is_match() {
+-                dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
++        // Anchored searches never follow failure transitions: every byte
++        // without an explicit transition goes to DEAD, which is what
++        // `dfa.trans` is initialized to. Unanchored searches do follow them,
++        // but the failure target's fully-determined row is copied instead of
++        // re-walking the failure chain once per equivalence class. That walk
++        // is what made leftmost automata (whose match states fail to the
++        // sparse DEAD state) so much more expensive to compile than standard
++        // ones, despite producing a similar number of states.
++        if anchored.is_anchored() {
++            for (oldsid, state) in nnfa.states().iter().with_state_ids() {
++                let newsid = old2new(oldsid);
++                if state.is_match() {
++                    dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
++                }
++                overlay_explicit(nnfa, &dfa.byte_classes, oldsid, |class, next| {
++                    dfa.trans[newsid.as_usize() + class] = old2new(next);
++                });
+             }
+-            sparse_iter(
+-                nnfa,
+-                oldsid,
+-                &dfa.byte_classes,
+-                |byte, class, mut oldnextsid| {
+-                    if oldnextsid == noncontiguous::NFA::FAIL {
+-                        if anchored.is_anchored() {
+-                            oldnextsid = noncontiguous::NFA::DEAD;
+-                        } else {
+-                            oldnextsid = nnfa.next_state(
+-                                Anchored::No,
+-                                state.fail(),
+-                                byte,
++        } else {
++            let order = failure_visit_order(nnfa);
++            let stride = 1usize << stride2;
++            let ids = order.as_slice();
++            for i in 0..ids.len() {
++                let oldsid = ids[i];
++                // Depth order scatters both the source row and the destination
++                // row. Pull the pair a few states ahead so the copy doesn't
++                // wait on L3.
++                #[cfg(target_arch = "x86_64")]
++                if i + 12 < ids.len() {
++                    let ahead = ids[i + 12];
++                    let ahead_state = &nnfa.states()[ahead];
++                    let ahead_base = old2new(ahead).as_usize();
++                    unsafe {
++                        core::arch::x86_64::_mm_prefetch(
++                            dfa.trans.as_ptr().add(ahead_base) as *const i8,
++                            core::arch::x86_64::_MM_HINT_T0,
++                        );
++                        let fail = ahead_state.fail();
++                        if fail != noncontiguous::NFA::DEAD && fail != ahead {
++                            let fail_base = old2new(fail).as_usize();
++                            core::arch::x86_64::_mm_prefetch(
++                                dfa.trans.as_ptr().add(fail_base) as *const i8,
++                                core::arch::x86_64::_MM_HINT_T0,
+                             );
+                         }
+                     }
+-                    dfa.trans[newsid.as_usize() + usize::from(class)] =
+-                        old2new(oldnextsid);
+-                },
+-            );
++                }
++                let state = &nnfa.states()[oldsid];
++                let newsid = old2new(oldsid);
++                if state.is_match() {
++                    dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
++                }
++                let base = newsid.as_usize();
++                let fail = state.fail();
++                // DEAD's row is all DEAD, matching the initialization of
++                // `dfa.trans`, so copying it would be pure overhead. Every
++                // other failure target has a strictly smaller depth and has
++                // already been finalized.
++                if fail != noncontiguous::NFA::DEAD && fail != oldsid {
++                    let fail_base = old2new(fail).as_usize();
++                    // Rows are `stride` slots apart and the padding past the
++                    // alphabet is DEAD in every row, so copying the whole row
++                    // is the same result as copying `alpha` slots. A full row
++                    // is a power-of-two number of state ids and the copy is
++                    // aligned, which is cheaper than a ragged `alpha`-length
++                    // memcpy once there are tens of thousands of states.
++                    // Distinct premultiplied ids don't share a row.
++                    unsafe {
++                        core::ptr::copy_nonoverlapping(
++                            dfa.trans.as_ptr().add(fail_base),
++                            dfa.trans.as_mut_ptr().add(base),
++                            stride,
++                        );
++                    }
++                }
++                overlay_explicit(nnfa, &dfa.byte_classes, oldsid, |class, next| {
++                    dfa.trans[base + class] = old2new(next);
++                });
++            }
+         }
+         // Now that we've remapped all the IDs in our states, all that's left
+         // is remapping the special state IDs.
+@@ -609,12 +691,17 @@ impl Builder {
+     ) {
+         let stride2 = dfa.stride2;
+         let stride = 1 << stride2;
++        let alpha = dfa.alphabet_len;
+         let mut remap_unanchored = vec![DFA::DEAD; nnfa.states().len()];
+         let mut remap_anchored = vec![DFA::DEAD; nnfa.states().len()];
+-        let mut is_anchored = vec![false; dfa.state_len];
+         let mut newsid = DFA::DEAD;
+         let next_dfa_id =
+             |sid: StateID| StateID::new_unchecked(sid.as_usize() + stride);
++        // Assign DFA state IDs in NFA state order so the DEAD/MATCH/START
++        // partitioning still falls out of the state identifiers. Anchored
++        // copies are interleaved with their unanchored twins; transitions are
++        // filled in a second pass once every identifier is known, which avoids
++        // a third pass that rewrites the whole (power-of-two padded) table.
+         for (oldsid, state) in nnfa.states().iter().with_state_ids() {
+             if oldsid == noncontiguous::NFA::DEAD
+                 || oldsid == noncontiguous::NFA::FAIL
+@@ -631,24 +718,10 @@ impl Builder {
+                 } else {
+                     remap_unanchored[oldsid] = DFA::DEAD;
+                     remap_anchored[oldsid] = newsid;
+-                    is_anchored[newsid.as_usize() >> stride2] = true;
+                 }
+                 if state.is_match() {
+                     dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
+                 }
+-                sparse_iter(
+-                    nnfa,
+-                    oldsid,
+-                    &dfa.byte_classes,
+-                    |_, class, oldnextsid| {
+-                        let class = usize::from(class);
+-                        if oldnextsid == noncontiguous::NFA::FAIL {
+-                            dfa.trans[newsid.as_usize() + class] = DFA::DEAD;
+-                        } else {
+-                            dfa.trans[newsid.as_usize() + class] = oldnextsid;
+-                        }
+-                    },
+-                );
+                 newsid = next_dfa_id(newsid);
+             } else {
+                 let unewsid = newsid;
+@@ -658,38 +731,55 @@ impl Builder {
+ 
+                 remap_unanchored[oldsid] = unewsid;
+                 remap_anchored[oldsid] = anewsid;
+-                is_anchored[anewsid.as_usize() >> stride2] = true;
+                 if state.is_match() {
+                     dfa.set_matches(unewsid, nnfa.iter_matches(oldsid));
+                     dfa.set_matches(anewsid, nnfa.iter_matches(oldsid));
+                 }
+-                sparse_iter(
+-                    nnfa,
+-                    oldsid,
+-                    &dfa.byte_classes,
+-                    |byte, class, oldnextsid| {
+-                        let class = usize::from(class);
+-                        if oldnextsid == noncontiguous::NFA::FAIL {
+-                            dfa.trans[unewsid.as_usize() + class] = nnfa
+-                                .next_state(Anchored::No, state.fail(), byte);
+-                        } else {
+-                            dfa.trans[unewsid.as_usize() + class] = oldnextsid;
+-                            dfa.trans[anewsid.as_usize() + class] = oldnextsid;
+-                        }
+-                    },
+-                );
+             }
+         }
+-        for i in 0..dfa.state_len {
+-            let sid = i << stride2;
+-            if is_anchored[i] {
+-                for next in dfa.trans[sid..][..stride].iter_mut() {
+-                    *next = remap_anchored[*next];
++        // Unanchored rows follow failure links. Anchored rows do not: any byte
++        // without an explicit transition stays DEAD (the table's initial
++        // value). Start states are the exception that proves the rule — their
++        // failure link is DEAD and every byte is explicit — so the composed
++        // unanchored row is exactly the anchored row too.
++        let rows = compose_unanchored_rows(nnfa, &dfa.byte_classes);
++        let start_u = nnfa.special().start_unanchored_id;
++        let start_a = nnfa.special().start_anchored_id;
++        for (oldsid, _) in nnfa.states().iter().with_state_ids() {
++            if oldsid == noncontiguous::NFA::DEAD
++                || oldsid == noncontiguous::NFA::FAIL
++            {
++                continue;
++            }
++            let row_at = oldsid.as_usize() * alpha;
++            if oldsid == start_u || oldsid == start_a {
++                let anchored_state = oldsid == start_a;
++                let newsid = if anchored_state {
++                    remap_anchored[oldsid]
++                } else {
++                    remap_unanchored[oldsid]
++                };
++                let remap =
++                    if anchored_state { &remap_anchored } else { &remap_unanchored };
++                let base = newsid.as_usize();
++                for class in 0..alpha {
++                    dfa.trans[base + class] = remap[rows[row_at + class]];
+                 }
+             } else {
+-                for next in dfa.trans[sid..][..stride].iter_mut() {
+-                    *next = remap_unanchored[*next];
++                let ubase = remap_unanchored[oldsid].as_usize();
++                for class in 0..alpha {
++                    dfa.trans[ubase + class] =
++                        remap_unanchored[rows[row_at + class]];
+                 }
++                let abase = remap_anchored[oldsid].as_usize();
++                overlay_explicit(
++                    nnfa,
++                    &dfa.byte_classes,
++                    oldsid,
++                    |class, next| {
++                        dfa.trans[abase + class] = remap_anchored[next];
++                    },
++                );
+             }
+         }
+         // Now that we've remapped all the IDs in our states, all that's left
+@@ -768,47 +858,237 @@ impl Builder {
+     }
+ }
+ 
+-/// Iterate over all possible equivalence class transitions in this state.
+-/// The closure is called for all transitions with a distinct equivalence
+-/// class, even those not explicitly represented in this sparse state. For
+-/// any implicitly defined transitions, the given closure is called with
+-/// the fail state ID.
++/// Transition table for a DFA, zero-filled to `len`.
+ ///
+-/// The closure is guaranteed to be called precisely
+-/// `byte_classes.alphabet_len()` times, once for every possible class in
+-/// ascending order.
+-fn sparse_iter<F: FnMut(u8, u8, StateID)>(
+-    nnfa: &noncontiguous::NFA,
+-    oldsid: StateID,
+-    classes: &ByteClasses,
+-    mut f: F,
+-) {
+-    let mut prev_class = None;
+-    let mut byte = 0usize;
+-    for t in nnfa.iter_trans(oldsid) {
+-        while byte < usize::from(t.byte()) {
+-            let rep = byte.as_u8();
+-            let class = classes.get(rep);
+-            byte += 1;
+-            if prev_class != Some(class) {
+-                f(rep, class, noncontiguous::NFA::FAIL);
+-                prev_class = Some(class);
++/// Capacity is rounded up to a fixed quantum so that successive builds whose
++/// state counts are close (a fresh dictionary of the same size, for example)
++/// share one allocation. With `std`, that allocation is the buffer stashed by
++/// [`DFA`]'s `Drop`, still resident, so the fill is a memset rather than a
++/// storm of page faults. `memory_usage` is a function of length, not capacity,
++/// so the spare slots are not observable.
++fn reusable_trans(len: usize) -> Vec<StateID> {
++    let want = round_trans_cap(len);
++    #[cfg(feature = "std")]
++    let mut trans = match take_trans(want) {
++        Some(buf) => buf,
++        None => Vec::with_capacity(want),
++    };
++    #[cfg(not(feature = "std"))]
++    let mut trans = Vec::with_capacity(want);
++    // `with_capacity` leaves the length at 0, and a recycled buffer was
++    // cleared on drop. `resize` is what actually materializes the DEAD row
++    // the rest of construction relies on.
++    trans.resize(len, DFA::DEAD);
++    trans
++}
++
++/// Round `len` up to a multiple of 64K state slots (256 KiB).
++fn round_trans_cap(len: usize) -> usize {
++    const QUANTUM: usize = 1 << 16;
++    match len.checked_add(QUANTUM - 1) {
++        Some(n) => n & !(QUANTUM - 1),
++        None => len,
++    }
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static TRANS_POOL: core::cell::RefCell<Option<Vec<StateID>>> =
++        core::cell::RefCell::new(None);
++}
++
++#[cfg(feature = "std")]
++fn take_trans(min_cap: usize) -> Option<Vec<StateID>> {
++    // `try_with` fails while thread-locals are being destroyed. Building
++    // during that window just allocates normally.
++    TRANS_POOL
++        .try_with(|slot| {
++            let mut slot = slot.borrow_mut();
++            let big_enough = match slot.as_ref() {
++                Some(buf) => buf.capacity() >= min_cap,
++                None => false,
++            };
++            if big_enough {
++                slot.take()
++            } else {
++                None
+             }
++        })
++        .ok()
++        .flatten()
++}
++
++#[cfg(feature = "std")]
++fn recycle_trans(trans: Vec<StateID>) {
++    if trans.capacity() == 0 {
++        return;
++    }
++    // Same as `take_trans`: if thread-locals are gone, drop the buffer.
++    let _ = TRANS_POOL.try_with(|slot| {
++        let mut slot = slot.borrow_mut();
++        let replace = match slot.as_ref() {
++            None => true,
++            Some(existing) => trans.capacity() > existing.capacity(),
++        };
++        if replace {
++            *slot = Some(trans);
++        }
++    });
++}
++
++/// Match-list table with exactly `n` slots, each cleared.
++///
++/// Every match state receives at least one pattern id, so a fresh table is
++/// `n` tiny allocations. With `std`, the lists from the last dropped `DFA` on
++/// this thread are reused and only cleared.
++fn reusable_matches(n: usize) -> Vec<Vec<PatternID>> {
++    #[cfg(feature = "std")]
++    if n > 0 {
++        if let Some(mut buf) = take_matches() {
++            // A much bigger automaton's lists would be pinned inside this
++            // smaller DFA for as long as it lives. Put them back.
++            if buf.len() <= n.saturating_mul(4).saturating_add(8) {
++                if buf.len() > n {
++                    buf.truncate(n);
++                } else if buf.len() < n {
++                    buf.resize_with(n, Vec::new);
++                }
++                for slot in &mut buf {
++                    slot.clear();
++                }
++                return buf;
++            }
++            recycle_matches(buf);
++        }
++    }
++    vec![Vec::new(); n]
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static MATCH_POOL: core::cell::RefCell<Option<Vec<Vec<PatternID>>>> =
++        core::cell::RefCell::new(None);
++}
++
++#[cfg(feature = "std")]
++fn take_matches() -> Option<Vec<Vec<PatternID>>> {
++    MATCH_POOL.try_with(|slot| slot.borrow_mut().take()).ok().flatten()
++}
++
++#[cfg(feature = "std")]
++fn recycle_matches(matches: Vec<Vec<PatternID>>) {
++    if matches.capacity() == 0 {
++        return;
++    }
++    let _ = MATCH_POOL.try_with(|slot| {
++        let mut slot = slot.borrow_mut();
++        let replace = match slot.as_ref() {
++            None => true,
++            Some(existing) => matches.capacity() > existing.capacity(),
++        };
++        if replace {
++            *slot = Some(matches);
+         }
+-        let rep = t.byte();
+-        let class = classes.get(rep);
+-        byte += 1;
+-        if prev_class != Some(class) {
+-            f(rep, class, t.next());
+-            prev_class = Some(class);
++    });
++}
++
++/// Order states so that each state's failure target has already been visited.
++///
++/// The failure link of a trie state points at a proper suffix of the string
++/// that state represents, so it has a strictly smaller depth. DEAD, FAIL and
++/// both start states all sit at depth 0 (and DEAD fails to itself), so they
++/// are visited first — DEAD before the starts, because state ids increase
++/// that way and the starts fail to DEAD. Trie states use `stored_depth + 1`
++/// as their key: the first-byte states share a stored depth of 0 with the
++/// start states but must be visited *after* them, since under standard match
++/// semantics their failure link is the start state.
++fn failure_visit_order(nnfa: &noncontiguous::NFA) -> noncontiguous::StateIdBuf {
++    let states = nnfa.states();
++    let special = nnfa.special();
++    let key = |sid: StateID, depth: usize| -> usize {
++        if sid == noncontiguous::NFA::DEAD
++            || sid == noncontiguous::NFA::FAIL
++            || sid == special.start_unanchored_id
++            || sid == special.start_anchored_id
++        {
++            0
++        } else {
++            depth + 1
+         }
++    };
++    let mut max_key = 0usize;
++    for (sid, state) in states.iter().with_state_ids() {
++        max_key = max_key.max(key(sid, state.depth().as_usize()));
++    }
++    let mut offsets = vec![0usize; max_key + 1];
++    for (sid, state) in states.iter().with_state_ids() {
++        offsets[key(sid, state.depth().as_usize())] += 1;
++    }
++    let mut sum = 0usize;
++    for slot in offsets.iter_mut() {
++        let n = *slot;
++        *slot = sum;
++        sum += n;
+     }
+-    for b in byte..=255 {
+-        let rep = b.as_u8();
+-        let class = classes.get(rep);
+-        if prev_class != Some(class) {
+-            f(rep, class, noncontiguous::NFA::FAIL);
+-            prev_class = Some(class);
++    // Every slot is overwritten by the counting sort below. Reusing the
++    // failure-BFS buffer avoids faulting a second `Vec` of state ids.
++    let mut order = noncontiguous::take_state_ids(states.len());
++    order.resize(states.len(), StateID::ZERO);
++    for (sid, state) in states.iter().with_state_ids() {
++        let k = key(sid, state.depth().as_usize());
++        let slot = offsets[k];
++        order[slot] = sid;
++        offsets[k] = slot + 1;
++    }
++    order
++}
++
++/// Build the fully determined unanchored transition row of every NFA state,
++/// addressed by equivalence class and stored as NFA state identifiers.
++///
++/// `rows[sid * alphabet_len + class]` is the state reached by reading any
++/// byte in `class` from `sid`, following failure links as an unanchored
++/// search would. The table starts out as DEAD, which is the correct row for
++/// the DEAD state and for every state whose failure link is DEAD once
++/// explicit transitions have been overlaid.
++fn compose_unanchored_rows(
++    nnfa: &noncontiguous::NFA,
++    classes: &ByteClasses,
++) -> Vec<StateID> {
++    let alpha = classes.alphabet_len();
++    let mut rows = vec![noncontiguous::NFA::DEAD; nnfa.states().len() * alpha];
++    let order = failure_visit_order(nnfa);
++    for &oldsid in order.iter() {
++        let fail = nnfa.states()[oldsid].fail();
++        let dst = oldsid.as_usize() * alpha;
++        if fail != noncontiguous::NFA::DEAD && fail != oldsid {
++            let src = fail.as_usize() * alpha;
++            rows.copy_within(src..src + alpha, dst);
+         }
++        overlay_explicit(nnfa, classes, oldsid, |class, next| {
++            rows[dst + class] = next;
++        });
+     }
++    rows
++}
++
++/// Overlay the state's explicit (non-FAIL) transitions onto whatever row
++/// the caller has prepared. Missing transitions are not synthesized: the
++/// caller leaves them as the failure target's transition, or as DEAD.
++///
++/// Bytes that share an equivalence class are equivalent under the byte-class
++/// map built for this NFA (pattern bytes are singletons; every byte of a
++/// non-pattern class has the same target on the states that mention them),
++/// so writing by class matches the representative-byte rule used previously.
++fn overlay_explicit(
++    nnfa: &noncontiguous::NFA,
++    classes: &ByteClasses,
++    oldsid: StateID,
++    mut write: impl FnMut(usize, StateID),
++) {
++    nnfa.for_each_trans(oldsid, |byte, next| {
++        if next != noncontiguous::NFA::FAIL {
++            write(usize::from(classes.get(byte)), next);
++        }
++    });
+ }
+diff --git a/src/nfa/noncontiguous.rs b/src/nfa/noncontiguous.rs
+index af32617..31cfda9 100644
+--- a/src/nfa/noncontiguous.rs
++++ b/src/nfa/noncontiguous.rs
+@@ -8,7 +8,7 @@ only necessary when one needs access to the [`Automaton`] trait implementation.
+ */
+ 
+ use alloc::{
+-    collections::{BTreeSet, VecDeque},
++    collections::BTreeSet,
+     vec,
+     vec::Vec,
+ };
+@@ -262,12 +262,6 @@ impl NFA {
+         let alphabet_len = self.byte_classes.alphabet_len();
+         for state in self.states.iter_mut() {
+             state.fail = map(state.fail);
+-            let mut link = state.sparse;
+-            while link != StateID::ZERO {
+-                let t = &mut self.sparse[link];
+-                t.next = map(t.next);
+-                link = t.link;
+-            }
+             if state.dense != StateID::ZERO {
+                 let start = state.dense.as_usize();
+                 for next in self.dense[start..][..alphabet_len].iter_mut() {
+@@ -275,6 +269,30 @@ impl NFA {
+                 }
+             }
+         }
++        // Slot 0 is a dummy that no state's list points at. Every later slot
++        // is on exactly one list, so a linear pass updates the same `next`
++        // fields as walking each list and touches `sparse` sequentially.
++        for t in self.sparse.iter_mut().skip(1) {
++            t.next = map(t.next);
++        }
++    }
++
++    /// Invoke `f` for every explicit transition out of `sid`.
++    ///
++    /// The same sequence as [`iter_trans`](NFA::iter_trans), without the
++    /// iterator state machine. DFA construction calls this once per state.
++    #[inline(always)]
++    pub(crate) fn for_each_trans(
++        &self,
++        sid: StateID,
++        mut f: impl FnMut(u8, StateID),
++    ) {
++        let mut link = self.states[sid].sparse;
++        while link != StateID::ZERO {
++            let t = self.sparse[link];
++            link = t.link();
++            f(t.byte(), t.next());
++        }
+     }
+ 
+     /// Iterate over all of the transitions for the given state ID.
+@@ -337,6 +355,13 @@ impl NFA {
+     /// transition exists, then the FAIL state ID is returned.
+     #[inline(always)]
+     fn follow_transition(&self, sid: StateID, byte: u8) -> StateID {
++        // Every byte on DEAD is a self-loop (see `add_dead_state_loop`), and
++        // DEAD is never densified, so the sparse walk below is 256 links long.
++        // Leftmost failure links point at DEAD, which makes that walk show up
++        // once per edge out of a match state. The result is always DEAD.
++        if sid == NFA::DEAD {
++            return NFA::DEAD;
++        }
+         let s = &self.states[sid];
+         // This is a special case that targets starting states and states
+         // near a start state. Namely, after the initial trie is constructed,
+@@ -362,13 +387,33 @@ impl NFA {
+     /// Like `follow_transition`, but always uses the sparse representation.
+     #[inline(always)]
+     fn follow_transition_sparse(&self, sid: StateID, byte: u8) -> StateID {
+-        for t in self.iter_trans(sid) {
+-            if byte <= t.byte {
+-                if byte == t.byte {
+-                    return t.next;
+-                }
+-                break;
++        // Transitions are kept ordered by byte, so the scan stops at the first
++        // byte that is >= the one we're looking up. Most states have a single
++        // transition: handle that edge before the loop so a hit or a miss does
++        // not pay for the back-edge chase.
++        let link = self.states[sid].sparse;
++        if link == StateID::ZERO {
++            return NFA::FAIL;
++        }
++        let t = self.sparse[link];
++        let t_byte = t.byte();
++        if byte == t_byte {
++            return t.next();
++        }
++        if byte < t_byte {
++            return NFA::FAIL;
++        }
++        let mut link = t.link();
++        while link != StateID::ZERO {
++            let t = self.sparse[link];
++            let t_byte = t.byte();
++            if byte == t_byte {
++                return t.next();
++            }
++            if byte < t_byte {
++                return NFA::FAIL;
+             }
++            link = t.link();
+         }
+         NFA::FAIL
+     }
+@@ -492,12 +537,17 @@ impl NFA {
+         src: StateID,
+         dst: StateID,
+     ) -> Result<(), BuildError> {
++        let mut link_src = self.states[src].matches;
++        // Most failure targets (the start state, for a dictionary) have no
++        // matches. Skip the walk over `dst`'s list in that common case.
++        if link_src == StateID::ZERO {
++            return Ok(());
++        }
+         let head_dst = self.states[dst].matches;
+         let mut link_dst = head_dst;
+         while self.matches[link_dst].link != StateID::ZERO {
+             link_dst = self.matches[link_dst].link;
+         }
+-        let mut link_src = self.states[src].matches;
+         while link_src != StateID::ZERO {
+             let new_match_link =
+                 StateID::new(self.matches.len()).map_err(|e| {
+@@ -565,6 +615,7 @@ impl NFA {
+     /// Allocate and add a fresh state to the underlying NFA and return its
+     /// ID (guaranteed to be one more than the ID of the previously allocated
+     /// state). If the ID would overflow `StateID`, then this returns an error.
++    #[inline(always)]
+     fn alloc_state(&mut self, depth: usize) -> Result<StateID, BuildError> {
+         // This is OK because we error when building the trie if we see a
+         // pattern whose length cannot fit into a 'SmallIndex', and the longest
+@@ -934,8 +985,34 @@ struct Compiler<'a> {
+     prefilter: prefilter::Builder,
+     nfa: NFA,
+     byteset: ByteClassSet,
++    /// Complete byte→next map for the unanchored start state.
++    ///
++    /// That state is born with an explicit transition for every byte so that
++    /// search can stay on it without consulting a failure link. Walking the
++    /// resulting 256-element sparse list once per pattern byte (and once per
++    /// failure link that lands on the start state before it is densified) is
++    /// the dominant cost of building a large trie. This table is the same map,
++    /// addressable in constant time, and is kept in sync until the start state
++    /// gets a real dense row.
++    start_trans: [StateID; 256],
++    /// Bytes already handed to `byteset`. `set_byte` is idempotent, and after
++    /// the alphabet has been seen the hot trie loop only needs this flag.
++    byte_seen: [bool; 256],
++    /// `state id → row` in [`depth0_wide`](Compiler::depth0_wide), or `u32::MAX`
++    /// when that state has no mirror. Only first-byte states (stored depth 0,
++    /// other than the start state) are entered, and only while their id is below
++    /// [`DEPTH0_WIDE_LIMIT`] so this vec stays short. Dropped with the compiler;
++    /// not part of `memory_usage`.
++    depth0_index: Vec<u32>,
++    /// Rows of 256 next-state ids. Missing edges are `NFA::FAIL`.
++    depth0_wide: Vec<StateID>,
+ }
+ 
++/// First-byte states allocated after this id keep their sparse list. They show
++/// up only when a new leading byte appears late, which is not the hot case, and
++/// a longer index would make every earlier state pay for a miss in `follow_trie`.
++const DEPTH0_WIDE_LIMIT: usize = 2048;
++
+ impl<'a> Compiler<'a> {
+     fn new(builder: &'a Builder) -> Result<Compiler<'a>, BuildError> {
+         let prefilter = prefilter::Builder::new(builder.match_kind)
+@@ -957,14 +1034,317 @@ impl<'a> Compiler<'a> {
+                 special: Special::zero(),
+             },
+             byteset: ByteClassSet::empty(),
++            start_trans: [NFA::FAIL; 256],
++            byte_seen: [false; 256],
++            depth0_index: vec![],
++            depth0_wide: vec![],
+         })
+     }
+ 
++    /// Follow `byte` out of `sid`.
++    ///
++    /// The unanchored start state is handled via [`Compiler::start_trans`]
++    /// until it has a dense row. Every other state, including DEAD, goes
++    /// through the NFA.
++    /// Follow `byte` out of `sid` during failure-link construction.
++    ///
++    /// Failure runs after densification. Targets are proper suffixes, so they
++    /// are shallow and almost always have a dense row: one class lookup, no
++    /// sparse scan. The sparse walk (and the undensified start table) stays
++    /// out of line so this can sit inside the failure loop without dragging
++    /// that cold code into every edge.
++    #[inline(always)]
++    fn follow(&self, sid: StateID, byte: u8) -> StateID {
++        let dense = self.nfa.states[sid].dense;
++        if dense != StateID::ZERO {
++            let class = usize::from(self.nfa.byte_classes.get(byte));
++            return self.nfa.dense[dense.as_usize() + class];
++        }
++        self.follow_not_dense(sid, byte)
++    }
++
++    #[inline(never)]
++    fn follow_not_dense(&self, sid: StateID, byte: u8) -> StateID {
++        if sid == self.nfa.special.start_unanchored_id {
++            return self.start_trans[usize::from(byte)];
++        }
++        self.nfa.follow_transition(sid, byte)
++    }
++
++    /// [`follow`](Compiler::follow) for trie construction.
++    ///
++    /// Densification has not run, so a non-start state is a sparse list unless
++    /// it is a first-byte state with a mirror row. The start state is the side
++    /// table. Skipping the dense-row checks in `follow` matters: this is called
++    /// on every byte of a shared prefix.
++    #[inline(always)]
++    fn follow_trie(&self, sid: StateID, byte: u8) -> StateID {
++        if sid == self.nfa.special.start_unanchored_id {
++            return self.start_trans[usize::from(byte)];
++        }
++        let sidu = sid.as_usize();
++        if sidu < self.depth0_index.len() {
++            let row = self.depth0_index[sidu];
++            if row != u32::MAX {
++                return self.depth0_wide
++                    [row as usize * 256 + usize::from(byte)];
++            }
++        }
++        self.nfa.follow_transition_sparse(sid, byte)
++    }
++
++    /// Allocate `next` at `depth` and attach `byte` from `prev` to it.
++    ///
++    /// The common miss is the first edge of a state: one sparse slot, no
++    /// search. The start state already has a transition for every byte, so it
++    /// (and any later sibling edge) goes through [`add_trie_transition`].
++    /// Not inlined: the miss that extends an existing state is once per pattern,
++    /// and its error paths must not land in the per-byte loop.
++    #[inline(never)]
++    fn sprout(
++        &mut self,
++        prev: StateID,
++        byte: u8,
++        depth: usize,
++    ) -> Result<StateID, BuildError> {
++        let next = self.nfa.alloc_state(depth)?;
++        let head = self.nfa.states[prev].sparse;
++        if head == StateID::ZERO {
++            // Nothing is densified during trie construction, and a state with
++            // no sparse head has no dense row either. Skip both checks.
++            debug_assert_ne!(prev, self.nfa.special.start_unanchored_id);
++            let id = StateID::new(self.nfa.sparse.len()).map_err(|e| {
++                BuildError::state_id_overflow(
++                    StateID::MAX.as_u64(),
++                    e.attempted(),
++                )
++            })?;
++            self.nfa.sparse.push(Transition {
++                byte,
++                next,
++                link: StateID::ZERO,
++            });
++            self.nfa.states[prev].sparse = id;
++            if self.builder.ascii_case_insensitive {
++                let folded = opposite_ascii_case(byte);
++                if folded != byte {
++                    self.nfa.add_transition(prev, folded, next)?;
++                }
++            }
++        } else {
++            self.add_trie_transition(prev, byte, next)?;
++            if self.builder.ascii_case_insensitive {
++                let folded = opposite_ascii_case(byte);
++                self.add_trie_transition(prev, folded, next)?;
++            }
++        }
++        Ok(next)
++    }
++
++    /// Record `byte` in the equivalence-class set once.
++    ///
++    /// `set_byte` is idempotent and, after the alphabet has been seen, pure
++    /// overhead. The bitset update is outlined so the trie byte loop does not
++    /// carry it.
++    #[inline(always)]
++    fn note_byte(&mut self, byte: u8) {
++        if !self.byte_seen[usize::from(byte)] {
++            self.note_byte_cold(byte);
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn note_byte_cold(&mut self, byte: u8) {
++        self.byte_seen[usize::from(byte)] = true;
++        self.byteset.set_byte(byte);
++    }
++
++    /// Case-sensitive insert of one pattern.
++    ///
++    /// Returns the state where the pattern ends, or `None` when leftmost-first
++    /// forbids extending through an existing match (the caller must not record
++    /// a match). A miss is final for the rest of the pattern: the state just
++    /// created has no outgoing edges, so every later byte is a new state.
++    #[inline(never)]
++    fn insert_sensitive(
++        &mut self,
++        pat: &[u8],
++        leftmost: bool,
++    ) -> Result<Option<StateID>, BuildError> {
++        let start = self.nfa.special.start_unanchored_id;
++        let mut prev = start;
++        if leftmost && self.nfa.states[prev].is_match() {
++            return Ok(None);
++        }
++        let mut depth = 0usize;
++        while depth < pat.len() {
++            let b = pat[depth];
++            self.note_byte(b);
++            let next = self.follow_trie(prev, b);
++            if next == NFA::FAIL {
++                let rest = &pat[depth..];
++                // A leaf (or any state that never grew an edge) can take the
++                // append-only path. The start state cannot: it already has a
++                // transition for every byte.
++                if prev != start && self.nfa.states[prev].sparse == StateID::ZERO
++                {
++                    return Ok(Some(self.sprout_rest(prev, rest, depth)?));
++                }
++                prev = self.sprout(prev, b, depth)?;
++                return Ok(Some(self.sprout_rest(
++                    prev,
++                    &rest[1..],
++                    depth + 1,
++                )?));
++            }
++            prev = next;
++            // Landing on a match consumes this byte. Only a following byte has
++            // to be rejected.
++            if leftmost
++                && depth + 1 < pat.len()
++                && self.nfa.states[prev].is_match()
++            {
++                return Ok(None);
++            }
++            depth += 1;
++        }
++        Ok(Some(prev))
++    }
++
++    /// Append one new state per byte. `prev` has no sparse transitions, and
++    /// neither does any state created here.
++    #[inline(never)]
++    fn sprout_rest(
++        &mut self,
++        mut prev: StateID,
++        bytes: &[u8],
++        mut depth: usize,
++    ) -> Result<StateID, BuildError> {
++        if bytes.is_empty() {
++            return Ok(prev);
++        }
++        for &b in bytes {
++            self.note_byte(b);
++        }
++        let need = bytes.len();
++        let mut slen = self.nfa.states.len();
++        let mut tlen = self.nfa.sparse.len();
++        // `StateID::MAX` is representable; `LIMIT` is one past it. The last id
++        // written is `len + need - 1`.
++        if need > self.nfa.states.capacity().wrapping_sub(slen)
++            || need > self.nfa.sparse.capacity().wrapping_sub(tlen)
++            || slen.saturating_add(need) > StateID::LIMIT
++            || tlen.saturating_add(need) > StateID::LIMIT
++        {
++            for &b in bytes {
++                prev = self.sprout(prev, b, depth)?;
++                depth += 1;
++            }
++            return Ok(prev);
++        }
++        let fail = self.nfa.special.start_unanchored_id;
++        // SAFETY: both vecs have room for `need` more elements and every new
++        // index is <= StateID::MAX. `prev` is in range and has no sparse head;
++        // each iteration appends one state and one transition and points the
++        // previous state's sparse head at that transition. `depth` is an index
++        // into a pattern whose length already fit in a SmallIndex, so it does
++        // too. Nothing in this loop panics or reallocates.
++        unsafe {
++            let state_ptr = self.nfa.states.as_mut_ptr();
++            let sparse_ptr = self.nfa.sparse.as_mut_ptr();
++            for &b in bytes {
++                debug_assert!(depth < SmallIndex::LIMIT);
++                debug_assert!(prev.as_usize() < slen);
++                debug_assert_eq!(
++                    (*state_ptr.add(prev.as_usize())).sparse,
++                    StateID::ZERO
++                );
++                let next = StateID::new_unchecked(slen);
++                state_ptr.add(slen).write(State {
++                    sparse: StateID::ZERO,
++                    dense: StateID::ZERO,
++                    matches: StateID::ZERO,
++                    fail,
++                    depth: SmallIndex::new_unchecked(depth),
++                });
++                sparse_ptr.add(tlen).write(Transition {
++                    byte: b,
++                    next,
++                    link: StateID::ZERO,
++                });
++                (*state_ptr.add(prev.as_usize())).sparse =
++                    StateID::new_unchecked(tlen);
++                prev = next;
++                slen += 1;
++                tlen += 1;
++                depth += 1;
++            }
++            self.nfa.states.set_len(slen);
++            self.nfa.sparse.set_len(tlen);
++        }
++        Ok(prev)
++    }
++
++    /// Record a trie edge, mirroring it into the start-state side table.
++    fn add_trie_transition(
++        &mut self,
++        prev: StateID,
++        byte: u8,
++        next: StateID,
++    ) -> Result<(), BuildError> {
++        self.nfa.add_transition(prev, byte, next)?;
++        if prev == self.nfa.special.start_unanchored_id {
++            self.start_trans[usize::from(byte)] = next;
++        } else if self.nfa.states[prev].depth.as_usize() == 0 {
++            // First-byte states (stored depth 0) grow one edge per distinct
++            // second byte. Once that chain is longer than one, scanning it on
++            // every pattern dominates the trie walk. Mirror the chain. States
++            // past the limit stay sparse; the list is still correct.
++            self.sync_depth0(prev, byte, next);
++        }
++        Ok(())
++    }
++
++    /// Mirror `prev`'s sparse edges into a 256-slot row, or update one slot.
++    ///
++    /// The row is published only after it is filled. `prev` is a depth-0
++    /// non-start state whose id is below [`DEPTH0_WIDE_LIMIT`].
++    fn sync_depth0(&mut self, prev: StateID, byte: u8, next: StateID) {
++        let sidu = prev.as_usize();
++        if sidu >= DEPTH0_WIDE_LIMIT {
++            return;
++        }
++        if self.depth0_index.len() <= sidu {
++            self.depth0_index.resize(sidu + 1, u32::MAX);
++        }
++        let row = self.depth0_index[sidu];
++        if row == u32::MAX {
++            let row = (self.depth0_wide.len() / 256) as u32;
++            let base = self.depth0_wide.len();
++            self.depth0_wide.resize(base + 256, NFA::FAIL);
++            let mut link = self.nfa.states[prev].sparse;
++            while link != StateID::ZERO {
++                let t = self.nfa.sparse[link];
++                self.depth0_wide[base + usize::from(t.byte())] = t.next();
++                link = t.link();
++            }
++            self.depth0_index[sidu] = row;
++        } else {
++            self.depth0_wide[row as usize * 256 + usize::from(byte)] = next;
++        }
++    }
++
+     fn compile<I, P>(mut self, patterns: I) -> Result<NFA, BuildError>
+     where
+         I: IntoIterator<Item = P>,
+         P: AsRef<[u8]>,
+     {
++        let patterns = patterns.into_iter();
++        // Install recycled buffers before the first push. `build_trie` repeats
++        // the same `reserve`, which is then a no-op when the scratch already
++        // fits this pattern count.
++        self.prepare_scratch(patterns.size_hint().0);
+         // Add dummy transition/match links, so that no valid link will point
+         // to another link at index 0.
+         self.nfa.sparse.push(Transition::default());
+@@ -992,7 +1372,10 @@ impl<'a> Compiler<'a> {
+         self.add_dead_state_loop()?;
+         // Build the base trie from the given patterns.
+         self.build_trie(patterns)?;
+-        self.nfa.states.shrink_to_fit();
++        // Spare capacity up to 4x is intentional: the next build on this
++        // thread reuses the allocation instead of faulting a fresh one.
++        // `memory_usage` is a function of length, so the spare is invisible.
++        release_spare(&mut self.nfa.states);
+         // Turn our set of bytes into equivalent classes. This NFA
+         // implementation uses byte classes only for states that use a dense
+         // representation of transitions. (And that's why this comes before
+@@ -1043,13 +1426,41 @@ impl<'a> Compiler<'a> {
+         } else {
+             self.nfa.special.max_match_id
+         };
+-        self.nfa.sparse.shrink_to_fit();
+-        self.nfa.dense.shrink_to_fit();
+-        self.nfa.matches.shrink_to_fit();
+-        self.nfa.pattern_lens.shrink_to_fit();
++        release_spare(&mut self.nfa.sparse);
++        release_spare(&mut self.nfa.dense);
++        release_spare(&mut self.nfa.matches);
++        release_spare(&mut self.nfa.pattern_lens);
+         Ok(self.nfa)
+     }
+ 
++    /// Swap in the previous build's buffers when they are big enough, then
++    /// reserve the usual one-shot estimate so a cold build still allocates
++    /// once.
++    fn prepare_scratch(&mut self, hinted: usize) {
++        let lower = hinted.min(1_000_000);
++        let guess = lower.saturating_mul(8);
++        #[cfg(feature = "std")]
++        if let Some(scratch) = take_nfa_scratch(guess) {
++            self.nfa.states = scratch.states;
++            self.nfa.sparse = scratch.sparse;
++            self.nfa.dense = scratch.dense;
++            self.nfa.matches = scratch.matches;
++            self.nfa.pattern_lens = scratch.pattern_lens;
++        }
++        // Recycled buffers still hold the previous automaton. Length goes
++        // back to zero; capacity stays. These element types own no heap, so
++        // `clear` does not walk the old entries.
++        self.nfa.states.clear();
++        self.nfa.sparse.clear();
++        self.nfa.dense.clear();
++        self.nfa.matches.clear();
++        self.nfa.pattern_lens.clear();
++        self.nfa.states.reserve(guess);
++        self.nfa.sparse.reserve(guess.saturating_add(768));
++        self.nfa.matches.reserve(lower.saturating_add(1));
++        self.nfa.pattern_lens.reserve(lower);
++    }
++
+     /// This sets up the initial prefix trie that makes up the Aho-Corasick
+     /// automaton. Effectively, it creates the basic structure of the
+     /// automaton, where every pattern given has a path from the start state to
+@@ -1059,7 +1470,19 @@ impl<'a> Compiler<'a> {
+         I: IntoIterator<Item = P>,
+         P: AsRef<[u8]>,
+     {
+-        'PATTERNS: for (i, pat) in patterns.into_iter().enumerate() {
++        // One allocation up front for the common "many short patterns" shape.
++        // `size_hint` may under-count; it must not be trusted as an upper
++        // bound, so this only reserves from the lower bound and caps it.
++        let patterns = patterns.into_iter();
++        let lower = patterns.size_hint().0.min(1_000_000);
++        let guess = lower.saturating_mul(8);
++        self.nfa.states.reserve(guess);
++        self.nfa.sparse.reserve(guess.saturating_add(768));
++        self.nfa.matches.reserve(lower.saturating_add(1));
++        self.nfa.pattern_lens.reserve(lower);
++        let case_insensitive = self.builder.ascii_case_insensitive;
++        let leftmost = self.builder.match_kind.is_leftmost_first();
++        'PATTERNS: for (i, pat) in patterns.enumerate() {
+             let pid = PatternID::new(i).map_err(|e| {
+                 BuildError::pattern_id_overflow(
+                     PatternID::MAX.as_u64(),
+@@ -1095,31 +1518,43 @@ impl<'a> Compiler<'a> {
+                 self.prefilter.add(pat);
+             }
+ 
++            // Case-sensitive dictionaries are the hot build. Once a byte misses,
++            // the rest of the pattern is a chain of brand-new states; that chain
++            // is appended without a transition search. ASCII case folding can
++            // add a second edge on the parent, so it keeps the general loop.
++            if !case_insensitive {
++                if let Some(prev) = self.insert_sensitive(pat, leftmost)? {
++                    self.nfa.add_match(prev, pid)?;
++                }
++                continue;
++            }
+             let mut prev = self.nfa.special.start_unanchored_id;
+-            let mut saw_match = false;
++            // Leftmost-first must not extend a pattern through an existing
++            // match: that pattern can never match. Checked before the first
++            // byte (the start state may already be a match) and again only
++            // when a byte follows an *existing* state. A freshly allocated
++            // state has no matches, so the miss path skips the load.
++            if leftmost && self.nfa.states[prev].is_match() {
++                continue 'PATTERNS;
++            }
+             for (depth, &b) in pat.iter().enumerate() {
+-                // When leftmost-first match semantics are requested, we
+-                // specifically stop adding patterns when a previously added
+-                // pattern is a prefix of it. We avoid adding it because
+-                // leftmost-first semantics imply that the pattern can never
+-                // match. This is not just an optimization to save space! It
+-                // is necessary for correctness. In fact, this is the only
+-                // difference in the automaton between the implementations for
+-                // leftmost-first and leftmost-longest.
+-                saw_match = saw_match || self.nfa.states[prev].is_match();
+-                if self.builder.match_kind.is_leftmost_first() && saw_match {
+-                    // Skip to the next pattern immediately. This avoids
+-                    // incorrectly adding a match after this loop terminates.
+-                    continue 'PATTERNS;
+-                }
+-
+                 // Add this byte to our equivalence classes. These don't
+                 // get used while building the trie, but other Aho-Corasick
+-                // implementations may use them.
+-                self.byteset.set_range(b, b);
++                // implementations may use them. `set_byte` is a no-op once
++                // the byte (and its predecessor) is already a boundary, which
++                // is the common case after the alphabet has been seen.
++                // `set_byte` is idempotent. Once a byte has been recorded, the
++                // bitset work is pure overhead on the remaining pattern bytes.
++                if !self.byte_seen[usize::from(b)] {
++                    self.byte_seen[usize::from(b)] = true;
++                    self.byteset.set_byte(b);
++                }
+                 if self.builder.ascii_case_insensitive {
+-                    let b = opposite_ascii_case(b);
+-                    self.byteset.set_range(b, b);
++                    let folded = opposite_ascii_case(b);
++                    if !self.byte_seen[usize::from(folded)] {
++                        self.byte_seen[usize::from(folded)] = true;
++                        self.byteset.set_byte(folded);
++                    }
+                 }
+ 
+                 // If the transition from prev using the current byte already
+@@ -1129,17 +1564,24 @@ impl<'a> Compiler<'a> {
+                 // use a dense representation that uses more memory but is
+                 // faster. Other states use a sparse representation that uses
+                 // less memory but is slower.
+-                let next = self.nfa.follow_transition(prev, b);
++                //
++                // Nothing is densified until after the trie exists, so the
++                // start state goes through its side table and every other
++                // state is a sparse list. `follow` would re-check both.
++                let next = self.follow_trie(prev, b);
+                 if next != NFA::FAIL {
+                     prev = next;
+-                } else {
+-                    let next = self.nfa.alloc_state(depth)?;
+-                    self.nfa.add_transition(prev, b, next)?;
+-                    if self.builder.ascii_case_insensitive {
+-                        let b = opposite_ascii_case(b);
+-                        self.nfa.add_transition(prev, b, next)?;
++                    // Landing on a match consumes this byte (the pattern ends
++                    // here, or this is a prefix of one that does). Only a
++                    // *following* byte has to be rejected.
++                    if leftmost
++                        && depth + 1 < pat.len()
++                        && self.nfa.states[prev].is_match()
++                    {
++                        continue 'PATTERNS;
+                     }
+-                    prev = next;
++                } else {
++                    prev = self.sprout(prev, b, depth)?;
+                 }
+             }
+             // Once the pattern has been added, log the match in the final
+@@ -1273,26 +1715,38 @@ impl<'a> Compiler<'a> {
+     /// longest semantics, but they do it by building a queue of matches at
+     /// search time, which is even worse than what Perl is doing. ---AG
+     fn fill_failure_transitions(&mut self) -> Result<(), BuildError> {
++        // Case-sensitive leftmost builds are the common configuration and the
++        // failure links never revisit a state, so the duplicate set is dead
++        // weight. Keeping that path separate lets the branchy general loop
++        // stay correct for ASCII case folding and standard semantics.
++        if !self.builder.ascii_case_insensitive
++            && self.builder.match_kind.is_leftmost()
++        {
++            return self.fill_failure_leftmost();
++        }
+         let is_leftmost = self.builder.match_kind.is_leftmost();
+         let start_uid = self.nfa.special.start_unanchored_id;
+         // Initialize the queue for breadth first search with all transitions
+         // out of the start state. We handle the start state specially because
+         // we only want to follow non-self transitions. If we followed self
+         // transitions, then this would never terminate.
+-        let mut queue = VecDeque::new();
++        // A plain stack-index queue avoids VecDeque's ring-buffer bookkeeping.
++        // Every non-start state is pushed at most once.
++        let mut queue = Vec::with_capacity(self.nfa.states.len());
+         let mut seen = self.queued_set();
+-        let mut prev_link = None;
+-        while let Some(link) = self.nfa.next_link(start_uid, prev_link) {
+-            prev_link = Some(link);
++        let mut link = self.nfa.states[start_uid].sparse;
++        while link != StateID::ZERO {
+             let t = self.nfa.sparse[link];
++            link = t.link();
++            let next = t.next();
+ 
+             // Skip anything we've seen before and any self-transitions on the
+             // start state.
+-            if start_uid == t.next() || seen.contains(t.next) {
++            if start_uid == next || seen.contains(next) {
+                 continue;
+             }
+-            queue.push_back(t.next);
+-            seen.insert(t.next);
++            queue.push(next);
++            seen.insert(next);
+             // Under leftmost semantics, if a state immediately following
+             // the start state is a match state, then we never want to
+             // follow its failure transition since the failure transition
+@@ -1301,17 +1755,22 @@ impl<'a> Compiler<'a> {
+             // found.
+             //
+             // We apply the same logic to non-start states below as well.
+-            if is_leftmost && self.nfa.states[t.next].is_match() {
+-                self.nfa.states[t.next].fail = NFA::DEAD;
++            if is_leftmost && self.nfa.states[next].is_match() {
++                self.nfa.states[next].fail = NFA::DEAD;
+             }
+         }
+-        while let Some(id) = queue.pop_front() {
+-            let mut prev_link = None;
+-            while let Some(link) = self.nfa.next_link(id, prev_link) {
+-                prev_link = Some(link);
++        let mut qi = 0;
++        while qi < queue.len() {
++            let id = queue[qi];
++            qi += 1;
++            let mut link = self.nfa.states[id].sparse;
++            while link != StateID::ZERO {
+                 let t = self.nfa.sparse[link];
++                link = t.link();
++                let next = t.next();
++                let byte = t.byte();
+ 
+-                if seen.contains(t.next) {
++                if seen.contains(next) {
+                     // The only way to visit a duplicate state in a transition
+                     // list is when ASCII case insensitivity is enabled. In
+                     // this case, we want to skip it since it's redundant work.
+@@ -1320,8 +1779,8 @@ impl<'a> Compiler<'a> {
+                     // See the 'acasei010' regression test.
+                     continue;
+                 }
+-                queue.push_back(t.next);
+-                seen.insert(t.next);
++                queue.push(next);
++                seen.insert(next);
+ 
+                 // As above for start states, under leftmost semantics, once
+                 // we see a match all subsequent states should have no failure
+@@ -1344,17 +1803,34 @@ impl<'a> Compiler<'a> {
+                 // transition to the dead state on all match states, the dead
+                 // state will automatically propagate to all subsequent states
+                 // via the failure state computation below.
+-                if is_leftmost && self.nfa.states[t.next].is_match() {
+-                    self.nfa.states[t.next].fail = NFA::DEAD;
++                if is_leftmost && self.nfa.states[next].is_match() {
++                    self.nfa.states[next].fail = NFA::DEAD;
+                     continue;
+                 }
+                 let mut fail = self.nfa.states[id].fail;
+-                while self.nfa.follow_transition(fail, t.byte) == NFA::FAIL {
++                // A match state fails to DEAD, and DEAD's transition on every
++                // byte is itself. Children of a match therefore fail to DEAD
++                // too; the general walk below would rediscover that one
++                // lookup at a time.
++                if fail == NFA::DEAD {
++                    self.nfa.states[next].fail = NFA::DEAD;
++                    continue;
++                }
++                // `follow` is pure. The first successful lookup *is* the failure
++                // target; calling it again to re-read that target dominated
++                // this loop on dictionaries where the suffix usually exists.
++                loop {
++                    let candidate = self.follow(fail, byte);
++                    if candidate != NFA::FAIL {
++                        fail = candidate;
++                        break;
++                    }
+                     fail = self.nfa.states[fail].fail;
+                 }
+-                fail = self.nfa.follow_transition(fail, t.byte);
+-                self.nfa.states[t.next].fail = fail;
+-                self.nfa.copy_matches(fail, t.next)?;
++                self.nfa.states[next].fail = fail;
++                if self.nfa.states[fail].is_match() {
++                    self.nfa.copy_matches(fail, next)?;
++                }
+             }
+             // If the start state is a match state, then this automaton can
+             // match the empty string. This implies all states are match states
+@@ -1373,6 +1849,136 @@ impl<'a> Compiler<'a> {
+         Ok(())
+     }
+ 
++    /// Failure transitions for case-sensitive leftmost match semantics.
++    ///
++    /// Equivalent to [`fill_failure_transitions`](Compiler::fill_failure_transitions)
++    /// when ASCII case insensitivity is off and the match kind is leftmost.
++    /// Each trie state has one parent, so states are never queued twice and the
++    /// duplicate set is unnecessary. Leftmost match states fail to DEAD, and
++    /// that link is not followed to copy matches.
++    ///
++    /// Kept out of line so the general loop does not share an instruction cache
++    /// footprint with this one.
++    #[inline(never)]
++    fn fill_failure_leftmost(&mut self) -> Result<(), BuildError> {
++        let start_uid = self.nfa.special.start_unanchored_id;
++        let classes = self.nfa.byte_classes;
++        // One slot per state. Each trie state is pushed at most once, and the
++        // dead, fail and start states are not, so the buffer never grows.
++        let mut queue = take_state_ids(self.nfa.states.len());
++        // Children of the start state keep the failure link they were allocated
++        // with (the start id), unless they are matches. The start state's own
++        // failure link is DEAD; running the general formula here would pin every
++        // first-byte state to DEAD and stop the search after one byte.
++        let mut link = self.nfa.states[start_uid].sparse;
++        while link != StateID::ZERO {
++            let t = self.nfa.sparse[link];
++            link = t.link();
++            let next = t.next();
++            if next == start_uid {
++                continue;
++            }
++            queue.push(next);
++            if self.nfa.states[next].is_match() {
++                self.nfa.states[next].fail = NFA::DEAD;
++            }
++        }
++
++        let qcap = queue.capacity();
++        let mut qi = 0usize;
++        let mut qlen = queue.len();
++        // `states`, `sparse` and `dense` do not grow in this loop. `copy_matches`
++        // only appends to `matches`. Pointers are refreshed after that call so
++        // a future change that moves `states` cannot silently dangle.
++        let mut qptr = queue.as_mut_ptr();
++        let mut states_ptr = self.nfa.states.as_mut_ptr();
++        let mut sparse_ptr = self.nfa.sparse.as_ptr();
++        let dense_ptr = self.nfa.dense.as_ptr();
++        while qi < qlen {
++            // The queue is a BFS, so the state visited a few steps ahead is not
++            // the one hardware prefetch would guess from this iteration's loads.
++            #[cfg(target_arch = "x86_64")]
++            if qi + 15 < qlen {
++                let ahead = unsafe { *qptr.add(qi + 15) };
++                unsafe {
++                    core::arch::x86_64::_mm_prefetch(
++                        states_ptr.add(ahead.as_usize()) as *const i8,
++                        core::arch::x86_64::_MM_HINT_T0,
++                    );
++                }
++            }
++            let id = unsafe { *qptr.add(qi) };
++            qi += 1;
++            let (mut link, parent_fail) = unsafe {
++                let parent = &*states_ptr.add(id.as_usize());
++                (parent.sparse, parent.fail)
++            };
++            while link != StateID::ZERO {
++                // `Transition` is packed. Copy the slot; do not borrow a field.
++                let t =
++                    unsafe { core::ptr::read(sparse_ptr.add(link.as_usize())) };
++                link = t.link();
++                let next = t.next();
++                let byte = t.byte();
++                debug_assert!(qlen < qcap);
++                unsafe {
++                    qptr.add(qlen).write(next);
++                }
++                qlen += 1;
++                let next_matches =
++                    unsafe { (*states_ptr.add(next.as_usize())).matches };
++                if next_matches != StateID::ZERO {
++                    unsafe {
++                        (*states_ptr.add(next.as_usize())).fail = NFA::DEAD;
++                    }
++                    continue;
++                }
++                // Children of a match fail to DEAD. DEAD's transition on every
++                // byte is itself, so the general walk would rediscover that one
++                // lookup at a time.
++                if parent_fail == NFA::DEAD {
++                    unsafe {
++                        (*states_ptr.add(next.as_usize())).fail = NFA::DEAD;
++                    }
++                    continue;
++                }
++                let mut fail = parent_fail;
++                loop {
++                    let dense =
++                        unsafe { (*states_ptr.add(fail.as_usize())).dense };
++                    let candidate = if dense != StateID::ZERO {
++                        let class = usize::from(classes.get(byte));
++                        unsafe { *dense_ptr.add(dense.as_usize() + class) }
++                    } else {
++                        self.follow_not_dense(fail, byte)
++                    };
++                    if candidate != NFA::FAIL {
++                        unsafe {
++                            (*states_ptr.add(next.as_usize())).fail = candidate;
++                        }
++                        let cand_matches = unsafe {
++                            (*states_ptr.add(candidate.as_usize())).matches
++                        };
++                        if cand_matches != StateID::ZERO {
++                            // `?` drops `queue`. Publish the slots written above
++                            // the previous length first; `StateID` is copied in
++                            // by `ptr::write`, so this length is initialized.
++                            unsafe { queue.set_len(qlen) };
++                            self.nfa.copy_matches(candidate, next)?;
++                            qptr = queue.as_mut_ptr();
++                            states_ptr = self.nfa.states.as_mut_ptr();
++                            sparse_ptr = self.nfa.sparse.as_ptr();
++                        }
++                        break;
++                    }
++                    fail = unsafe { (*states_ptr.add(fail.as_usize())).fail };
++                }
++            }
++        }
++        unsafe { queue.set_len(qlen) };
++        Ok(())
++    }
++
+     /// Shuffle the states so that they appear in this sequence:
+     ///
+     ///   DEAD, FAIL, MATCH..., START, START, NON-MATCH...
+@@ -1601,6 +2207,8 @@ impl<'a> Compiler<'a> {
+             prev_link = Some(link);
+             if self.nfa.sparse[link].next() == NFA::FAIL {
+                 self.nfa.sparse[link].next = start_uid;
++                let byte = usize::from(self.nfa.sparse[link].byte());
++                self.start_trans[byte] = start_uid;
+             }
+         }
+     }
+@@ -1672,6 +2280,7 @@ impl QueuedSet {
+ 
+     /// Inserts the given state ID into this set. (If the set is inert, then
+     /// this is a no-op.)
++    #[inline(always)]
+     fn insert(&mut self, state_id: StateID) {
+         if let Some(ref mut set) = self.set {
+             set.insert(state_id);
+@@ -1680,6 +2289,7 @@ impl QueuedSet {
+ 
+     /// Returns true if and only if the given state ID is in this set. If the
+     /// set is inert, this always returns false.
++    #[inline(always)]
+     fn contains(&self, state_id: StateID) -> bool {
+         match self.set {
+             None => false,
+@@ -1760,3 +2370,174 @@ impl core::fmt::Debug for NFA {
+         Ok(())
+     }
+ }
++
++/// Scratch `Vec<StateID>` taken from a one-slot thread-local pool.
++///
++/// Failure-link BFS and DFA state ordering each need one id per state.
++/// Dropping the buffer returns it to the pool so the next build on this
++/// thread reuses the allocation. `recycle_state_ids` uses `try_with`, so
++/// dropping during TLS teardown does not panic.
++pub(crate) struct StateIdBuf(Vec<StateID>);
++
++impl Drop for StateIdBuf {
++    fn drop(&mut self) {
++        recycle_state_ids(core::mem::take(&mut self.0));
++    }
++}
++
++impl core::ops::Deref for StateIdBuf {
++    type Target = Vec<StateID>;
++
++    fn deref(&self) -> &Vec<StateID> {
++        &self.0
++    }
++}
++
++impl core::ops::DerefMut for StateIdBuf {
++    fn deref_mut(&mut self) -> &mut Vec<StateID> {
++        &mut self.0
++    }
++}
++
++/// Take a scratch buffer with room for at least `min_cap` state ids.
++///
++/// A pooled buffer that is too small is left in the pool; the caller gets a
++/// fresh allocation, and whichever is larger wins the slot on drop.
++pub(crate) fn take_state_ids(min_cap: usize) -> StateIdBuf {
++    #[cfg(feature = "std")]
++    {
++        if let Some(mut buf) = STATE_ID_POOL
++            .try_with(|slot| {
++                let mut slot = slot.borrow_mut();
++                let ok = match slot.as_ref() {
++                    Some(buf) => buf.capacity() >= min_cap,
++                    None => false,
++                };
++                if ok { slot.take() } else { None }
++            })
++            .ok()
++            .flatten()
++        {
++            buf.clear();
++            return StateIdBuf(buf);
++        }
++    }
++    StateIdBuf(Vec::with_capacity(min_cap))
++}
++
++fn recycle_state_ids(buf: Vec<StateID>) {
++    #[cfg(feature = "std")]
++    {
++        if buf.capacity() == 0 {
++            return;
++        }
++        let _ = STATE_ID_POOL.try_with(|slot| {
++            let mut slot = slot.borrow_mut();
++            let replace = match slot.as_ref() {
++                None => true,
++                Some(existing) => buf.capacity() > existing.capacity(),
++            };
++            if replace {
++                *slot = Some(buf);
++            }
++        });
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        drop(buf);
++    }
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static STATE_ID_POOL: core::cell::RefCell<Option<Vec<StateID>>> =
++        core::cell::RefCell::new(None);
++}
++
++/// Drop excess capacity only when it is far past the length.
++///
++/// A modest overallocation is what the next build on this thread reuses (see
++/// [`NFA`]'s `Drop`). `memory_usage` counts lengths, not capacities. Without
++/// `std` there is no pool, so the historical tight fit stays.
++fn release_spare<T>(v: &mut Vec<T>) {
++    #[cfg(feature = "std")]
++    {
++        if v.capacity() > v.len().saturating_mul(4) {
++            v.shrink_to_fit();
++        }
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        v.shrink_to_fit();
++    }
++}
++
++/// Heap buffers of one noncontiguous NFA, retained for the next build.
++#[cfg(feature = "std")]
++struct NfaScratch {
++    states: Vec<State>,
++    sparse: Vec<Transition>,
++    dense: Vec<StateID>,
++    matches: Vec<Match>,
++    pattern_lens: Vec<SmallIndex>,
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static NFA_POOL: core::cell::RefCell<Option<NfaScratch>> =
++        core::cell::RefCell::new(None);
++}
++
++#[cfg(feature = "std")]
++fn take_nfa_scratch(min_states: usize) -> Option<NfaScratch> {
++    NFA_POOL
++        .try_with(|slot| {
++            let mut slot = slot.borrow_mut();
++            let big_enough = match slot.as_ref() {
++                Some(scratch) => scratch.states.capacity() >= min_states,
++                None => false,
++            };
++            if big_enough {
++                slot.take()
++            } else {
++                None
++            }
++        })
++        .ok()
++        .flatten()
++}
++
++#[cfg(feature = "std")]
++fn recycle_nfa_scratch(scratch: NfaScratch) {
++    if scratch.states.capacity() == 0 {
++        return;
++    }
++    let _ = NFA_POOL.try_with(|slot| {
++        let mut slot = slot.borrow_mut();
++        let replace = match slot.as_ref() {
++            None => true,
++            Some(existing) => {
++                scratch.states.capacity() > existing.states.capacity()
++            }
++        };
++        if replace {
++            *slot = Some(scratch);
++        }
++    });
++}
++
++#[cfg(feature = "std")]
++impl Drop for NFA {
++    fn drop(&mut self) {
++        // One slot. A larger automaton replaces a smaller one; anything else
++        // is freed. `try_with` so TLS teardown does not panic.
++        let scratch = NfaScratch {
++            states: core::mem::take(&mut self.states),
++            sparse: core::mem::take(&mut self.sparse),
++            dense: core::mem::take(&mut self.dense),
++            matches: core::mem::take(&mut self.matches),
++            pattern_lens: core::mem::take(&mut self.pattern_lens),
++        };
++        recycle_nfa_scratch(scratch);
++    }
++}
+diff --git a/src/util/alphabet.rs b/src/util/alphabet.rs
+index 69724fa..df83245 100644
+--- a/src/util/alphabet.rs
++++ b/src/util/alphabet.rs
+@@ -229,6 +229,22 @@ impl ByteClassSet {
+         self.0.add(end);
+     }
+ 
++    /// Record a single byte as its own equivalence-class boundary.
++    ///
++    /// Equivalent to [`set_range`]`(byte, byte)`, but returns immediately when
++    /// those bits are already set. Trie construction calls this once per
++    /// pattern byte; after the alphabet has been observed that is the common
++    /// case.
++    #[inline]
++    pub(crate) fn set_byte(&mut self, byte: u8) {
++        if byte > 0 && !self.0.contains(byte - 1) {
++            self.0.add(byte - 1);
++            self.0.add(byte);
++        } else if !self.0.contains(byte) {
++            self.0.add(byte);
++        }
++    }
++
+     /// Convert this boolean set to a map that maps all byte values to their
+     /// corresponding equivalence class. The last mapping indicates the largest
+     /// equivalence class identifier (which is never bigger than 255).
+@@ -270,6 +286,7 @@ impl ByteSet {
+     /// Add a byte to this set.
+     ///
+     /// If the given byte already belongs to this set, then this is a no-op.
++    #[inline]
+     pub(crate) fn add(&mut self, byte: u8) {
+         let bucket = byte / 128;
+         let bit = byte % 128;
+@@ -277,6 +294,7 @@ impl ByteSet {
+     }
+ 
+     /// Return true if and only if the given byte is in this set.
++    #[inline]
+     pub(crate) fn contains(&self, byte: u8) -> bool {
+         let bucket = byte / 128;
+         let bit = byte % 128;
+diff --git a/src/util/remapper.rs b/src/util/remapper.rs
+index 7c47a08..9ca91c4 100644
+--- a/src/util/remapper.rs
++++ b/src/util/remapper.rs
+@@ -117,38 +117,18 @@ impl Remapper {
+     /// Complete the remapping process by rewriting all state IDs in the
+     /// remappable value according to the swaps performed.
+     pub(crate) fn remap(mut self, r: &mut impl Remappable) {
+-        // Update the map to account for states that have been swapped
+-        // multiple times. For example, if (A, C) and (C, G) are swapped, then
+-        // transitions previously pointing to A should now point to G. But if
+-        // we don't update our map, they will erroneously be set to C. All we
+-        // do is follow the swaps in our map until we see our original state
+-        // ID.
++        // `map[index]` is the original state id that pairwise swaps have
++        // moved into that slot. Transitions still name original ids, so they
++        // need the inverse: original id → the id of the slot it now occupies.
+         //
+-        // The intuition here is to think about how changes are made to the
+-        // map: only through pairwise swaps. That means that starting at any
+-        // given state, it is always possible to find the loop back to that
+-        // state by following the swaps represented in the map (which might be
+-        // 0 swaps).
+-        //
+-        // We are also careful to clone the map before starting in order to
+-        // freeze it. We use the frozen map to find our loops, since we need to
+-        // update our map as well. Without freezing it, our updates could break
+-        // the loops referenced above and produce incorrect results.
++        // Following each swap-cycle to compute that inverse is quadratic when
++        // shuffling produces one long cycle (common once many match states
++        // are partitioned to the front). The permutation is inverted directly
++        // instead; both produce `map[index(original)] = current`.
+         let oldmap = self.map.clone();
+         for i in 0..r.state_len() {
+-            let cur_id = self.idx.to_state_id(i);
+-            let mut new_id = oldmap[i];
+-            if cur_id == new_id {
+-                continue;
+-            }
+-            loop {
+-                let id = oldmap[self.idx.to_index(new_id)];
+-                if cur_id == id {
+-                    self.map[i] = new_id;
+-                    break;
+-                }
+-                new_id = id;
+-            }
++            let original_id = oldmap[i];
++            self.map[self.idx.to_index(original_id)] = self.idx.to_state_id(i);
+         }
+         r.remap(|sid| self.map[self.idx.to_index(sid)]);
+     }

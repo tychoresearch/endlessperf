@@ -1,0 +1,334 @@
+diff --git a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+index 239c6bbc..4a54da6f 100644
+--- a/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
++++ b/src/UglyToad.PdfPig/Filters/Lzw/BitStream.cs
+@@ -6,8 +6,9 @@
+     {
+         private readonly ReadOnlySpan<byte> data;
+ 
+-        private int currentWithinByteBitOffset;
+         private int currentByteIndex;
++        private ulong bitBuffer;
++        private int bitsInBuffer;
+ 
+         public BitStream(ReadOnlySpan<byte> data)
+         {
+@@ -16,48 +17,20 @@
+ 
+         public int Get(int numberOfBits)
+         {
+-            var endWithinByteBitOffset = (numberOfBits + currentWithinByteBitOffset) % 8;
+-
+-            var numberOfBytesToRead = (numberOfBits + currentWithinByteBitOffset) / 8;
+-
+-            if (endWithinByteBitOffset != 0)
+-            {
+-                numberOfBytesToRead++;
+-            }
+-
+-            var result = 0;
+-            for (var i = 0; i < numberOfBytesToRead; i++)
++            while (bitsInBuffer < numberOfBits)
+             {
+-                if (i > 0)
+-                {
+-                    currentByteIndex++;
+-                }
+-
+                 if (currentByteIndex >= data.Length)
+                 {
+-                    throw new InvalidOperationException($"Reached the end of the bit stream while trying to read {i} bits.");
++                    throw new InvalidOperationException($"Reached the end of the bit stream while trying to read {numberOfBits} bits.");
+                 }
+ 
+-                result <<= 8;
+-                result |= data[currentByteIndex];
++                bitBuffer = (bitBuffer << 8) | data[currentByteIndex++];
++                bitsInBuffer += 8;
+             }
+ 
+-            // Trim trailing bits.
+-            if (endWithinByteBitOffset > 0)
+-            {
+-                result >>= 8 - endWithinByteBitOffset;
+-            }
+-            else
+-            {
+-                currentByteIndex++;
+-            }
+-
+-            // 'And' out the leading bits.
+-            var firstBitOfDataWithinInt = sizeof(int) * 8 - numberOfBits;
+-            result &= (int)(0xffffffff >> firstBitOfDataWithinInt);
+-
+-            currentWithinByteBitOffset = endWithinByteBitOffset;
+-
++            bitsInBuffer -= numberOfBits;
++            var result = (int)(bitBuffer >> bitsInBuffer) & (int)((1UL << numberOfBits) - 1);
++            bitBuffer &= bitsInBuffer == 0 ? 0 : (1UL << bitsInBuffer) - 1;
+             return result;
+         }
+     }
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..2bd2758e 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -4,9 +4,9 @@ namespace UglyToad.PdfPig.Filters
+ {
+     using Core;
+     using System;
+-    using System.Collections.Generic;
+-    using Lzw;
++    using System.Buffers;
+     using System.IO;
++    using Lzw;
+     using Tokens;
+     using Util;
+ 
+@@ -48,12 +48,26 @@ namespace UglyToad.PdfPig.Filters
+ 
+         private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
+-            using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
++            var output = new OutputBuffer(input.Length + (input.Length >> 1)); // A guess.
++
++            // A dictionary entry is a link to its prefix and one trailing byte. The old
++            // implementation materialized the complete byte sequence for every entry. Apart
++            // from the dictionary lookup, that made a large stream allocate once per code and
++            // repeatedly copy increasingly long sequences. Expand one entry into this reusable
++            // scratch buffer instead.
++            var prefixes = ArrayPool<int>.Shared.Rent(4096);
++            var suffixes = ArrayPool<byte>.Shared.Rent(4096);
++            var sequence = ArrayPool<byte>.Shared.Rent(4096);
++
++            try
+             {
+-                var table = GetDefaultTable();
++                for (var i = 0; i < 256; i++)
++                {
++                    suffixes[i] = (byte)i;
++                }
+ 
+                 var codeBits = 9;
++                var nextCode = 258;
+ 
+                 var data = new BitStream(input);
+ 
+@@ -72,55 +86,47 @@ namespace UglyToad.PdfPig.Filters
+ 
+                     if (next == ClearTable)
+                     {
+-                        table = GetDefaultTable();
+                         previous = -1;
+                         codeBits = 9;
++                        nextCode = 258;
+                         continue;
+                     }
+ 
+-                    if (table.TryGetValue(next, out var b))
++                    byte first;
++                    if (next < nextCode)
+                     {
+-                        result.Write(b,0, b.Length);
+-
+-                        if (previous >= 0)
+-                        {
+-                            var lastSequence = table[previous];
+-
+-                            var newSequence = new byte[lastSequence.Length + 1];
+-
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
+-
+-                            newSequence[lastSequence.Length] = b[0];
+-
+-                            table[table.Count] = newSequence;
+-                        }
++                        var length = Expand(next, prefixes, suffixes, sequence);
++                        first = sequence[0];
++                        output.Write(sequence, length);
+                     }
+                     else
+                     {
+-                        var lastSequence = table[previous];
+-
+-                        var newSequence = new byte[lastSequence.Length + 1];
+-
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
+-
+-                        newSequence[lastSequence.Length] = lastSequence[0];
++                        // The one code which may not have been installed yet is the
++                        // KwKwK case: previous + its first byte.
++                        var length = Expand(previous, prefixes, suffixes, sequence);
++                        first = sequence[0];
++                        sequence[length++] = first;
++                        output.Write(sequence, length);
++                    }
+ 
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
++                    if (previous >= 0 && nextCode < prefixes.Length)
++                    {
++                        prefixes[nextCode] = previous;
++                        suffixes[nextCode] = first;
++                        nextCode++;
+                     }
+ 
+                     previous = next;
+ 
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
++                    if (nextCode >= ElevenBitBoundary + codeOffset)
+                     {
+                         codeBits = 12;
+                     }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
++                    else if (nextCode >= TenBitBoundary + codeOffset)
+                     {
+                         codeBits = 11;
+                     }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
++                    else if (nextCode >= NineBitBoundary + codeOffset)
+                     {
+                         codeBits = 10;
+                     }
+@@ -130,25 +136,128 @@ namespace UglyToad.PdfPig.Filters
+                     }
+                 }
+ 
+-                result.Flush();
++                if (predictor <= 1)
++                {
++                    return output.AsMemory();
++                }
++
++                return ApplyPredictor(output, predictor, colors, bitsPerComponent, columns);
++            }
++            finally
++            {
++                ArrayPool<int>.Shared.Return(prefixes);
++                ArrayPool<byte>.Shared.Return(suffixes);
++                ArrayPool<byte>.Shared.Return(sequence);
++            }
++        }
++
++        private static Memory<byte> ApplyPredictor(OutputBuffer encoded, int predictor, int colors, int bitsPerComponent, int columns)
++        {
++            var rowLength = PngPredictor.CalculateRowLength(colors, bitsPerComponent, columns);
++            if (rowLength <= 0)
++            {
++                // Keep the established stream implementation for invalid dimensions.
++                using (var predictedOutput = new MemoryStream(encoded.Length))
++                using (var predicted = PngPredictor.WrapPredictor(predictedOutput, predictor, colors, bitsPerComponent, columns))
++                {
++                    predicted.Write(encoded.Buffer, 0, encoded.Length);
++                    predicted.Flush();
++                    return predictedOutput.AsMemory();
++                }
++            }
++
++            var row = new byte[rowLength];
++            var previousRow = new byte[rowLength];
++            var output = new OutputBuffer(encoded.Length);
++            var offset = 0;
++            var perRowPredictor = predictor >= 10;
++
++            while (offset < encoded.Length)
++            {
++                var rowPredictor = predictor;
++                if (perRowPredictor)
++                {
++                    rowPredictor = encoded.Buffer[offset++] + 10;
++                    if (offset == encoded.Length)
++                    {
++                        break;
++                    }
++                }
++
++                var count = Math.Min(rowLength, encoded.Length - offset);
++                System.Buffer.BlockCopy(encoded.Buffer, offset, row, 0, count);
++                offset += count;
++
++                if (count < rowLength)
++                {
++                    Array.Clear(row, count, rowLength - count);
++                }
+ 
+-                return output.AsMemory();
++                PngPredictor.DecodePredictorRow(rowPredictor, colors, bitsPerComponent, columns, row, previousRow);
++                output.Write(row, rowLength);
++                (row, previousRow) = (previousRow, row);
+             }
++
++            return output.AsMemory();
+         }
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        private static int Expand(int code, int[] prefixes, byte[] suffixes, byte[] sequence)
+         {
+-            var table = new Dictionary<int, byte[]>();
++            var length = 0;
++            while (code >= 256)
++            {
++                sequence[length++] = suffixes[code];
++                code = prefixes[code];
++            }
++
++            sequence[length++] = (byte)code;
+ 
+-            for (var i = 0; i < 256; i++)
++            // The links are followed backwards, while Stream.Write expects forward order.
++            for (var left = 0; left < length / 2; left++)
+             {
+-                table[i] = [(byte)i];
++                var right = length - left - 1;
++                (sequence[left], sequence[right]) = (sequence[right], sequence[left]);
+             }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++            return length;
++        }
++
++        private sealed class OutputBuffer
++        {
++            private byte[] buffer;
+ 
+-            return table;
++            public OutputBuffer(int initialCapacity)
++            {
++                buffer = new byte[Math.Max(initialCapacity, 256)];
++            }
++
++            public byte[] Buffer => buffer;
++
++            public int Length { get; private set; }
++
++            public void Write(byte[] source, int count)
++            {
++                var required = Length + count;
++                if (required > buffer.Length)
++                {
++                    var capacity = buffer.Length;
++                    while (capacity < required)
++                    {
++                        var nextCapacity = capacity * 2;
++                        capacity = nextCapacity > capacity ? nextCapacity : required;
++                    }
++
++                    Array.Resize(ref buffer, capacity);
++                }
++
++                System.Buffer.BlockCopy(source, 0, buffer, Length, count);
++                Length = required;
++            }
++
++            public Memory<byte> AsMemory()
++            {
++                return buffer.AsMemory(0, Length);
++            }
+         }
+     }
+-}
+\ No newline at end of file
++}

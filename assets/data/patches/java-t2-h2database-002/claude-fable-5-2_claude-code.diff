@@ -1,0 +1,773 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..6e6944a 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -373,6 +373,20 @@ public abstract void addGlobalCondition(Parameter param, int columnId,
+      */
+     public abstract boolean allowGlobalConditions();
+ 
++    /**
++     * Check whether the plan of this query reads rows from the same tables
++     * using the same indexes in the same order and processes them in the same
++     * way as the plan of the specified query. If two queries with the same
++     * plan differ only in global conditions, rows that are returned by both
++     * queries appear in their results in the same order.
++     *
++     * @param query the other query
++     * @return true if both queries have the same plan
++     */
++    public boolean hasSamePlan(Query query) {
++        return false;
++    }
++
+     /**
+      * Check if this expression and all sub-expressions can fulfill a criteria.
+      * If any part returns false, the result is false.
+@@ -561,6 +575,54 @@ public final ResultInterface query(long limit, ResultTarget target) {
+         return r;
+     }
+ 
++    /**
++     * Execute the query only if its complete result can be reused by the
++     * following executions, as in {@link #query(long)}. Unlike that method,
++     * this method returns the same instance of the result until the query needs
++     * to be re-evaluated, so the caller can keep own data derived from the
++     * returned result as long as it gets the same instance. The returned
++     * result must not be closed by the caller.
++     *
++     * @param evaluate
++     *            whether the query may be evaluated if its last result can't be
++     *            reused
++     * @return the result, or {@code null} if the result of this query can't be
++     *         reused in the current state of the session or the query needs to
++     *         be evaluated, but it isn't allowed
++     */
++    public final ResultInterface queryReusable(boolean evaluate) {
++        if (isUnion() || getNoCache() || !getDatabase().getOptimizeReuseResults()
++                || (session.isLazyQueryExecution() && !neverLazy)
++                || session.getTransaction().getIsolationLevel() == IsolationLevel.READ_UNCOMMITTED) {
++            return null;
++        }
++        long now = session.getStatementModificationDataId();
++        long maxDataModificationId = getMaxDataModificationId();
++        if (maxDataModificationId > now || isUpdatedInCurrentTransaction()) {
++            return null;
++        }
++        Value[] params = getParameterValues();
++        if (lastResult != null && !lastResult.isClosed()
++                && maxDataModificationId <= lastEvaluated
++                && lastLimit == 0L && sameParameters(params, lastParameters)
++                && Arrays.equals(inPredicateSortTypes, lastInPredicateSortTypes)) {
++            fireBeforeSelectTriggers();
++            return lastResult;
++        }
++        if (!evaluate) {
++            return null;
++        }
++        fireBeforeSelectTriggers();
++        closeLastResult();
++        resetLastResult();
++        ResultInterface r = queryWithoutCacheLazyCheck(0L, null);
++        lastParameters = params;
++        lastResult = r;
++        lastInPredicateSortTypes = inPredicateSortTypes;
++        lastEvaluated = now;
++        return r;
++    }
++
+     private void closeLastResult() {
+         if (lastResult != null) {
+             lastResult.close();
+@@ -604,6 +666,9 @@ && sameParameters(params, lastParameters)) {
+     }
+ 
+     private boolean isUpdatedInCurrentTransaction() {
++        if (!session.hasUpdatedTablesInCurrentTransaction()) {
++            return false;
++        }
+         HashSet<DbObject> dependencies = new HashSet<>();
+         collectDependencies(dependencies);
+         for (DbObject dependency : dependencies) {
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..65bd927 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,10 +897,11 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
+-                    QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+-                    if (idx != null && idx.getQuery() != null) {
+-                        idx.getQuery().setNeverLazy(true);
++                // views, derived tables, and CTEs
++                if (f != top && f.getIndex() instanceof QueryExpressionIndex) {
++                    Query query = ((QueryExpressionIndex) f.getIndex()).getQuery();
++                    if (query != null) {
++                        query.setNeverLazy(true);
+                     }
+                 }
+             });
+@@ -1793,6 +1793,28 @@ public boolean allowGlobalConditions() {
+         return offsetExpr == null && fetchExpr == null && distinctExpressions == null;
+     }
+ 
++    @Override
++    public boolean hasSamePlan(Query query) {
++        if (!(query instanceof Select)) {
++            return false;
++        }
++        Select other = (Select) query;
++        return isQuickAggregateQuery == other.isQuickAggregateQuery && isDistinctQuery == other.isDistinctQuery
++                && isGroupSortedQuery == other.isGroupSortedQuery && indexSortedColumns == other.indexSortedColumns
++                && hasSamePlan(topTableFilter, other.topTableFilter);
++    }
++
++    private static boolean hasSamePlan(TableFilter f1, TableFilter f2) {
++        for (; f1 != null && f2 != null; f1 = f1.getJoin(), f2 = f2.getJoin()) {
++            if (f1.getTable() != f2.getTable() || f1.getIndex() != f2.getIndex()
++                    || f1.isIndexReverse() != f2.isIndexReverse()
++                    || !hasSamePlan(f1.getNestedJoin(), f2.getNestedJoin())) {
++                return false;
++            }
++        }
++        return f1 == f2;
++    }
++
+     public SortOrder getSortOrder() {
+         return sort;
+     }
+diff --git a/h2/src/main/org/h2/engine/SessionLocal.java b/h2/src/main/org/h2/engine/SessionLocal.java
+index 8e9d9e3..a1732fb 100644
+--- a/h2/src/main/org/h2/engine/SessionLocal.java
++++ b/h2/src/main/org/h2/engine/SessionLocal.java
+@@ -973,6 +973,15 @@ public boolean isUpdatedInCurrentTransaction(Table table) {
+         return updates.contains(table);
+     }
+ 
++    /**
++     * Checks if any table was updated within current transaction.
++     *
++     * @return whether any table was updated within current transaction
++     */
++    public boolean hasUpdatedTablesInCurrentTransaction() {
++        return !updates.isEmpty();
++    }
++
+     /**
+      * Unlock just this table.
+      *
+diff --git a/h2/src/main/org/h2/index/QueryExpressionLookup.java b/h2/src/main/org/h2/index/QueryExpressionLookup.java
+new file mode 100644
+index 0000000..4c14aef
+--- /dev/null
++++ b/h2/src/main/org/h2/index/QueryExpressionLookup.java
+@@ -0,0 +1,365 @@
++/*
++ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
++ * and the EPL 1.0 (https://h2database.com/html/license.html).
++ * Initial Developer: H2 Group
++ */
++package org.h2.index;
++
++import java.util.Arrays;
++import java.util.HashSet;
++
++import org.h2.command.query.Query;
++import org.h2.engine.Database;
++import org.h2.engine.DbObject;
++import org.h2.engine.SessionLocal;
++import org.h2.expression.ExpressionVisitor;
++import org.h2.result.ResultInterface;
++import org.h2.result.SearchRow;
++import org.h2.table.QueryExpressionTable;
++import org.h2.table.Table;
++import org.h2.util.IntArray;
++import org.h2.value.Value;
++import org.h2.value.ValueNull;
++
++/**
++ * A lookup of rows of a query expression in its materialized result.
++ *
++ * A regular query expression index evaluates its query with additional
++ * conditions for every searched combination of values, this evaluation may
++ * need to read all rows from the sources of the query again and again. If the
++ * index has equality conditions, the same rows can be found in the result of
++ * the query without these additional conditions, this result needs to be
++ * evaluated only once while it can be reused. Because the complete result may
++ * be much larger than the requested parts of it, it is materialized only when
++ * the estimated cost of evaluations of the query with conditions for different
++ * keys exceeds the estimated cost of this materialization.
++ */
++final class QueryExpressionLookup {
++
++    /**
++     * How many estimated costs of evaluation of the query without conditions
++     * must be spent or saved to materialize its result.
++     */
++    private static final int COST_FACTOR = 4;
++
++    private final RegularQueryExpressionIndex index;
++
++    /**
++     * Identifiers of all columns with conditions.
++     */
++    private final int[] columns;
++
++    /**
++     * Identifiers of columns with equality conditions.
++     */
++    private final int[] keyColumns;
++
++    /**
++     * Identifiers of columns without equality conditions that have conditions
++     * for the lower bound.
++     */
++    private final int[] startColumns;
++
++    /**
++     * Identifiers of columns with conditions for the upper bound.
++     */
++    private final int[] endColumns;
++
++    /**
++     * Value types of columns of the table.
++     */
++    private final int[] valueTypes;
++
++    /**
++     * The query without additional conditions, or {@code null} if it wasn't
++     * prepared yet.
++     */
++    private Query query;
++
++    /**
++     * The estimated cost of materialization.
++     */
++    private double cost;
++
++    /**
++     * The estimated cost of evaluations of the query with conditions for
++     * different keys that were performed or avoided and weren't yet spent for
++     * materialization.
++     */
++    private double credit;
++
++    /**
++     * The result of {@link #query} with {@link #rows}.
++     */
++    private ResultInterface result;
++
++    /**
++     * Rows of {@link #result} sorted by {@link #keyColumns}. Rows with the
++     * same key are in the order of the result.
++     */
++    private Value[][] rows;
++
++    /**
++     * The key of the last search.
++     */
++    private Value[] lastKey;
++
++    /**
++     * The rows with range of {@link #lastKey}, or {@code null}.
++     */
++    private Value[][] lastRows;
++
++    private int lastStart, lastEnd;
++
++    private boolean disabled;
++
++    /**
++     * Creates a lookup for a new index if it is possible.
++     *
++     * @param index
++     *            the index
++     * @param masks
++     *            the masks
++     * @param query
++     *            the query without additional conditions
++     * @return the lookup, or {@code null}
++     */
++    static QueryExpressionLookup create(RegularQueryExpressionIndex index, int[] masks, Query query) {
++        if (query.isUnion()) {
++            // Result of union isn't reused
++            return null;
++        }
++        QueryExpressionTable table = index.table;
++        int[] valueTypes = new int[masks.length];
++        IntArray columns = new IntArray(), keyColumns = new IntArray(), startColumns = new IntArray(),
++                endColumns = new IntArray();
++        for (int i = 0; i < masks.length; i++) {
++            int mask = masks[i];
++            if (mask == 0) {
++                continue;
++            }
++            // Values of the same data type with a total order are required,
++            // values of other data types need the actual conditions
++            int valueType = table.getColumn(i).getType().getValueType();
++            if ((mask & ~(IndexCondition.EQUALITY | IndexCondition.RANGE)) != 0
++                    || !(valueType >= Value.CHAR && valueType <= Value.INTERVAL_MINUTE_TO_SECOND
++                            && valueType != Value.CLOB && valueType != Value.BLOB || valueType == Value.UUID)
++                    || !query.getExpressions().get(i).getNonAliasExpression()
++                            .isEverything(ExpressionVisitor.QUERY_COMPARABLE_VISITOR)) {
++                return null;
++            }
++            valueTypes[i] = valueType;
++            columns.add(i);
++            if ((mask & IndexCondition.EQUALITY) != 0) {
++                keyColumns.add(i);
++            } else if ((mask & IndexCondition.START) != 0) {
++                startColumns.add(i);
++            }
++            if ((mask & IndexCondition.END) != 0) {
++                endColumns.add(i);
++            }
++        }
++        if (keyColumns.size() == 0) {
++            return null;
++        }
++        return new QueryExpressionLookup(index, toArray(columns), toArray(keyColumns), toArray(startColumns),
++                toArray(endColumns), valueTypes);
++    }
++
++    private static int[] toArray(IntArray array) {
++        int[] result = new int[array.size()];
++        array.toArray(result);
++        return result;
++    }
++
++    private QueryExpressionLookup(RegularQueryExpressionIndex index, int[] columns, int[] keyColumns,
++            int[] startColumns, int[] endColumns, int[] valueTypes) {
++        this.index = index;
++        this.columns = columns;
++        this.keyColumns = keyColumns;
++        this.startColumns = startColumns;
++        this.endColumns = endColumns;
++        this.valueTypes = valueTypes;
++    }
++
++    /**
++     * Tries to find rows in the materialized result.
++     *
++     * @param session
++     *            the session
++     * @param first
++     *            the first row, or {@code null}
++     * @param last
++     *            the last row, or {@code null}
++     * @return the cursor, or {@code null} if the query with conditions needs
++     *         to be evaluated
++     */
++    Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
++        if (disabled || first == null || !hasValues(first, keyColumns) || !hasValues(first, startColumns)
++                || endColumns.length > 0 && (last == null || !hasValues(last, endColumns))) {
++            return null;
++        }
++        int[] keyColumns = this.keyColumns;
++        int count = keyColumns.length;
++        Value[] key = new Value[count];
++        for (int i = 0; i < count; i++) {
++            key[i] = first.getValue(keyColumns[i]);
++        }
++        if (lastKey == null || !isSameKey(session, lastKey, key)) {
++            lastKey = key;
++            lastRows = null;
++            // Result of the query with conditions can't be reused for a
++            // different key
++            credit += index.getQuery().getCost();
++        }
++        Value[][] rows = getRows(session);
++        if (rows == null) {
++            return null;
++        }
++        if (rows != lastRows) {
++            int start = 0, end = rows.length;
++            while (start < end) {
++                int mid = (start + end) >>> 1;
++                if (compareWithKey(session, rows[mid], key) < 0) {
++                    start = mid + 1;
++                } else {
++                    end = mid;
++                }
++            }
++            for (int length = rows.length; end < length && compareWithKey(session, rows[end], key) == 0;) {
++                end++;
++            }
++            lastRows = rows;
++            lastStart = start;
++            lastEnd = end;
++        }
++        return new QueryExpressionLookupCursor(index, session, rows, lastStart, lastEnd, first, last, startColumns,
++                endColumns);
++    }
++
++    /**
++     * Returns whether the specified columns of the search row have non-null
++     * values of data types of these columns.
++     */
++    private boolean hasValues(SearchRow row, int[] columns) {
++        for (int column : columns) {
++            Value v = row.getValue(column);
++            if (v == null || v.getValueType() != valueTypes[column]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static boolean isSameKey(SessionLocal session, Value[] key1, Value[] key2) {
++        for (int i = 0; i < key1.length; i++) {
++            if (session.compare(key1[i], key2[i]) != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private int compareWithKey(SessionLocal session, Value[] row, Value[] key) {
++        int[] keyColumns = this.keyColumns;
++        for (int i = 0; i < key.length; i++) {
++            int c = session.compare(row[keyColumns[i]], key[i]);
++            if (c != 0) {
++                return c;
++            }
++        }
++        return 0;
++    }
++
++    private Value[][] getRows(SessionLocal session) {
++        Query q = query;
++        if (q == null) {
++            Query queryWithConditions = index.getQuery();
++            if (credit < queryWithConditions.getCost() * COST_FACTOR) {
++                return null;
++            }
++            q = session.prepareQueryExpression(index.querySQL, index.table.getQueryScope());
++            q.setNeverLazy(true);
++            q.preparePlan();
++            // Rows with the same key must be returned in the same order and
++            // triggers must be fired the same number of times
++            if (!q.hasSamePlan(queryWithConditions) || hasSelectTrigger(q)) {
++                disabled = true;
++                return null;
++            }
++            query = q;
++            cost = Math.max(q.getCost(), queryWithConditions.getCost()) * COST_FACTOR;
++        }
++        index.setOriginalParameters(session, q.getParameters());
++        ResultInterface r = q.queryReusable(credit >= cost);
++        if (r == null) {
++            return null;
++        }
++        if (r != result) {
++            result = null;
++            rows = null;
++            credit -= cost;
++            Value[][] newRows = materialize(session, r);
++            if (newRows == null) {
++                disabled = true;
++                query = null;
++                lastKey = null;
++                lastRows = null;
++                return null;
++            }
++            result = r;
++            rows = newRows;
++        } else if (credit > cost) {
++            // Don't collect too much for the case when rows will be searched
++            // less actively
++            credit = cost;
++        }
++        return rows;
++    }
++
++    private static boolean hasSelectTrigger(Query query) {
++        HashSet<DbObject> dependencies = new HashSet<>();
++        query.collectDependencies(dependencies);
++        for (DbObject dependency : dependencies) {
++            if (dependency instanceof Table && ((Table) dependency).hasSelectTrigger()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private Value[][] materialize(SessionLocal session, ResultInterface result) {
++        Database db = session.getDatabase();
++        long rowCount = result.getRowCount();
++        // Larger results aren't held in memory
++        if (rowCount > (db.isPersistent() && !db.isReadOnly() ? db.getMaxMemoryRows() : Integer.MAX_VALUE - 8)) {
++            return null;
++        }
++        Value[][] rows = new Value[(int) rowCount][];
++        result.reset();
++        for (int i = 0; result.next(); i++) {
++            Value[] row = result.currentRow();
++            for (int column : columns) {
++                Value v = row[column];
++                if (v != ValueNull.INSTANCE && v.getValueType() != valueTypes[column]) {
++                    return null;
++                }
++            }
++            rows[i] = row;
++        }
++        result.reset();
++        int[] keyColumns = this.keyColumns;
++        // This sort is stable
++        Arrays.sort(rows, (a, b) -> {
++            for (int column : keyColumns) {
++                int c = session.compare(a[column], b[column]);
++                if (c != 0) {
++                    return c;
++                }
++            }
++            return 0;
++        });
++        return rows;
++    }
++
++}
+diff --git a/h2/src/main/org/h2/index/QueryExpressionLookupCursor.java b/h2/src/main/org/h2/index/QueryExpressionLookupCursor.java
+new file mode 100644
+index 0000000..ca13f26
+--- /dev/null
++++ b/h2/src/main/org/h2/index/QueryExpressionLookupCursor.java
+@@ -0,0 +1,129 @@
++/*
++ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
++ * and the EPL 1.0 (https://h2database.com/html/license.html).
++ * Initial Developer: H2 Group
++ */
++package org.h2.index;
++
++import org.h2.engine.SessionLocal;
++import org.h2.message.DbException;
++import org.h2.result.Row;
++import org.h2.result.SearchRow;
++import org.h2.table.Table;
++import org.h2.value.Value;
++import org.h2.value.ValueNull;
++
++/**
++ * The cursor implementation of a query expression index over a range of rows
++ * of the materialized result of its query.
++ */
++final class QueryExpressionLookupCursor implements Cursor {
++
++    private final Table table;
++    private final QueryExpressionIndex index;
++    private final SessionLocal session;
++    private final Value[][] rows;
++    private final int end;
++    private final SearchRow first, last;
++    private final int[] startColumns, endColumns;
++    private int pos;
++    private Row current;
++
++    /**
++     * Creates a new cursor.
++     *
++     * @param index
++     *            the index
++     * @param session
++     *            the session
++     * @param rows
++     *            the materialized rows
++     * @param start
++     *            the index of the first row, inclusive
++     * @param end
++     *            the index of the last row, exclusive
++     * @param first
++     *            the first row
++     * @param last
++     *            the last row, or {@code null}
++     * @param startColumns
++     *            identifiers of columns with lower bounds that need to be
++     *            checked
++     * @param endColumns
++     *            identifiers of columns with upper bounds that need to be
++     *            checked
++     */
++    QueryExpressionLookupCursor(QueryExpressionIndex index, SessionLocal session, Value[][] rows, int start, int end,
++            SearchRow first, SearchRow last, int[] startColumns, int[] endColumns) {
++        this.table = index.getTable();
++        this.index = index;
++        this.session = session;
++        this.rows = rows;
++        this.pos = start;
++        this.end = end;
++        this.first = first;
++        this.last = last;
++        this.startColumns = startColumns;
++        this.endColumns = endColumns;
++    }
++
++    @Override
++    public Row get() {
++        return current;
++    }
++
++    @Override
++    public SearchRow getSearchRow() {
++        return current;
++    }
++
++    @Override
++    public boolean next() {
++        while (pos < end) {
++            Value[] values = rows[pos++];
++            if (!isInRange(values)) {
++                continue;
++            }
++            current = table.getTemplateRow();
++            for (int i = 0, len = current.getColumnCount(); i < len; i++) {
++                Value v = i < values.length ? values[i] : ValueNull.INSTANCE;
++                current.setValue(i, v);
++            }
++            if (first != null && index.compareRows(current, first) < 0) {
++                continue;
++            }
++            if (last != null && index.compareRows(current, last) > 0) {
++                continue;
++            }
++            return true;
++        }
++        current = null;
++        return false;
++    }
++
++    /**
++     * Checks conditions for lower and upper bounds like the query with these
++     * conditions does.
++     */
++    private boolean isInRange(Value[] values) {
++        for (int column : startColumns) {
++            Value v = values[column];
++            if (v == ValueNull.INSTANCE || session.compare(v, first.getValue(column)) < 0) {
++                return false;
++            }
++        }
++        for (int column : endColumns) {
++            Value v = values[column];
++            if (v == ValueNull.INSTANCE || session.compare(v, last.getValue(column)) > 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    @Override
++    public boolean previous() {
++        throw DbException.getInternalError(toString());
++    }
++
++}
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..b50b361 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -7,12 +7,14 @@
+ 
+ import java.util.ArrayList;
+ 
++import org.h2.api.ErrorCode;
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.message.DbException;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+@@ -34,6 +36,12 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * The lookup in the materialized result of the query without conditions,
++     * or {@code null} if it isn't possible.
++     */
++    private QueryExpressionLookup lookup;
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -54,6 +62,7 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         indexMasks = masks;
+         Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
+         if (masks != null && q.allowGlobalConditions()) {
++            lookup = QueryExpressionLookup.create(this, masks, q);
+             q = addConditions(table, querySQL, originalParameters, session, masks, q);
+         }
+         q.preparePlan();
+@@ -170,16 +179,24 @@ public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow la
+     }
+ 
+     private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
+-        ArrayList<Parameter> paramList = query.getParameters();
+-        if (originalParameters != null) {
+-            for (Parameter orig : originalParameters) {
+-                if (orig != null) {
+-                    int idx = orig.getIndex();
+-                    Value value = orig.getValue(session);
+-                    setParameter(paramList, idx, value);
++        if (lookup != null && intersection == null) {
++            try {
++                Cursor cursor = lookup.find(session, first, last);
++                if (cursor != null) {
++                    return cursor;
++                }
++            } catch (DbException e) {
++                if (e.getErrorCode() == ErrorCode.STATEMENT_WAS_CANCELED) {
++                    throw e;
+                 }
++                // The query with conditions still may be evaluated
++                // successfully, for example, when this exception is caused by
++                // a row that doesn't meet them
++                lookup = null;
+             }
+         }
++        ArrayList<Parameter> paramList = query.getParameters();
++        setOriginalParameters(session, paramList);
+         int len;
+         if (first != null) {
+             len = first.getColumnCount();
+@@ -209,6 +226,27 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         return new QueryExpressionCursor(this, query.query(0), first, last);
+     }
+ 
++    /**
++     * Sets values of original parameters in the specified parameters of a
++     * query.
++     *
++     * @param session
++     *            the session
++     * @param paramList
++     *            the parameters of a query
++     */
++    void setOriginalParameters(SessionLocal session, ArrayList<Parameter> paramList) {
++        if (originalParameters != null) {
++            for (Parameter orig : originalParameters) {
++                if (orig != null) {
++                    int idx = orig.getIndex();
++                    Value value = orig.getValue(session);
++                    setParameter(paramList, idx, value);
++                }
++            }
++        }
++    }
++
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+         if (x >= paramList.size()) {
+             // the parameter may be optimized away as in

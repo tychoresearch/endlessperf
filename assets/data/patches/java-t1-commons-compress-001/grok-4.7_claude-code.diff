@@ -1,0 +1,634 @@
+diff --git a/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java b/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
+index 4190cb2..93e82b1 100644
+--- a/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
++++ b/src/main/java/org/apache/commons/compress/compressors/lz4/BlockLZ4CompressorOutputStream.java
+@@ -56,12 +56,15 @@ private static void writeLength(int length, final OutputStream out) throws IOExc
+ 
+         private int brOffset, brLength;
+ 
++        private int literalLen;
++
+         private boolean written;
+ 
+         byte[] addLiteral(final LZ77Compressor.LiteralBlock block) {
+             final byte[] copy = Arrays.copyOfRange(block.getData(), block.getOffset(),
+                 block.getOffset() + block.getLength());
+             literals.add(copy);
++            literalLen += copy.length;
+             return copy;
+         }
+ 
+@@ -87,11 +90,12 @@ int length() {
+         }
+ 
+         private int literalLength() {
+-            return literals.stream().mapToInt(b -> b.length).sum();
++            return literalLen;
+         }
+ 
+         private void prependLiteral(final byte[] data) {
+             literals.addFirst(data);
++            literalLen += data.length;
+         }
+ 
+         private void prependTo(final Pair other) {
+@@ -112,6 +116,7 @@ void setBackReference(final LZ77Compressor.BackReference block) {
+         private Pair splitWithNewBackReferenceLengthOf(final int newBackReferenceLength) {
+             final Pair p = new Pair();
+             p.literals.addAll(literals);
++            p.literalLen = literalLen;
+             p.brOffset = brOffset;
+             p.brLength = newBackReferenceLength;
+             return p;
+@@ -195,9 +200,15 @@ public static Parameters.Builder createParameterBuilder() {
+ 
+     private final Deque<Pair> pairs = new LinkedList<>();
+ 
+-    // keeps track of the last window-size bytes (64k) in order to be
+-    // able to expand back-references when needed
+-    private final Deque<byte[]> expandedBlocks = new LinkedList<>();
++    // Ring of recently emitted uncompressed bytes so back-references can be
++    // expanded without walking a list of blocks. Two windows is enough: the
++    // longest match is windowSize-1 and the final-block rewrite may look a
++    // few bytes further back than that.
++    private static final int HISTORY_SIZE = BlockLZ4CompressorInputStream.WINDOW_SIZE << 1;
++    private static final int HISTORY_MASK = HISTORY_SIZE - 1;
++    private final byte[] history = new byte[HISTORY_SIZE];
++    private int historyPos;
++    private int historyLen;
+ 
+     /**
+      * Creates a new LZ4 output stream.
+@@ -248,24 +259,7 @@ private void addLiteralBlock(final LZ77Compressor.LiteralBlock block) throws IOE
+         clearUnusedBlocksAndPairs();
+     }
+ 
+-    private void clearUnusedBlocks() {
+-        int blockLengths = 0;
+-        int blocksToKeep = 0;
+-        for (final byte[] b : expandedBlocks) {
+-            blocksToKeep++;
+-            blockLengths += b.length;
+-            if (blockLengths >= BlockLZ4CompressorInputStream.WINDOW_SIZE) {
+-                break;
+-            }
+-        }
+-        final int size = expandedBlocks.size();
+-        for (int i = blocksToKeep; i < size; i++) {
+-            expandedBlocks.removeLast();
+-        }
+-    }
+-
+     private void clearUnusedBlocksAndPairs() {
+-        clearUnusedBlocks();
+         clearUnusedPairs();
+     }
+ 
+@@ -299,54 +293,102 @@ public void close() throws IOException {
+         }
+     }
+ 
++    private void appendHistory(final byte[] data, final int off, final int len) {
++        if (len <= 0) {
++            return;
++        }
++        if (len >= HISTORY_SIZE) {
++            System.arraycopy(data, off + len - HISTORY_SIZE, history, 0, HISTORY_SIZE);
++            historyPos = 0;
++            historyLen = HISTORY_SIZE;
++            return;
++        }
++        final int first = Math.min(len, HISTORY_SIZE - historyPos);
++        System.arraycopy(data, off, history, historyPos, first);
++        if (first < len) {
++            System.arraycopy(data, off + first, history, 0, len - first);
++        }
++        historyPos = (historyPos + len) & HISTORY_MASK;
++        if (historyLen < HISTORY_SIZE) {
++            historyLen = Math.min(HISTORY_SIZE, historyLen + len);
++        }
++    }
++
++    /**
++     * Copies {@code len} bytes inside the history ring. Source and destination must not overlap;
++     * callers cap {@code len} at the match offset so the logical regions are disjoint.
++     */
++    private void copyHistory(int src, int dst, int len) {
++        while (len > 0) {
++            final int n = Math.min(len, Math.min(HISTORY_SIZE - src, HISTORY_SIZE - dst));
++            System.arraycopy(history, src, history, dst, n);
++            src = (src + n) & HISTORY_MASK;
++            dst = (dst + n) & HISTORY_MASK;
++            len -= n;
++        }
++    }
++
++    private void appendMatch(final int offset, final int length) {
++        if (offset <= 0 || offset > historyLen) {
++            throw new IllegalStateException("Failed to find a block containing offset " + offset);
++        }
++        final int start = historyPos;
++        final int src = (start - offset) & HISTORY_MASK;
++        if (length <= offset) {
++            copyHistory(src, start, length);
++        } else {
++            // Snapshot the pattern, then repeat it. Copying more than `offset` bytes at once
++            // would not reproduce the overlapping-match semantics.
++            copyHistory(src, start, offset);
++            int filled = offset;
++            int remain = length - offset;
++            while (remain > 0) {
++                final int n = Math.min(filled, remain);
++                copyHistory(start, (start + filled) & HISTORY_MASK, n);
++                filled += n;
++                remain -= n;
++            }
++        }
++        historyPos = (start + length) & HISTORY_MASK;
++        if (historyLen < HISTORY_SIZE) {
++            historyLen = Math.min(HISTORY_SIZE, historyLen + length);
++        }
++    }
++
+     private byte[] expand(final int offset, final int length) {
++        if (offset <= 0 || offset > historyLen) {
++            throw new IllegalStateException("Failed to find a block containing offset " + offset);
++        }
+         final byte[] expanded = new byte[length];
+         if (offset == 1) { // surprisingly common special case
+-            final byte[] block = expandedBlocks.peekFirst();
+-            final byte b = block[block.length - 1];
++            final byte b = history[(historyPos - 1) & HISTORY_MASK];
+             if (b != 0) { // the fresh array contains 0s anyway
+                 Arrays.fill(expanded, b);
+             }
++            return expanded;
++        }
++        if (length <= offset) {
++            copyFromHistory(expanded, 0, offset, length);
+         } else {
+-            expandFromList(expanded, offset, length);
++            copyFromHistory(expanded, 0, offset, offset);
++            int filled = offset;
++            while (filled < length) {
++                final int n = Math.min(filled, length - filled);
++                System.arraycopy(expanded, 0, expanded, filled, n);
++                filled += n;
++            }
+         }
+         return expanded;
+     }
+ 
+-    private void expandFromList(final byte[] expanded, final int offset, final int length) {
+-        int offsetRemaining = offset;
+-        int lengthRemaining = length;
+-        int writeOffset = 0;
+-        while (lengthRemaining > 0) {
+-            // find block that contains offsetRemaining
+-            byte[] block = null;
+-            final int copyLen;
+-            final int copyOffset;
+-            if (offsetRemaining > 0) {
+-                int blockOffset = 0;
+-                for (final byte[] b : expandedBlocks) {
+-                    if (b.length + blockOffset >= offsetRemaining) {
+-                        block = b;
+-                        break;
+-                    }
+-                    blockOffset += b.length;
+-                }
+-                if (block == null) {
+-                    // should not be possible
+-                    throw new IllegalStateException("Failed to find a block containing offset " + offset);
+-                }
+-                copyOffset = blockOffset + block.length - offsetRemaining;
+-                copyLen = Math.min(lengthRemaining, block.length - copyOffset);
+-            } else {
+-                // offsetRemaining is negative or 0 and points into the expanded bytes
+-                block = expanded;
+-                copyOffset = -offsetRemaining;
+-                copyLen = Math.min(lengthRemaining, writeOffset + offsetRemaining);
+-            }
+-            System.arraycopy(block, copyOffset, expanded, writeOffset, copyLen);
+-            offsetRemaining -= copyLen;
+-            lengthRemaining -= copyLen;
+-            writeOffset += copyLen;
++    private void copyFromHistory(final byte[] dest, final int destOff, final int offset, final int length) {
++        int src = (historyPos - offset) & HISTORY_MASK;
++        int written = 0;
++        while (written < length) {
++            final int n = Math.min(length - written, HISTORY_SIZE - src);
++            System.arraycopy(history, src, dest, destOff + written, n);
++            src = (src + n) & HISTORY_MASK;
++            written += n;
+         }
+     }
+ 
+@@ -380,11 +422,11 @@ public void prefill(final byte[] data, final int off, final int len) {
+     }
+ 
+     private void recordBackReference(final LZ77Compressor.BackReference block) {
+-        expandedBlocks.addFirst(expand(block.getOffset(), block.getLength()));
++        appendMatch(block.getOffset(), block.getLength());
+     }
+ 
+     private void recordLiteral(final byte[] b) {
+-        expandedBlocks.addFirst(b);
++        appendHistory(b, 0, b.length);
+     }
+ 
+     private void rewriteLastPairs() {
+@@ -493,15 +535,22 @@ private void writeWritablePairs(final int lengthOfBlocksAfterLastPair) throws IO
+             }
+             unwrittenLength += p.length();
+         }
+-        for (final Pair p : pairs) {
++        // Pairs are written in order and, once written, are never read again (expansion uses the
++        // history ring). Dropping them here keeps the deque to the few pairs still inside the
++        // 16-byte hold-back, instead of every pair in the window.
++        while (!pairs.isEmpty()) {
++            final Pair p = pairs.peekFirst();
+             if (p.hasBeenWritten()) {
++                pairs.removeFirst();
+                 continue;
+             }
+-            unwrittenLength -= p.length();
++            final int len = p.length();
++            unwrittenLength -= len;
+             if (!p.canBeWritten(unwrittenLength)) {
+                 break;
+             }
+             p.writeTo(os);
++            pairs.removeFirst();
+         }
+     }
+ }
+diff --git a/src/main/java/org/apache/commons/compress/compressors/lz4/FramedLZ4CompressorOutputStream.java b/src/main/java/org/apache/commons/compress/compressors/lz4/FramedLZ4CompressorOutputStream.java
+index 3f8f005..05cdd72 100644
+--- a/src/main/java/org/apache/commons/compress/compressors/lz4/FramedLZ4CompressorOutputStream.java
++++ b/src/main/java/org/apache/commons/compress/compressors/lz4/FramedLZ4CompressorOutputStream.java
+@@ -240,7 +240,9 @@ public void finish() throws IOException {
+ 
+     private void flushBlock() throws IOException {
+         final boolean withBlockDependency = params.withBlockDependency;
+-        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
++        // The compressed block is at most a little larger than the raw block. Presizing avoids
++        // the doubling copies; a short block still starts from the stream's small default.
++        final ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(currentIndex, 32));
+         try (BlockLZ4CompressorOutputStream o = new BlockLZ4CompressorOutputStream(baos, params.lz77params)) {
+             if (withBlockDependency) {
+                 o.prefill(blockDependencyBuffer, blockDependencyBuffer.length - collectedBlockDependencyBytes,
+diff --git a/src/main/java/org/apache/commons/compress/compressors/lz4/XXHash32.java b/src/main/java/org/apache/commons/compress/compressors/lz4/XXHash32.java
+index 3aea31f..6de7843 100644
+--- a/src/main/java/org/apache/commons/compress/compressors/lz4/XXHash32.java
++++ b/src/main/java/org/apache/commons/compress/compressors/lz4/XXHash32.java
+@@ -19,7 +19,6 @@
+ package org.apache.commons.compress.compressors.lz4;
+ 
+ import static java.lang.Integer.rotateLeft;
+-import static org.apache.commons.compress.utils.ByteUtils.fromLittleEndian;
+ 
+ import java.util.zip.Checksum;
+ 
+@@ -42,7 +41,11 @@ public class XXHash32 implements Checksum {
+     private static final int PRIME5 =  374761393;
+ 
+     private static int getInt(final byte[] buffer, final int idx) {
+-        return (int) (fromLittleEndian(buffer, idx, 4) & 0xffffffffL);
++        // Same bits as ByteUtils.fromLittleEndian(..., 4), without the length check and the loop.
++        return (buffer[idx] & 0xff)
++            | (buffer[idx + 1] & 0xff) << 8
++            | (buffer[idx + 2] & 0xff) << 16
++            | (buffer[idx + 3] & 0xff) << 24;
+     }
+     private final byte[] oneByte = new byte[1];
+     private final int[] state = new int[4];
+diff --git a/src/main/java/org/apache/commons/compress/compressors/lz77support/LZ77Compressor.java b/src/main/java/org/apache/commons/compress/compressors/lz77support/LZ77Compressor.java
+index a756c3b..a432c4e 100644
+--- a/src/main/java/org/apache/commons/compress/compressors/lz77support/LZ77Compressor.java
++++ b/src/main/java/org/apache/commons/compress/compressors/lz77support/LZ77Compressor.java
+@@ -220,6 +220,15 @@ public String toString() {
+     private static final int H_SHIFT = 5;
+     private final Parameters params;
+     private final Callback callback;
++    // Cached so the match loop does not re-read them on every byte.
++    private final int minLen;
++    private final int maxOff;
++    private final int maxBack;
++    private final int niceLen;
++    private final int maxCands;
++    private final int maxLit;
++    private final boolean lazyOn;
++    private final int lazyThr;
+ 
+     // the sliding window, twice as big as "windowSize" parameter
+     private final byte[] window;
+@@ -256,6 +265,19 @@ public String toString() {
+     // data has been read
+     private int missedInserts;
+ 
++    // Result of a lazy probe that was rewound. The next iteration repeats that exact
++    // search; reusing it avoids walking the hash chain twice per input byte.
++    // cachedMatchPos < 0 means there is no cached result.
++    private int cachedMatchPos = NO_MATCH;
++    private int cachedMatchLen;
++    private int cachedMatchStart;
++
++    // When a lazy probe fails and the current position is not a match, the probed
++    // position stays in the chain. The next iteration would insert it again; this
++    // remembers it so that insert can be skipped. NO_MATCH means there is nothing pending.
++    private int specPos = NO_MATCH;
++    private int specHash;
++
+     /**
+      * Initializes a compressor with parameters and a callback.
+      * @param params the parameters
+@@ -268,6 +290,14 @@ public LZ77Compressor(final Parameters params, final Callback callback) {
+ 
+         this.params = params;
+         this.callback = callback;
++        minLen = params.getMinBackReferenceLength();
++        maxOff = params.getMaxOffset();
++        maxBack = params.getMaxBackReferenceLength();
++        niceLen = params.getNiceBackReferenceLength();
++        maxCands = params.getMaxCandidates();
++        maxLit = params.getMaxLiteralLength();
++        lazyOn = params.getLazyMatching();
++        lazyThr = params.getLazyMatchingThreshold();
+ 
+         final int wSize = params.getWindowSize();
+         window = new byte[wSize * 2];
+@@ -284,22 +314,45 @@ private void catchUpMissedInserts() {
+     }
+ 
+     private void compress() throws IOException {
+-        final int minMatch = params.getMinBackReferenceLength();
+-        final boolean lazy = params.getLazyMatching();
+-        final int lazyThreshold = params.getLazyMatchingThreshold();
+-
++        final int minMatch = minLen;
++        final boolean lazy = lazyOn;
++        final int lazyThreshold = lazyThr;
++        final int maxOff = this.maxOff;
++        final byte[] win = window;
+         while (lookahead >= minMatch) {
+-            catchUpMissedInserts();
++            final int hashHead;
++            if (specPos == currentPosition && missedInserts == 0) {
++                // The lazy probe already inserted this position and then rewound.
++                insertHash = nextHash(insertHash, win[currentPosition - 1 + NUMBER_OF_BYTES_IN_HASH]);
++                hashHead = prev[currentPosition & wMask];
++                specPos = NO_MATCH;
++            } else {
++                if (specPos >= 0) {
++                    // Missed inserts (or a different position) must land in front of this one,
++                    // so take the speculative insert back out and do a normal insert below.
++                    head[specHash] = prev[specPos & wMask];
++                    specPos = NO_MATCH;
++                }
++                catchUpMissedInserts();
++                hashHead = insertString(currentPosition);
++            }
+             int matchLength = 0;
+-            final int hashHead = insertString(currentPosition);
+-            if (hashHead != NO_MATCH && hashHead - currentPosition <= params.getMaxOffset()) {
++            if (hashHead != NO_MATCH && hashHead - currentPosition <= maxOff) {
+                 // sets matchStart as a side effect
+-                matchLength = longestMatch(hashHead);
++                if (currentPosition == cachedMatchPos) {
++                    matchLength = cachedMatchLen;
++                    matchStart = cachedMatchStart;
++                } else {
++                    matchLength = longestMatch(hashHead);
++                }
++                cachedMatchPos = NO_MATCH;
+ 
+                 if (lazy && matchLength <= lazyThreshold && lookahead > minMatch) {
+                     // try to find a longer match using the next position
+                     matchLength = longestMatchForNextPosition(matchLength);
+                 }
++            } else {
++                cachedMatchPos = NO_MATCH;
+             }
+             if (matchLength >= minMatch) {
+                 if (blockStart != currentPosition) {
+@@ -316,7 +369,7 @@ private void compress() throws IOException {
+                 // no match, append to current or start a new literal
+                 lookahead--;
+                 currentPosition++;
+-                if (currentPosition - blockStart >= params.getMaxLiteralLength()) {
++                if (currentPosition - blockStart >= maxLit) {
+                     flushLiteralBlock();
+                     blockStart = currentPosition;
+                 }
+@@ -428,6 +481,15 @@ private void insertStringsInMatch(final int matchLength) {
+         missedInserts = matchLength - stop - 1;
+     }
+ 
++    /**
++     * Length of the common prefix of {@code win} at {@code a} and {@code b}, capped at {@code max}.
++     * Vectorized so long matches (logs, repetitive input) do not scan a byte at a time.
++     */
++    private static int matchLength(final byte[] win, final int a, final int b, final int max) {
++        final int n = Arrays.mismatch(win, a, a + max, win, b, b + max);
++        return n < 0 ? max : n;
++    }
++
+     /**
+      * Searches the hash chain for real matches and returns the length
+      * of the longest match (0 if none were found) that isn't too far
+@@ -436,32 +498,128 @@ private void insertStringsInMatch(final int matchLength) {
+      * <p>Sets matchStart to the index of the start position of the
+      * longest match as a side effect.</p>
+      */
+-    private int longestMatch(int matchHead) {
+-        final int minLength = params.getMinBackReferenceLength();
+-        int longestMatchLength = minLength - 1;
+-        final int maxPossibleLength = Math.min(params.getMaxBackReferenceLength(), lookahead);
+-        final int minIndex = Math.max(0, currentPosition - params.getMaxOffset());
+-        final int niceBackReferenceLength = Math.min(maxPossibleLength, params.getNiceBackReferenceLength());
+-        final int maxCandidates = params.getMaxCandidates();
+-        for (int candidates = 0; candidates < maxCandidates && matchHead >= minIndex; candidates++) {
+-            int currentLength = 0;
+-            for (int i = 0; i < maxPossibleLength; i++) {
+-                if (window[matchHead + i] != window[currentPosition + i]) {
+-                    break;
++    private int longestMatch(final int matchHead) {
++        final int best = minLen - 1;
++        final int maxLen = maxBack < lookahead ? maxBack : lookahead;
++        // The chain is newest-first, so an out-of-range head means every older candidate is too.
++        if (best >= maxLen || matchHead < 0) {
++            return best;
++        }
++        final int minIndex = currentPosition > maxOff ? currentPosition - maxOff : 0;
++        if (matchHead < minIndex) {
++            return best;
++        }
++        final int nice = niceLen < maxLen ? niceLen : maxLen;
++        // The minimum match is 4 for LZ4 and Snappy. That loop is the whole cost on
++        // incompressible input, so it lives in its own small method and calls out only on a hit.
++        if (best == 3) {
++            return longestMatch4(matchHead, minIndex, maxLen, nice);
++        }
++        return longestMatchN(matchHead, best, minIndex, maxLen, nice, 0);
++    }
++
++    /**
++     * Candidate walk for a 3-byte floor (minimum match 4). A later candidate can win only
++     * when its bytes at 0 and 3 both match, so everything else is rejected with two loads.
++     * Kept separate from the general walk so the incompressible loop stays small enough to inline.
++     */
++    private int longestMatch4(int matchHead, final int minIndex, final int maxLen, final int nice) {
++        final byte[] win = window;
++        final int cur = currentPosition;
++        final int[] previous = prev;
++        final int mask = previous.length - 1;
++        // cur + 3 is in range (maxLen >= 4) and every candidate is strictly before cur,
++        // so headPos + 3 is in range too. The explicit test lets the JIT drop per-load checks.
++        final int limit = win.length - 3;
++        final byte b0 = win[cur];
++        final byte b3 = win[cur + 3];
++        int candidates = 0;
++        final int maxCandidates = maxCands;
++        while (candidates < maxCandidates && matchHead >= minIndex) {
++            final int headPos = matchHead;
++            matchHead = previous[headPos & mask];
++            candidates++;
++            if (headPos >= limit || win[headPos] != b0 || win[headPos + 3] != b3) {
++                continue;
++            }
++            // Hits are rare on incompressible input. Stay out of line so this loop does not
++            // contain the vectorized compare, which otherwise keeps the method from inlining.
++            return onHit4(headPos, matchHead, candidates, minIndex, maxLen, nice);
++        }
++        return 3;
++    }
++
++    private int onHit4(final int headPos, final int matchHead, final int candidates, final int minIndex,
++        final int maxLen, final int nice) {
++        final int len = matchLength(window, headPos, currentPosition, maxLen);
++        if (len <= 3) {
++            return resume4(matchHead, candidates, minIndex, maxLen, nice);
++        }
++        matchStart = headPos;
++        if (len >= nice) {
++            return len;
++        }
++        return longestMatchN(matchHead, len, minIndex, maxLen, nice, candidates);
++    }
++
++    /** Keeps scanning after a 4-byte filter hit that was shorter than the floor. */
++    private int resume4(int matchHead, int candidates, final int minIndex, final int maxLen, final int nice) {
++        final byte[] win = window;
++        final int cur = currentPosition;
++        final int[] previous = prev;
++        final int mask = previous.length - 1;
++        final int limit = win.length - 3;
++        final byte b0 = win[cur];
++        final byte b3 = win[cur + 3];
++        while (candidates < maxCands && matchHead >= minIndex) {
++            final int headPos = matchHead;
++            matchHead = previous[headPos & mask];
++            candidates++;
++            if (headPos >= limit || win[headPos] != b0 || win[headPos + 3] != b3) {
++                continue;
++            }
++            final int len = matchLength(win, headPos, cur, maxLen);
++            if (len > 3) {
++                matchStart = headPos;
++                if (len >= nice) {
++                    return len;
+                 }
+-                currentLength++;
++                return longestMatchN(matchHead, len, minIndex, maxLen, nice, candidates);
++            }
++        }
++        return 3;
++    }
++
++    /** General chain walk. {@code best} is a length already found; only a strictly longer one replaces it. */
++    private int longestMatchN(int matchHead, int best, final int minIndex, final int maxLen, final int nice,
++        int candidates) {
++        final byte[] win = window;
++        final int cur = currentPosition;
++        final int[] previous = prev;
++        final int mask = previous.length - 1;
++        int probeAt = best;
++        byte probeByte = win[cur + probeAt];
++        final byte b0 = win[cur];
++        final int maxCandidates = maxCands;
++        while (candidates < maxCandidates && matchHead >= minIndex) {
++            final int headPos = matchHead;
++            matchHead = previous[headPos & mask];
++            candidates++;
++            if (headPos >= win.length || win[headPos] != b0 || win[headPos + probeAt] != probeByte) {
++                continue;
+             }
+-            if (currentLength > longestMatchLength) {
+-                longestMatchLength = currentLength;
+-                matchStart = matchHead;
+-                if (currentLength >= niceBackReferenceLength) {
+-                    // no need to search any further
++            final int len = matchLength(win, headPos, cur, maxLen);
++            if (len > best) {
++                best = len;
++                matchStart = headPos;
++                if (best >= nice) {
+                     break;
+                 }
++                probeAt = best;
++                probeByte = win[cur + probeAt];
+             }
+-            matchHead = prev[matchHead & wMask];
+         }
+-        return longestMatchLength; // < minLength if no matches have been found, will be ignored in compress()
++        return best;
+     }
+ 
+     private int longestMatchForNextPosition(final int prevMatchLength) {
+@@ -472,19 +630,33 @@ private int longestMatchForNextPosition(final int prevMatchLength) {
+         lookahead--;
+         currentPosition++;
+         final int hashHead = insertString(currentPosition);
+-        final int prevHashHead = prev[currentPosition & wMask];
+         int matchLength = longestMatch(hashHead);
++        final int probedPos = currentPosition;
++        final int probedLen = matchLength;
++        final int probedStart = matchStart;
+ 
+         if (matchLength <= prevMatchLength) {
+             // use the first match, as the next one isn't any better
+             matchLength = prevMatchLength;
+             matchStart = prevMatchStart;
+ 
+-            // restore modified values
+-            head[insertHash] = prevHashHead;
++            // The probed position is the next byte the main loop will visit. Leave it in the
++            // chain when that loop will not emit a match (it would insert the same link again).
++            // When a match is emitted, insertStringsInMatch re-inserts these positions itself,
++            // so the probe has to be taken back out or the chain would link the position to itself.
++            if (prevMatchLength >= minLen) {
++                head[insertHash] = hashHead;
++            } else {
++                specPos = currentPosition;
++                specHash = insertHash;
++            }
+             insertHash = prevInsertHash;
+             currentPosition--;
+             lookahead++;
++            // The next loop iteration repeats this search on the same chain. Remember it.
++            cachedMatchPos = probedPos;
++            cachedMatchLen = probedLen;
++            cachedMatchStart = probedStart;
+         }
+         return matchLength;
+     }
+@@ -545,6 +717,8 @@ private void slide() throws IOException {
+         currentPosition -= wSize;
+         matchStart -= wSize;
+         blockStart -= wSize;
++        cachedMatchPos = NO_MATCH;
++        specPos = NO_MATCH;
+         for (int i = 0; i < HASH_SIZE; i++) {
+             final int h = head[i];
+             head[i] = h >= wSize ? h - wSize : NO_MATCH;

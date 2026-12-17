@@ -1,0 +1,347 @@
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..24a011e 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -53,6 +53,57 @@ pub struct IntervalSet<I> {
+     folded: bool,
+ }
+ 
++/// Accumulates unions without maintaining canonical order after every insert.
++/// The enclosed set is only exposed once it has been canonicalized.
++#[derive(Clone, Debug)]
++pub(super) struct IntervalSetBuilder<I> {
++    set: IntervalSet<I>,
++    // False may also mean canonical; true guarantees it.
++    canonical: bool,
++}
++
++impl<I: Interval> IntervalSetBuilder<I> {
++    pub(super) fn new() -> IntervalSetBuilder<I> {
++        IntervalSetBuilder { set: IntervalSet::new([]), canonical: true }
++    }
++
++    pub(super) fn push(&mut self, interval: I) {
++        self.canonical = self.set.ranges.is_empty();
++        self.set.ranges.push(interval);
++        self.set.folded = false;
++    }
++
++    pub(super) fn union(&mut self, other: &IntervalSet<I>) {
++        if other.ranges.is_empty()
++            || (self.canonical && self.set.ranges == other.ranges)
++        {
++            return;
++        }
++        // A union with an identical set preserves the folded flag, even if
++        // the other set is not known to be folded. This is the one case in
++        // which we need the accumulated ranges canonicalized before finishing.
++        if self.set.folded && !other.folded {
++            if !self.canonical {
++                self.set.canonicalize();
++                self.canonical = true;
++            }
++            if self.set.ranges == other.ranges {
++                return;
++            }
++            self.set.folded = false;
++        }
++        self.canonical = self.set.ranges.is_empty();
++        self.set.ranges.extend_from_slice(&other.ranges);
++    }
++
++    pub(super) fn finish(mut self) -> IntervalSet<I> {
++        if !self.canonical {
++            self.set.canonicalize();
++        }
++        self.set
++    }
++}
++
+ impl<I: Interval> Eq for IntervalSet<I> {}
+ 
+ // We implement PartialEq manually so that we don't consider the set's internal
+@@ -344,27 +395,19 @@ impl<I: Interval> IntervalSet<I> {
+         if self.is_canonical() {
+             return;
+         }
+-        self.ranges.sort();
+-        assert!(!self.ranges.is_empty());
+-
+-        // Is there a way to do this in-place with constant memory? I couldn't
+-        // figure out a way to do it. So just append the canonicalization to
+-        // the end of this range, and then drain it before we're done.
+-        let drain_end = self.ranges.len();
+-        for oldi in 0..drain_end {
+-            // If we've added at least one new range, then check if we can
+-            // merge this range in the previously added range.
+-            if self.ranges.len() > drain_end {
+-                let (last, rest) = self.ranges.split_last_mut().unwrap();
+-                if let Some(union) = last.union(&rest[oldi]) {
+-                    *last = union;
+-                    continue;
+-                }
++        self.ranges.sort_unstable();
++        // Merge into the front of the same allocation. Ranges are Copy, so
++        // reading the next range before writing cannot invalidate it.
++        let mut last = 0;
++        for i in 1..self.ranges.len() {
++            if let Some(union) = self.ranges[last].union(&self.ranges[i]) {
++                self.ranges[last] = union;
++            } else {
++                last += 1;
++                self.ranges[last] = self.ranges[i];
+             }
+-            let range = self.ranges[oldi];
+-            self.ranges.push(range);
+         }
+-        self.ranges.drain(..drain_end);
++        self.ranges.truncate(last + 1);
+     }
+ 
+     /// Returns true if and only if this class is in a canonical ordering.
+diff --git a/regex-syntax/src/hir/mod.rs b/regex-syntax/src/hir/mod.rs
+index 6d57fe3..8c2d55d 100644
+--- a/regex-syntax/src/hir/mod.rs
++++ b/regex-syntax/src/hir/mod.rs
+@@ -1292,12 +1292,8 @@ impl Interval for ClassUnicodeRange {
+         ranges: &mut Vec<ClassUnicodeRange>,
+     ) -> Result<(), unicode::CaseFoldError> {
+         let mut folder = unicode::SimpleCaseFolder::new()?;
+-        if !folder.overlaps(self.start, self.end) {
+-            return Ok(());
+-        }
+-        let (start, end) = (u32::from(self.start), u32::from(self.end));
+-        for cp in (start..=end).filter_map(char::from_u32) {
+-            for &cp_folded in folder.mapping(cp) {
++        for mapping in folder.mappings_in_range(self.start, self.end) {
++            for &cp_folded in mapping {
+                 ranges.push(ClassUnicodeRange::new(cp_folded, cp_folded));
+             }
+         }
+diff --git a/regex-syntax/src/hir/translate.rs b/regex-syntax/src/hir/translate.rs
+index 91a5e17..a07b60b 100644
+--- a/regex-syntax/src/hir/translate.rs
++++ b/regex-syntax/src/hir/translate.rs
+@@ -196,7 +196,7 @@ enum HirFrame {
+     /// A Unicode character class. This frame is mutated as we descend into
+     /// the Ast of a character class (which is itself its own mini recursive
+     /// structure).
+-    ClassUnicode(hir::ClassUnicode),
++    ClassUnicode(ClassUnicodeBuilder),
+     /// A byte-oriented character class. This frame is mutated as we descend
+     /// into the Ast of a character class (which is itself its own mini
+     /// recursive structure).
+@@ -204,7 +204,7 @@ enum HirFrame {
+     /// Byte character classes are created when Unicode mode (`u`) is disabled.
+     /// If `utf8` is enabled (the default), then a byte character is only
+     /// permitted to match ASCII text.
+-    ClassBytes(hir::ClassBytes),
++    ClassBytes(ClassBytesBuilder),
+     /// This is pushed whenever a repetition is observed. After visiting every
+     /// sub-expression in the repetition, the translator's stack is expected to
+     /// have this sentinel at the top.
+@@ -248,6 +248,38 @@ enum HirFrame {
+     AlternationBranch,
+ }
+ 
++// Build unions in bulk. Set operations, folding and negation receive a
++// canonical class at the corresponding AST boundary.
++macro_rules! class_builder {
++    ($name:ident, $class:ident, $range:ty) => {
++        #[derive(Clone, Debug)]
++        struct $name {
++            set: hir::interval::IntervalSetBuilder<$range>,
++        }
++
++        impl $name {
++            fn new() -> $name {
++                $name { set: hir::interval::IntervalSetBuilder::new() }
++            }
++
++            fn push(&mut self, range: $range) {
++                self.set.push(range);
++            }
++
++            fn union(&mut self, other: &hir::$class) {
++                self.set.union(&other.set);
++            }
++
++            fn finish(self) -> hir::$class {
++                hir::$class { set: self.set.finish() }
++            }
++        }
++    };
++}
++
++class_builder!(ClassUnicodeBuilder, ClassUnicode, hir::ClassUnicodeRange);
++class_builder!(ClassBytesBuilder, ClassBytes, hir::ClassBytesRange);
++
+ impl HirFrame {
+     /// Assert that the current stack frame is an Hir expression and return it.
+     fn unwrap_expr(self) -> Hir {
+@@ -260,7 +292,7 @@ impl HirFrame {
+ 
+     /// Assert that the current stack frame is a Unicode class expression and
+     /// return it.
+-    fn unwrap_class_unicode(self) -> hir::ClassUnicode {
++    fn unwrap_class_unicode(self) -> ClassUnicodeBuilder {
+         match self {
+             HirFrame::ClassUnicode(cls) => cls,
+             _ => panic!(
+@@ -273,7 +305,7 @@ impl HirFrame {
+ 
+     /// Assert that the current stack frame is a byte class expression and
+     /// return it.
+-    fn unwrap_class_bytes(self) -> hir::ClassBytes {
++    fn unwrap_class_bytes(self) -> ClassBytesBuilder {
+         match self {
+             HirFrame::ClassBytes(cls) => cls,
+             _ => panic!(
+@@ -335,10 +367,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             Ast::ClassBracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = ClassUnicodeBuilder::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = ClassBytesBuilder::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -412,7 +444,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             }
+             Ast::ClassBracketed(ref ast) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode().finish();
+                     self.unicode_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -421,7 +454,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                     let expr = Hir::class(hir::Class::Unicode(cls));
+                     self.push(HirFrame::Expr(expr));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes().finish();
+                     self.bytes_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -477,10 +511,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             ast::ClassSetItem::Bracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = ClassUnicodeBuilder::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = ClassBytesBuilder::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -556,7 +590,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             }
+             ast::ClassSetItem::Bracketed(ref ast) => {
+                 if self.flags().unicode() {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls1 =
++                        self.pop().unwrap().unwrap_class_unicode().finish();
+                     self.unicode_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -567,7 +602,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                     cls2.union(&cls1);
+                     self.push(HirFrame::ClassUnicode(cls2));
+                 } else {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls1 =
++                        self.pop().unwrap().unwrap_class_bytes().finish();
+                     self.bytes_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+@@ -590,10 +626,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = ClassUnicodeBuilder::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = ClassBytesBuilder::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -604,10 +640,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = ClassUnicodeBuilder::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = ClassBytesBuilder::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -620,8 +656,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         use crate::ast::ClassSetBinaryOpKind::*;
+ 
+         if self.flags().unicode() {
+-            let mut rhs = self.pop().unwrap().unwrap_class_unicode();
+-            let mut lhs = self.pop().unwrap().unwrap_class_unicode();
++            let mut rhs = self.pop().unwrap().unwrap_class_unicode().finish();
++            let mut lhs = self.pop().unwrap().unwrap_class_unicode().finish();
+             let mut cls = self.pop().unwrap().unwrap_class_unicode();
+             if self.flags().case_insensitive() {
+                 rhs.try_case_fold_simple().map_err(|_| {
+@@ -645,8 +681,8 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             cls.union(&lhs);
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let mut rhs = self.pop().unwrap().unwrap_class_bytes();
+-            let mut lhs = self.pop().unwrap().unwrap_class_bytes();
++            let mut rhs = self.pop().unwrap().unwrap_class_bytes().finish();
++            let mut lhs = self.pop().unwrap().unwrap_class_bytes().finish();
+             let mut cls = self.pop().unwrap().unwrap_class_bytes();
+             if self.flags().case_insensitive() {
+                 rhs.case_fold_simple();
+diff --git a/regex-syntax/src/unicode.rs b/regex-syntax/src/unicode.rs
+index 07f7819..8c64890 100644
+--- a/regex-syntax/src/unicode.rs
++++ b/regex-syntax/src/unicode.rs
+@@ -159,6 +159,29 @@ impl SimpleCaseFolder {
+         }
+     }
+ 
++    /// Iterate over the nontrivial mappings whose keys are in this range.
++    /// This skips codepoints with no case mapping, which matters for large,
++    /// sparsely populated ranges. Like `mapping`, calls must advance strictly
++    /// through the table.
++    pub(crate) fn mappings_in_range(
++        &mut self,
++        start: char,
++        end: char,
++    ) -> impl Iterator<Item = &'static [char]> + '_ {
++        let table = self.table;
++        let mut next = table
++            .binary_search_by_key(&start, |&(c, _)| c)
++            .unwrap_or_else(|i| i);
++        core::iter::from_fn(move || {
++            let &(c, _) = table.get(next)?;
++            if c > end {
++                return None;
++            }
++            next += 1;
++            Some(self.mapping(c))
++        })
++    }
++
+     /// Returns true if and only if the given range overlaps with any region
+     /// of the underlying case folding table. That is, when true, there exists
+     /// at least one codepoint in the inclusive range `[start, end]` that has

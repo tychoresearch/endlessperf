@@ -1,0 +1,196 @@
+diff --git a/server/consumer.go b/server/consumer.go
+index 39f845c..bd8fe29 100644
+--- a/server/consumer.go
++++ b/server/consumer.go
+@@ -463,10 +463,10 @@ type consumer struct {
+ 	reqSub            *subscription
+ 	resetSub          *subscription
+ 	ackSubOld         *subscription
+-	ackReplyOldT      string
++	ackReplyOldPre    string
+ 	ackSubjOld        string
+ 	ackSub            *subscription
+-	ackReplyT         string
++	ackReplyPre       string
+ 	ackSubj           string
+ 	fcPreOld          string
+ 	fcSubjOld         string
+@@ -1423,17 +1423,12 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
+ 	}
+ 
+ 	// Set up the ack subscription for this consumer. Will use wildcard for all acks.
+-	// We will remember the template to generate replies with sequence numbers and use
++	// We will remember the prefix to generate replies with sequence numbers and use
+ 	// that to scanf them back in.
+-	// Escape '%' in consumer and stream names, as `pre` is used as a template later
+-	// in consumer.ackReply(), resulting in erroneous formatting of the ack subject.
+-	mn := strings.ReplaceAll(cfg.Name, "%", "%%")
+-	on := strings.ReplaceAll(o.name, "%", "%%")
+ 	domain := o.srv.getOpts().JetStreamDomain
+ 	if domain == _EMPTY_ {
+ 		domain = "_"
+ 	}
+-	dn := strings.ReplaceAll(domain, "%", "%%")
+ 	accHash := getHash(accName)
+ 
+ 	o.useV2Ack = s.getOpts().getFeatureFlag(FeatureFlagJsAckFormatV2)
+@@ -1441,15 +1436,13 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
+ 	// v1 format: $JS.(ACK|FC).<stream>.<consumer>.etc.
+ 	o.fcPreOld = jsFlowControlPre
+ 	o.fcSubjOld = fmt.Sprintf(jsFlowControl, cfg.Name, o.name)
+-	preOld := fmt.Sprintf(jsAckT, mn, on)
+-	o.ackReplyOldT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", preOld)
++	o.ackReplyOldPre = fmt.Sprintf(jsAckT, cfg.Name, o.name)
+ 	o.ackSubjOld = fmt.Sprintf(jsAckT+".*.*.*.*.*", cfg.Name, o.name)
+ 
+ 	// v2 format: $JS.(ACK|FC).<domain>.<accHash>.<stream>.<consumer>.etc.
+ 	o.fcPre = fmt.Sprintf("%s%s.%s.", jsFlowControlPre, domain, accHash)
+ 	o.fcSubj = fmt.Sprintf(jsFlowControlV2, domain, accHash, cfg.Name, o.name)
+-	pre := fmt.Sprintf(jsAckTv2, dn, accHash, mn, on)
+-	o.ackReplyT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", pre)
++	o.ackReplyPre = fmt.Sprintf(jsAckTv2, domain, accHash, cfg.Name, o.name)
+ 	// Subscribe on this ack subject for v2, we require 11 tokens, but allow for more tokens/extension.
+ 	o.ackSubj = fmt.Sprintf(jsAckTv2+".*.*.*.*.>", domain, accHash, cfg.Name, o.name)
+ 
+@@ -5691,10 +5684,24 @@ func (o *consumer) sendIdleHeartbeat(subj string) {
+ }
+ 
+ func (o *consumer) ackReply(sseq, dseq, dc uint64, ts int64, pending uint64) string {
++	pre := o.ackReplyOldPre
+ 	if o.useV2Ack {
+-		return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
++		pre = o.ackReplyPre
+ 	}
+-	return fmt.Sprintf(o.ackReplyOldT, dc, sseq, dseq, ts, pending)
++	// Built by hand rather than with fmt.Sprintf since this is called for every delivered message.
++	var tmp [20]byte
++	var sb strings.Builder
++	sb.Grow(len(pre) + 5*21)
++	sb.WriteString(pre)
++	for _, n := range []uint64{dc, sseq, dseq} {
++		sb.WriteByte(btsep)
++		sb.Write(strconv.AppendUint(tmp[:0], n, 10))
++	}
++	sb.WriteByte(btsep)
++	sb.Write(strconv.AppendInt(tmp[:0], ts, 10))
++	sb.WriteByte(btsep)
++	sb.Write(strconv.AppendUint(tmp[:0], pending, 10))
++	return sb.String()
+ }
+ 
+ // Used mostly for testing. Sets max pending bytes for flow control setups.
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..140ac8e 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3016,6 +3016,9 @@ loop:
+ 	return seq
+ }
+ 
++// Number of sequences firstMatchingMulti scans linearly before falling back to intersecting the subject tree.
++const probeLimit = 64
++
+ // Find the first matching message against a sublist.
+ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+ 	mb.mu.Lock()
+@@ -3045,11 +3048,58 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
+ 
++	// Linear scan over sequences [from, to] for the first message matching the sublist.
++	// Returns nil if nothing matched in that range.
++	linear := func(from, to uint64) (*StoreMsg, bool, error) {
++		// Need messages loaded from here on out.
++		if mb.cacheNotLoaded() {
++			if err := mb.loadMsgsWithLock(); err != nil {
++				return nil, false, err
++			}
++			didLoad = true
++		}
++		if sm == nil {
++			sm = new(StoreMsg)
++		}
++		for seq := from; seq <= to; seq++ {
++			if mb.dmap.Exists(seq) {
++				// Optimisation to avoid calling cacheLookup which hits time.Now().
++				// Instead we will update it only once in a defer.
++				updateLLTS = true
++				continue
++			}
++			llseq := mb.llseq
++			fsm, err := mb.cacheLookup(seq, sm)
++			if err != nil {
++				continue
++			}
++			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++			updateLLTS = false // cacheLookup already updated it.
++			if sl.HasInterest(fsm.subj) {
++				return fsm, expireOk, nil
++			}
++			// If we are here we did not match, so put the llseq back.
++			mb.llseq = llseq
++		}
++		return nil, false, nil
++	}
++
++	// The subject tree intersection costs time proportional to the number of subjects in the block on
++	// every call, while for multi-filter consumers the next match is usually only a few sequences away.
++	// So first probe a bounded window linearly, and only pay for the intersection if nothing matched there.
++	fssSize := uint64(mb.fss.Size())
++	if probe := min(fssSize, probeLimit); start <= lseq && lseq-start > probe {
++		if fsm, expireOk, err := linear(start, start+probe); err != nil || fsm != nil {
++			return fsm, expireOk, err
++		}
++		start += probe + 1
++	}
++
+ 	// If the FSS state has fewer entries than sequences in the linear scan,
+ 	// then use intersection instead as likely going to be cheaper. This will
+ 	// often be the case with high numbers of deletes, as well as a smaller
+ 	// number of subjects in the block.
+-	if uint64(mb.fss.Size()) < lseq-start {
++	if fssSize < lseq-start {
+ 		// If there are no subject matches then this is effectively no-op.
+ 		hseq := uint64(math.MaxUint64)
+ 		var ierr error
+@@ -3118,37 +3168,9 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 		if hseq < uint64(math.MaxUint64) && sm != nil {
+ 			return sm, didLoad && start == lseq, nil
+ 		}
+-	} else {
+-		// Need messages loaded from here on out.
+-		if mb.cacheNotLoaded() {
+-			if err := mb.loadMsgsWithLock(); err != nil {
+-				return nil, false, err
+-			}
+-			didLoad = true
+-		}
+-		if sm == nil {
+-			sm = new(StoreMsg)
+-		}
+-
+-		for seq := start; seq <= lseq; seq++ {
+-			if mb.dmap.Exists(seq) {
+-				// Optimisation to avoid calling cacheLookup which hits time.Now().
+-				// Instead we will update it only once in a defer.
+-				updateLLTS = true
+-				continue
+-			}
+-			llseq := mb.llseq
+-			fsm, err := mb.cacheLookup(seq, sm)
+-			if err != nil {
+-				continue
+-			}
+-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-			updateLLTS = false // cacheLookup already updated it.
+-			if sl.HasInterest(fsm.subj) {
+-				return fsm, expireOk, nil
+-			}
+-			// If we are here we did not match, so put the llseq back.
+-			mb.llseq = llseq
++	} else if start <= lseq {
++		if fsm, expireOk, err := linear(start, lseq); err != nil || fsm != nil {
++			return fsm, expireOk, err
+ 		}
+ 	}
+ 

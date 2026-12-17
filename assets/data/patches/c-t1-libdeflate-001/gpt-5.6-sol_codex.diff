@@ -1,0 +1,194 @@
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index 5c2bda4..b1ddf2d 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -157,6 +157,14 @@
+  */
+ #define MATCH_CACHE_LENGTH	(SOFT_MAX_BLOCK_LENGTH * 5)
+ 
++/*
++ * Use the branchless minimum-cost path search when the average number of
++ * lengths represented by a cached match is no greater than this.  Above this
++ * threshold the candidate-improves-best branch is usually very predictable,
++ * and retaining it avoids unnecessary item calculations.
++ */
++#define BRANCHLESS_MAX_LENGTHS_PER_MATCH	8
++
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 
+ /******************************************************************************/
+@@ -3351,10 +3359,11 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
+  * end node is computed and the match/literal choice that begins that path is
+  * saved.
+  */
+-static void
+-deflate_find_min_cost_path(struct libdeflate_compressor *c,
+-			   const u32 block_length,
+-			   const struct lz_match *cache_ptr)
++static forceinline void
++deflate_find_min_cost_path_impl(struct libdeflate_compressor *c,
++				const u32 block_length,
++				const struct lz_match *cache_ptr,
++				const bool branchless)
+ {
+ 	struct deflate_optimum_node *end_node =
+ 		&c->p.n.optimum_nodes[block_length];
+@@ -3365,6 +3374,7 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 		unsigned num_matches;
+ 		u32 literal;
+ 		u32 best_cost_to_end;
++		u32 best_item;
+ 
+ 		cur_node--;
+ 		cache_ptr--;
+@@ -3375,7 +3385,7 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 		/* It's always possible to choose a literal. */
+ 		best_cost_to_end = c->p.n.costs.literal[literal] +
+ 				   (cur_node + 1)->cost_to_end;
+-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++		best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
+ 
+ 		/* Also consider matches if there are any. */
+ 		if (num_matches) {
+@@ -3384,7 +3394,7 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			u32 offset;
+ 			u32 offset_slot;
+ 			u32 offset_cost;
+-			u32 cost_to_end;
++			u32 candidate_cost;
+ 
+ 			/*
+ 			 * Consider each length from the minimum
+@@ -3404,12 +3414,26 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 				offset_cost =
+ 					c->p.n.costs.offset_slot[offset_slot];
+ 				do {
+-					cost_to_end = offset_cost +
++					candidate_cost = offset_cost +
+ 						c->p.n.costs.length[len] +
+ 						(cur_node + len)->cost_to_end;
+-					if (cost_to_end < best_cost_to_end) {
+-						best_cost_to_end = cost_to_end;
+-						cur_node->item = len |
++					if (branchless) {
++						u32 improvement_mask =
++							-(candidate_cost <
++							  best_cost_to_end);
++
++						best_cost_to_end ^=
++							improvement_mask &
++							(best_cost_to_end ^
++							 candidate_cost);
++						best_item ^= improvement_mask &
++							(best_item ^
++							 (len | (offset <<
++								 OPTIMUM_OFFSET_SHIFT)));
++					} else if (candidate_cost <
++						   best_cost_to_end) {
++						best_cost_to_end = candidate_cost;
++						best_item = len |
+ 							(offset <<
+ 							 OPTIMUM_OFFSET_SHIFT);
+ 					}
+@@ -3418,7 +3442,20 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			cache_ptr -= num_matches;
+ 		}
+ 		cur_node->cost_to_end = best_cost_to_end;
++		cur_node->item = best_item;
+ 	} while (cur_node != &c->p.n.optimum_nodes[0]);
++}
++
++static void
++deflate_find_min_cost_path(struct libdeflate_compressor *c,
++			   const u32 block_length,
++			   const struct lz_match *cache_ptr,
++			   const bool branchless)
++{
++	if (branchless)
++		deflate_find_min_cost_path_impl(c, block_length, cache_ptr, true);
++	else
++		deflate_find_min_cost_path_impl(c, block_length, cache_ptr, false);
+ 
+ 	deflate_reset_symbol_frequencies(c);
+ 	deflate_tally_item_list(c, block_length);
+@@ -3455,8 +3492,40 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 	u32 static_cost = UINT32_MAX;
+ 	struct deflate_sequence seq_;
+ 	struct deflate_sequence *seq = NULL;
++	const struct lz_match *match_cache_ptr;
++	u32 num_match_records;
++	u32 num_match_candidates = 0;
++	bool use_branchless_path_search;
+ 	u32 i;
+ 
++	/*
++	 * Decide which specialization of the minimum-cost path search to use.
++	 * Each cached match represents all lengths since the preceding match,
++	 * so the longest match at a position gives the total candidate count.
++	 * Match-sparse blocks always use the branchless version and don't need
++	 * to be scanned.  The scan of a match-heavy block is done only once,
++	 * whereas the path search is usually run several times per block.
++	 */
++	num_match_records = cache_ptr - c->p.n.match_cache - block_length;
++	if (num_match_records > block_length) {
++		match_cache_ptr = cache_ptr;
++		for (i = 0; i < block_length; i++) {
++			u32 num_matches;
++
++			match_cache_ptr--;
++			num_matches = match_cache_ptr->length;
++			if (num_matches) {
++				num_match_candidates +=
++					match_cache_ptr[-1].length -
++					DEFLATE_MIN_MATCH_LEN + 1;
++				match_cache_ptr -= num_matches;
++			}
++		}
++	}
++	use_branchless_path_search =
++		num_match_candidates <=
++		BRANCHLESS_MAX_LENGTHS_PER_MATCH * num_match_records;
++
+ 	/*
+ 	 * On some data, using only literals (no matches) ends up being better
+ 	 * than what the iterative optimization algorithm produces.  Therefore,
+@@ -3484,7 +3553,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		c->p.n.costs_saved = c->p.n.costs;
+ 
+ 		deflate_set_costs_from_codes(c, &c->static_codes.lens);
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
++		deflate_find_min_cost_path(c, block_length, cache_ptr,
++					   use_branchless_path_search);
+ 		static_cost = c->p.n.optimum_nodes[0].cost_to_end / BIT_COST;
+ 		static_cost += 7; /* for the end-of-block symbol */
+ 
+@@ -3500,7 +3570,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		 * Find the minimum-cost path for this pass.
+ 		 * Also set c->freqs and c->codes to match the path.
+ 		 */
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
++		deflate_find_min_cost_path(c, block_length, cache_ptr,
++					   use_branchless_path_search);
+ 
+ 		/*
+ 		 * Compute the exact cost of the block if the path were to be
+@@ -3548,7 +3619,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		} else {
+ 			/* Static block ended up being best! */
+ 			deflate_set_costs_from_codes(c, &c->static_codes.lens);
+-			deflate_find_min_cost_path(c, block_length, cache_ptr);
++			deflate_find_min_cost_path(c, block_length, cache_ptr,
++						   use_branchless_path_search);
+ 		}
+ 	} else if (true_cost >=
+ 		   best_true_cost + c->p.n.min_bits_to_use_nonfinal_path) {
+@@ -3557,7 +3629,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		 * pass, so recover and use the min-cost path from that pass.
+ 		 */
+ 		c->p.n.costs = c->p.n.costs_saved;
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
++		deflate_find_min_cost_path(c, block_length, cache_ptr,
++					   use_branchless_path_search);
+ 		deflate_set_costs_from_codes(c, &c->codes.lens);
+ 	}
+ 	deflate_flush_block(c, os, block_begin, block_length, seq,

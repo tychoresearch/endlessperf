@@ -1,0 +1,137 @@
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..4cfd744 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -104,9 +104,28 @@ type pageMap struct {
+ 
+ 	contentDataFileSeenItems *maps.Cache[string, map[uint64]bool]
+ 
++	// termsForPageIdx is a lazily built reverse index of the taxonomy entries,
++	// keyed by the same "taxonomy prefix + page path" key used by
++	// getTermsForPageInTaxonomy. It is rebuilt whenever the pages are assembled.
++	termsForPageIdx   *termsForPageIndex
++	termsForPageIdxMu sync.RWMutex
++
+ 	cfg contentMapConfig
+ }
+ 
++// termsForPageIndex holds a precomputed reverse lookup of taxonomy terms by
++// page. Building it walks treeTaxonomyEntries once instead of once per
++// (page, taxonomy) query, which turns GetTerms from an O(pages*entries)
++// operation into an O(entries) build plus O(1) lookups.
++type termsForPageIndex struct {
++	// terms maps "prefix+path" to the (default sorted) terms for that page.
++	terms map[string]page.Pages
++	// knownPrefix holds the taxonomy prefixes that correspond to a configured
++	// taxonomy view. Queries for other prefixes fall back to the general walk
++	// to preserve the exact behaviour for unusual taxonomy identifiers.
++	knownPrefix map[string]bool
++}
++
+ // pageTrees holds pages and resources in a tree structure for all sites/languages.
+ // Each site gets its own tree set via the Shape method.
+ type pageTrees struct {
+@@ -448,6 +467,20 @@ func (m *pageMap) getPagesWithTerm(q pageMapQueryPagesBelowPath) page.Pages {
+ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	prefix := paths.AddLeadingSlash(taxonomy)
+ 
++	idx := m.getTermsForPageIndex()
++	if !strings.HasPrefix(path, "/") || !idx.knownPrefix[prefix] {
++		// Not a configured taxonomy prefix (e.g. a singular name, a trailing
++		// slash, or an unusual page path). Fall back to the general prefix walk
++		// to preserve the exact original behaviour.
++		return m.getTermsForPageInTaxonomyByWalk(prefix, path)
++	}
++
++	return idx.terms[prefix+path]
++}
++
++// getTermsForPageInTaxonomyByWalk is the original suffix-based lookup, kept as
++// a fallback for taxonomy identifiers that are not a configured view.
++func (m *pageMap) getTermsForPageInTaxonomyByWalk(prefix, path string) page.Pages {
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+ 		var pas page.Pages
+ 
+@@ -476,6 +509,72 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	return v
+ }
+ 
++// resetTermsForPageIndex invalidates the lazily built terms index. It is called
++// whenever the pages are (re)assembled, since that is when treeTaxonomyEntries
++// is rebuilt.
++func (m *pageMap) resetTermsForPageIndex() {
++	m.termsForPageIdxMu.Lock()
++	m.termsForPageIdx = nil
++	m.termsForPageIdxMu.Unlock()
++}
++
++// getTermsForPageIndex builds (once) and returns the reverse terms index. It
++// walks every taxonomy entry exactly once and records, for each "/" -aligned
++// suffix of the entry key, the corresponding term. This is equivalent to the
++// original strings.HasSuffix(s, path) test for any page path (which always
++// starts with "/"), but makes each subsequent GetTerms lookup O(1).
++func (m *pageMap) getTermsForPageIndex() *termsForPageIndex {
++	m.termsForPageIdxMu.RLock()
++	idx := m.termsForPageIdx
++	m.termsForPageIdxMu.RUnlock()
++	if idx != nil {
++		return idx
++	}
++
++	m.termsForPageIdxMu.Lock()
++	defer m.termsForPageIdxMu.Unlock()
++	if m.termsForPageIdx != nil {
++		return m.termsForPageIdx
++	}
++
++	idx = &termsForPageIndex{
++		terms:       make(map[string]page.Pages),
++		knownPrefix: make(map[string]bool),
++	}
++
++	for _, view := range m.cfg.taxonomyConfig.views {
++		prefix := paths.AddLeadingSlash(view.plural)
++		idx.knownPrefix[prefix] = true
++
++		err := m.treeTaxonomyEntries.WalkPrefix(
++			doctree.LockTypeNone,
++			paths.AddTrailingSlash(prefix),
++			func(s string, wn *weightedContentNode) (bool, error) {
++				// An entry key is "<term base><page path>". Every "/"-aligned
++				// suffix of it is a page path for which strings.HasSuffix(s,
++				// path) would be true, so register the term under each of them.
++				for i := range s {
++					if s[i] == '/' {
++						key := prefix + s[i:]
++						idx.terms[key] = append(idx.terms[key], wn.term)
++					}
++				}
++				return false, nil
++			},
++		)
++		if err != nil {
++			panic(err)
++		}
++	}
++
++	for key := range idx.terms {
++		page.SortByDefault(idx.terms[key])
++	}
++
++	m.termsForPageIdx = idx
++	return idx
++}
++
+ func (m *pageMap) forEachResourceInPage(
+ 	ps *pageState,
+ 	lockType doctree.LockType,
+@@ -1768,6 +1867,9 @@ func (sa *sitePagesAssembler) assemblePagesStep1(ctx context.Context) error {
+ }
+ 
+ func (sa *sitePagesAssembler) assemblePagesStep2() error {
++	// treeTaxonomyEntries is rebuilt during this step, so invalidate the
++	// lazily built GetTerms reverse index.
++	sa.pageMap.resetTermsForPageIndex()
+ 	if err := sa.removeShouldNotBuild(); err != nil {
+ 		return err
+ 	}

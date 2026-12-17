@@ -1,0 +1,1012 @@
+diff --git a/h2/src/main/org/h2/command/CommandRemote.java b/h2/src/main/org/h2/command/CommandRemote.java
+index aa557a4..9381523 100644
+--- a/h2/src/main/org/h2/command/CommandRemote.java
++++ b/h2/src/main/org/h2/command/CommandRemote.java
+@@ -37,6 +37,8 @@ public class CommandRemote implements CommandInterface {
+     private SessionRemote session;
+     private int id;
+     private boolean isQuery;
++    /** True while this command sits in the session's prepare cache. */
++    private boolean pooled;
+     private int cmdType = UNKNOWN;
+     private boolean readonly;
+     private final int created;
+@@ -252,6 +254,10 @@ public ResultWithGeneratedKeys executeUpdate(Object generatedKeysRequest) {
+             session.setAutoCommitFromServer(autoCommit);
+             session.autoCommitIfCluster();
+             session.readSessionState();
++            if (cmdType > CommandInterface.UNKNOWN && cmdType < CommandInterface.CALL) {
++                // DROP / CREATE / ALTER may have invalidated plans of pooled commands.
++                session.invalidateCommandCache();
++            }
+             if (generatedKeys != null) {
+                 return new ResultWithGeneratedKeys.WithKeys(updateCount, generatedKeys);
+             }
+@@ -289,19 +295,25 @@ public void close() {
+         if (session == null || session.isClosed()) {
+             return;
+         }
++        boolean recycled = false;
+         session.lock();
+         try {
+-            session.traceOperation("COMMAND_CLOSE", id);
+-            for (Transfer transfer : transferList) {
+-                try {
+-                    transfer.writeInt(SessionRemote.COMMAND_CLOSE).writeInt(id);
+-                } catch (IOException e) {
+-                    trace.error(e, "close");
+-                }
++            if (pooled) {
++                return;
++            }
++            recycled = session.recycleCommand(this);
++            if (recycled) {
++                pooled = true;
++                releaseParameterValues();
++            } else {
++                sendClose(session);
+             }
+         } finally {
+             session.unlock();
+         }
++        if (recycled) {
++            return;
++        }
+         this.session = null;
+         try {
+             for (ParameterInterface p : parameters) {
+@@ -334,4 +346,48 @@ public int getCommandType() {
+         return cmdType;
+     }
+ 
++    public String getSql() {
++        return sql;
++    }
++
++    public int getFetchSize() {
++        return fetchSize;
++    }
++
++    /** Caller holds the session lock. Command was just taken out of the cache. */
++    public void activate() {
++        pooled = false;
++    }
++
++    /**
++     * Drop a pooled command. Caller holds the session lock and has already
++     * removed it from the cache.
++     */
++    public void discardCached() {
++        pooled = false;
++        SessionRemote session = this.session;
++        this.session = null;
++        if (session == null || session.isClosed()) {
++            return;
++        }
++        sendClose(session);
++    }
++
++    private void sendClose(SessionRemote session) {
++        session.traceOperation("COMMAND_CLOSE", id);
++        for (Transfer transfer : transferList) {
++            try {
++                transfer.writeInt(SessionRemote.COMMAND_CLOSE).writeInt(id);
++            } catch (IOException e) {
++                trace.error(e, "close");
++            }
++        }
++    }
++
++    private void releaseParameterValues() {
++        for (ParameterInterface p : parameters) {
++            p.setValue(null, true);
++        }
++    }
++
+ }
+diff --git a/h2/src/main/org/h2/engine/Database.java b/h2/src/main/org/h2/engine/Database.java
+index 70359e9..97c1ee8 100644
+--- a/h2/src/main/org/h2/engine/Database.java
++++ b/h2/src/main/org/h2/engine/Database.java
+@@ -1744,6 +1744,9 @@ public String getTempTableName(String baseName, SessionLocal session) {
+ 
+     public void setCompareMode(CompareMode compareMode) {
+         this.compareMode = compareMode;
++        for (SessionLocal s : getSessions(true)) {
++            s.setCachedCompareMode(compareMode);
++        }
+     }
+ 
+     public void setCluster(String cluster) {
+diff --git a/h2/src/main/org/h2/engine/Session.java b/h2/src/main/org/h2/engine/Session.java
+index 336d68b..d49f980 100644
+--- a/h2/src/main/org/h2/engine/Session.java
++++ b/h2/src/main/org/h2/engine/Session.java
+@@ -130,6 +130,15 @@ public final void unlock() {
+         lock.unlock();
+     }
+ 
++    /**
++     * Returns whether the current thread holds the lock on this session.
++     *
++     * @return {@code true} if the lock is held by the current thread
++     */
++    public final boolean isLockedByCurrentThread() {
++        return lock.isHeldByCurrentThread();
++    }
++
+     /**
+      * Get the list of the cluster servers for this session.
+      *
+diff --git a/h2/src/main/org/h2/engine/SessionLocal.java b/h2/src/main/org/h2/engine/SessionLocal.java
+index 45982fa..00b3a3d 100644
+--- a/h2/src/main/org/h2/engine/SessionLocal.java
++++ b/h2/src/main/org/h2/engine/SessionLocal.java
+@@ -58,6 +58,8 @@
+ import org.h2.util.Utils;
+ import org.h2.value.CompareMode;
+ import org.h2.value.Value;
++import org.h2.value.ValueBigint;
++import org.h2.value.ValueInteger;
+ import org.h2.value.ValueLob;
+ import org.h2.value.ValueNull;
+ import org.h2.value.ValueTimestampTimeZone;
+@@ -216,6 +218,14 @@ static Session getThreadLocalSession() {
+     private ArrayList<ValueLob> temporaryLobs;
+ 
+     private Transaction transaction;
++
++    /**
++     * Reused across statements. {@link Transaction#markStatementStart} only
++     * iterates this set for the duration of the call.
++     */
++    private final HashSet<MVMap<Object, VersionedValue<Object>>> statementMaps = new HashSet<>();
++
++    private CompareMode cachedCompareMode;
+     private final AtomicReference<State> state = new AtomicReference<>(State.INIT);
+     private long startStatement = -1;
+ 
+@@ -714,8 +724,8 @@ private void analyzeTables() {
+         // On rare occasions it can be called concurrently (i.e. from close())
+         // without proper locking, but instead of oversynchronizing
+         // we just skip this optional operation in such case
+-        if (tablesToAnalyze != null &&
+-                Thread.holdsLock(this)) {
++        // Session is guarded by a ReentrantLock, not by the intrinsic lock.
++        if (tablesToAnalyze != null && isLockedByCurrentThread()) {
+             // take a local copy and clear because in rare cases we can call
+             // back into markTableForAnalyze while iterating here
+             HashSet<Table> tablesToAnalyzeLocal = tablesToAnalyze;
+@@ -1503,7 +1513,7 @@ public void waitIfExclusiveModeEnabled() {
+             if (exclusive == null || exclusive == this) {
+                 break;
+             }
+-            if (Thread.holdsLock(exclusive)) {
++            if (exclusive.isLockedByCurrentThread()) {
+                 // if another connection is used within the connection
+                 break;
+             }
+@@ -1631,7 +1641,8 @@ private long getStatementSavepoint() {
+     public void startStatementWithinTransaction(Command command) {
+         Transaction transaction = getTransaction();
+         if (transaction != null) {
+-            HashSet<MVMap<Object,VersionedValue<Object>>> maps = new HashSet<>();
++            HashSet<MVMap<Object,VersionedValue<Object>>> maps = statementMaps;
++            maps.clear();
+             if (command != null) {
+                 Set<DbObject> dependencies = command.getDependencies();
+                 switch (transaction.getIsolationLevel()) {
+@@ -1950,6 +1961,18 @@ public void setTimeZone(TimeZoneProvider timeZone) {
+      */
+     public boolean areEqual(Value a, Value b) {
+         // can not use equals because ValueDecimal 0.0 is not equal to 0.00.
++        if (a == b) {
++            return true;
++        }
++        Class<?> ca = a.getClass();
++        if (ca == b.getClass()) {
++            if (ca == ValueInteger.class) {
++                return ((ValueInteger) a).getInt() == ((ValueInteger) b).getInt();
++            }
++            if (ca == ValueBigint.class) {
++                return ((ValueBigint) a).getLong() == ((ValueBigint) b).getLong();
++            }
++        }
+         return a.compareTo(b, this, getCompareMode()) == 0;
+     }
+ 
+@@ -1963,6 +1986,23 @@ public boolean areEqual(Value a, Value b) {
+      *         1 otherwise
+      */
+     public int compare(Value a, Value b) {
++        if (a == b) {
++            return 0;
++        }
++        if (a == ValueNull.INSTANCE) {
++            return -1;
++        } else if (b == ValueNull.INSTANCE) {
++            return 1;
++        }
++        Class<?> ca = a.getClass();
++        if (ca == b.getClass()) {
++            if (ca == ValueInteger.class) {
++                return Integer.compare(((ValueInteger) a).getInt(), ((ValueInteger) b).getInt());
++            }
++            if (ca == ValueBigint.class) {
++                return Long.compare(((ValueBigint) a).getLong(), ((ValueBigint) b).getLong());
++            }
++        }
+         return a.compareTo(b, this, getCompareMode());
+     }
+ 
+@@ -1978,6 +2018,18 @@ public int compare(Value a, Value b) {
+      *         is not defined due to NULL comparison
+      */
+     public int compareWithNull(Value a, Value b, boolean forEquality) {
++        if (a == ValueNull.INSTANCE || b == ValueNull.INSTANCE) {
++            return Integer.MIN_VALUE;
++        }
++        Class<?> ca = a.getClass();
++        if (ca == b.getClass()) {
++            if (ca == ValueInteger.class) {
++                return Integer.compare(((ValueInteger) a).getInt(), ((ValueInteger) b).getInt());
++            }
++            if (ca == ValueBigint.class) {
++                return Long.compare(((ValueBigint) a).getLong(), ((ValueBigint) b).getLong());
++            }
++        }
+         return a.compareWithNull(b, forEquality, this, getCompareMode());
+     }
+ 
+@@ -2098,8 +2150,24 @@ public void resetThreadLocalSession(Session oldSession) {
+         }
+     }
+ 
++    /**
++     * Compare mode is fixed once user tables exist. Cache it so comparisons do
++     * not call {@link #getDatabase()} on every value.
++     */
++    void setCachedCompareMode(CompareMode compareMode) {
++        this.cachedCompareMode = compareMode;
++    }
++
+     private CompareMode getCompareMode() {
+-        return getDatabase().getCompareMode();
++        Database db = database;
++        if (db == null) {
++            throw DbException.get(ErrorCode.DATABASE_IS_CLOSED);
++        }
++        CompareMode mode = cachedCompareMode;
++        if (mode == null) {
++            cachedCompareMode = mode = db.getCompareMode();
++        }
++        return mode;
+     }
+ 
+     private <T> HashMap<String,T> newStringsMap() {
+diff --git a/h2/src/main/org/h2/engine/SessionRemote.java b/h2/src/main/org/h2/engine/SessionRemote.java
+index eb6a039..19669ca 100644
+--- a/h2/src/main/org/h2/engine/SessionRemote.java
++++ b/h2/src/main/org/h2/engine/SessionRemote.java
+@@ -8,7 +8,9 @@
+ import java.io.IOException;
+ import java.net.Socket;
+ import java.sql.SQLException;
++import java.util.ArrayDeque;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import org.h2.api.DatabaseEventListener;
+ import org.h2.api.ErrorCode;
+ import org.h2.api.JavaObjectSerializer;
+@@ -109,6 +111,17 @@ public final class SessionRemote extends Session implements DataHandler {
+ 
+     private volatile DynamicSettings dynamicSettings;
+ 
++    /**
++     * Idle prepared commands, keyed by SQL and fetch size. Closing a statement
++     * returns the server command here so the next prepare of the same SQL does
++     * not pay for another round trip. Invalidated when a metadata-changing
++     * statement runs.
++     */
++    private HashMap<CmdKey, ArrayDeque<CommandRemote>> commandCache;
++    private int cachedCommands;
++    private boolean closing;
++    private static final int MAX_CACHED_COMMANDS = 64;
++
+     public SessionRemote(ConnectionInfo ci) {
+         this.connectionInfo = ci;
+         oldInformationSchema = ci.getProperty("OLD_INFORMATION_SCHEMA", false);
+@@ -484,12 +497,105 @@ public CommandInterface prepareCommand(String sql, int fetchSize) {
+         lock();
+         try {
+             checkClosed();
++            CommandRemote cached = takeCachedCommand(sql, fetchSize);
++            if (cached != null) {
++                return cached;
++            }
+             return new CommandRemote(this, transferList, sql, fetchSize);
+         } finally {
+             unlock();
+         }
+     }
+ 
++    private CommandRemote takeCachedCommand(String sql, int fetchSize) {
++        if (commandCache == null || commandCache.isEmpty()) {
++            return null;
++        }
++        ArrayDeque<CommandRemote> queue = commandCache.get(new CmdKey(sql, fetchSize));
++        if (queue == null || queue.isEmpty()) {
++            return null;
++        }
++        CommandRemote command = queue.removeLast();
++        cachedCommands--;
++        command.activate();
++        return command;
++    }
++
++    /**
++     * Keep a closed command for reuse. Caller holds the session lock.
++     *
++     * @param command the command that was closed
++     * @return true if the command was pooled and must not be dropped
++     */
++    public boolean recycleCommand(CommandRemote command) {
++        if (closing || isClosed()) {
++            return false;
++        }
++        int type = command.getCommandType();
++        // DDL and other metadata-changing statements must be prepared again.
++        if (type < CommandInterface.CALL) {
++            return false;
++        }
++        if (cachedCommands >= MAX_CACHED_COMMANDS) {
++            return false;
++        }
++        if (commandCache == null) {
++            commandCache = new HashMap<>();
++        }
++        CmdKey key = new CmdKey(command.getSql(), command.getFetchSize());
++        ArrayDeque<CommandRemote> queue = commandCache.get(key);
++        if (queue == null) {
++            queue = new ArrayDeque<>(2);
++            commandCache.put(key, queue);
++        }
++        queue.addLast(command);
++        cachedCommands++;
++        return true;
++    }
++
++    /**
++     * Drop pooled commands so the next prepare talks to the server.
++     * Caller holds the session lock.
++     */
++    public void invalidateCommandCache() {
++        if (commandCache == null || commandCache.isEmpty()) {
++            return;
++        }
++        for (ArrayDeque<CommandRemote> queue : commandCache.values()) {
++            for (CommandRemote command : queue) {
++                command.discardCached();
++            }
++        }
++        commandCache.clear();
++        cachedCommands = 0;
++    }
++
++    private static final class CmdKey {
++        private final String sql;
++        private final int fetchSize;
++        private final int hash;
++
++        CmdKey(String sql, int fetchSize) {
++            this.sql = sql;
++            this.fetchSize = fetchSize;
++            this.hash = sql.hashCode() ^ fetchSize;
++        }
++
++        @Override
++        public int hashCode() {
++            return hash;
++        }
++
++        @Override
++        public boolean equals(Object other) {
++            if (!(other instanceof CmdKey)) {
++                return false;
++            }
++            CmdKey k = (CmdKey) other;
++            return fetchSize == k.fetchSize && sql.equals(k.sql);
++        }
++    }
++
+     /**
+      * Automatically re-connect if necessary and if configured to do so.
+      *
+@@ -560,6 +666,8 @@ public void close() {
+         if (transferList != null) {
+             lock();
+             try {
++                closing = true;
++                invalidateCommandCache();
+                 for (Transfer transfer : transferList) {
+                     try {
+                         traceOperation("SESSION_CLOSE", 0);
+@@ -626,6 +734,7 @@ public void done(Transfer transfer) throws IOException {
+             sessionStateChanged = true;
+             currentSchemaName = null;
+             dynamicSettings = null;
++            invalidateCommandCache();
+             break;
+         default:
+             throw DbException.get(ErrorCode.CONNECTION_BROKEN_1, "unexpected status " + status);
+diff --git a/h2/src/main/org/h2/engine/SysProperties.java b/h2/src/main/org/h2/engine/SysProperties.java
+index cc942fc..c3c735d 100644
+--- a/h2/src/main/org/h2/engine/SysProperties.java
++++ b/h2/src/main/org/h2/engine/SysProperties.java
+@@ -293,11 +293,13 @@ public class SysProperties {
+             Utils.getProperty("h2.forceAutoCommitOffOnCommit", false);
+ 
+     /**
+-     * System property <code>h2.serverCachedObjects</code> (default: 64).
+-     * TCP Server: number of cached objects per session.
++     * System property <code>h2.serverCachedObjects</code> (default: 2048).
++     * TCP Server: number of cached objects per session. Long-lived prepared
++     * statements are re-prepared once their id falls outside this window, so
++     * the window has to cover a burst of result-set ids.
+      */
+     public static final int SERVER_CACHED_OBJECTS =
+-            Utils.getProperty("h2.serverCachedObjects", 64);
++            Utils.getProperty("h2.serverCachedObjects", 2048);
+ 
+     /**
+      * System property <code>h2.serverResultSetFetchSize</code>
+diff --git a/h2/src/main/org/h2/mvstore/db/Store.java b/h2/src/main/org/h2/mvstore/db/Store.java
+index f5ea475..b2f9975 100644
+--- a/h2/src/main/org/h2/mvstore/db/Store.java
++++ b/h2/src/main/org/h2/mvstore/db/Store.java
+@@ -127,6 +127,9 @@ public Store(Database db, byte[] key) {
+             builder.autoCommitDisabled();
+         } else {
+             fileName = null;
++            // No disk page limit in memory. A wider tree cuts pointer-chasing
++            // on primary-key and secondary-index lookups.
++            builder.keysPerPage(256);
+         }
+         this.encrypted = encrypted;
+         try {
+diff --git a/h2/src/main/org/h2/mvstore/db/ValueDataType.java b/h2/src/main/org/h2/mvstore/db/ValueDataType.java
+index db9a6e4..1b3ae2e 100644
+--- a/h2/src/main/org/h2/mvstore/db/ValueDataType.java
++++ b/h2/src/main/org/h2/mvstore/db/ValueDataType.java
+@@ -252,14 +252,33 @@ public int compareValues(Value a, Value b, int sortType) {
+             return DefaultNullOrdering.LOW.compareNull(aNull, sortType);
+         }
+ 
+-        int comp = a.compareTo(b, provider, compareMode);
+-
++        int comp = compareSameType(a, b);
+         if ((sortType & SortOrder.DESCENDING) != 0) {
+             comp = -comp;
+         }
+         return comp;
+     }
+ 
++    /**
++     * Compare two non-null values. Common index key types are handled without
++     * the generic conversion path.
++     */
++    private int compareSameType(Value a, Value b) {
++        Class<?> ca = a.getClass();
++        if (ca == b.getClass()) {
++            if (ca == ValueInteger.class) {
++                return Integer.compare(((ValueInteger) a).getInt(), ((ValueInteger) b).getInt());
++            }
++            if (ca == ValueBigint.class) {
++                return Long.compare(((ValueBigint) a).getLong(), ((ValueBigint) b).getLong());
++            }
++            if (ca == ValueVarchar.class && compareMode.getClass() == CompareMode.class) {
++                return ((ValueVarchar) a).getString().compareTo(((ValueVarchar) b).getString());
++            }
++        }
++        return a.compareTo(b, provider, compareMode);
++    }
++
+     @Override
+     public int getMemory(Value v) {
+         return v == null ? 0 : v.getMemory();
+diff --git a/h2/src/main/org/h2/mvstore/tx/Transaction.java b/h2/src/main/org/h2/mvstore/tx/Transaction.java
+index cda397d..0257c08 100644
+--- a/h2/src/main/org/h2/mvstore/tx/Transaction.java
++++ b/h2/src/main/org/h2/mvstore/tx/Transaction.java
+@@ -366,21 +366,35 @@ public void markStatementStart(HashSet<MVMap<Object,VersionedValue<Object>>> map
+      */
+     public void markStatementEnd() {
+         if (allowNonRepeatableRead()) {
+-            releaseSnapshot();
+-        }
+-        for (TransactionMap<?, ?> transactionMap : transactionMaps.values()) {
+-            transactionMap.setStatementSnapshot(null);
++            // Drop snapshots but keep TransactionMap instances. The next
++            // statement refreshes them via promoteSnapshot(), which only
++            // copies a statement snapshot when the transaction snapshot is null.
++            releaseSnapshot(false);
++        } else {
++            for (TransactionMap<?, ?> transactionMap : transactionMaps.values()) {
++                transactionMap.setStatementSnapshot(null);
++            }
+         }
+     }
+ 
+     private void markTransactionEnd() {
+         if (!allowNonRepeatableRead()) {
+-            releaseSnapshot();
++            releaseSnapshot(true);
+         }
+     }
+ 
+-    private void releaseSnapshot() {
+-        transactionMaps.clear();
++    /**
++     * @param dropMaps when false, maps are kept and only their snapshots are
++     *                 cleared so the next statement can reuse them
++     */
++    private void releaseSnapshot(boolean dropMaps) {
++        if (dropMaps) {
++            transactionMaps.clear();
++        } else {
++            for (TransactionMap<?, ?> transactionMap : transactionMaps.values()) {
++                transactionMap.clearSnapshot();
++            }
++        }
+         undoLogRootReferences = null;
+         MVStore.TxCounter counter = txCounter;
+         if (counter != null) {
+diff --git a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+index 807e29f..383276e 100644
+--- a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
++++ b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+@@ -536,6 +536,15 @@ void promoteSnapshot() {
+         }
+     }
+ 
++    /**
++     * Forget snapshots taken for the previous statement. The map, its decision
++     * makers and {@link #hasChanges} stay so the next statement can reuse them.
++     */
++    void clearSnapshot() {
++        snapshot = null;
++        statementSnapshot = null;
++    }
++
+     /**
+      * Create a new snapshot for this map.
+      *
+diff --git a/h2/src/main/org/h2/server/TcpServer.java b/h2/src/main/org/h2/server/TcpServer.java
+index ca7b3a6..a63543a 100644
+--- a/h2/src/main/org/h2/server/TcpServer.java
++++ b/h2/src/main/org/h2/server/TcpServer.java
+@@ -257,6 +257,7 @@ public void listen() {
+         try {
+             while (!stop) {
+                 Socket s = serverSocket.accept();
++                s.setTcpNoDelay(true);
+                 Utils10.setTcpQuickack(s, true);
+                 int id = nextThreadId++;
+                 TcpServerThread c = new TcpServerThread(s, this, id);
+diff --git a/h2/src/main/org/h2/util/NetUtils.java b/h2/src/main/org/h2/util/NetUtils.java
+index 197cfe8..47d9ace 100644
+--- a/h2/src/main/org/h2/util/NetUtils.java
++++ b/h2/src/main/org/h2/util/NetUtils.java
+@@ -131,6 +131,7 @@ public static Socket createSocket(InetAddress address, int port, boolean ssl, in
+                     return CipherFactory.createSocket(address, port);
+                 }
+                 Socket socket = new Socket();
++                socket.setTcpNoDelay(true);
+                 socket.setSoTimeout(networkTimeout);
+                 socket.connect(new InetSocketAddress(address, port),
+                         SysProperties.SOCKET_CONNECT_TIMEOUT);
+diff --git a/h2/src/main/org/h2/value/Transfer.java b/h2/src/main/org/h2/value/Transfer.java
+index e787edd..d0f3f93 100644
+--- a/h2/src/main/org/h2/value/Transfer.java
++++ b/h2/src/main/org/h2/value/Transfer.java
+@@ -7,11 +7,10 @@
+ 
+ import static org.h2.util.Bits.LONG_VH_BE;
+ 
+-import java.io.BufferedInputStream;
+-import java.io.BufferedOutputStream;
+-import java.io.DataInputStream;
+-import java.io.DataOutputStream;
++import java.io.EOFException;
+ import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
+ import java.io.Reader;
+ import java.math.BigDecimal;
+ import java.net.InetAddress;
+@@ -144,8 +143,8 @@ private static void addType(int typeInformationType, int valueType) {
+     private final ReentrantLock lock = new ReentrantLock();
+ 
+     private Socket socket;
+-    private DataInputStream in;
+-    private DataOutputStream out;
++    private InStream in;
++    private OutStream out;
+     private Session session;
+     private boolean ssl;
+     private int version;
+@@ -196,12 +195,10 @@ public void init() throws IOException {
+         lock();
+         try {
+             if (socket != null) {
+-                in = new DataInputStream(
+-                        new BufferedInputStream(
+-                                socket.getInputStream(), Transfer.BUFFER_SIZE));
+-                out = new DataOutputStream(
+-                        new BufferedOutputStream(
+-                                socket.getOutputStream(), Transfer.BUFFER_SIZE));
++                // Unsynchronized buffers. Data*Stream locks on every byte, which
++                // dominates TCP command handling. One thread owns a Transfer.
++                in = new InStream(socket.getInputStream());
++                out = new OutStream(socket.getOutputStream());
+             }
+         } finally {
+             unlock();
+@@ -224,7 +221,7 @@ public void flush() throws IOException {
+      * @throws IOException on failure
+      */
+     public Transfer writeBoolean(boolean x) throws IOException {
+-        out.writeByte((byte) (x ? 1 : 0));
++        out.writeByte(x ? 1 : 0);
+         return this;
+     }
+ 
+@@ -380,7 +377,8 @@ public Transfer writeString(String s) throws IOException {
+         if (s == null) {
+             out.writeInt(-1);
+         } else {
+-            out.writeInt(s.length());
++            int len = s.length();
++            out.writeInt(len);
+             out.writeChars(s);
+         }
+         return this;
+@@ -396,14 +394,12 @@ public String readString() throws IOException {
+         int len = in.readInt();
+         if (len == -1) {
+             return null;
++        } else if (len == 0) {
++            return "";
+         }
+-        StringBuilder buff = new StringBuilder(len);
+-        for (int i = 0; i < len; i++) {
+-            buff.append(in.readChar());
+-        }
+-        String s = buff.toString();
+-        s = StringUtils.cache(s);
+-        return s;
++        char[] chars = new char[len];
++        in.readChars(chars);
++        return StringUtils.cache(new String(chars));
+     }
+ 
+     /**
+@@ -1357,4 +1353,295 @@ private byte[] calculateLobMac(long lobId) {
+         return SHA256.getHashWithSalt(data, lobMacSalt);
+     }
+ 
++    /**
++     * Big-endian output buffer with the same wire format as {@code DataOutputStream}.
++     * Not thread-safe; a transfer is used by a single connection thread.
++     */
++    private static final class OutStream extends OutputStream {
++        private final OutputStream out;
++        private final byte[] buf = new byte[BUFFER_SIZE];
++        private int pos;
++
++        OutStream(OutputStream out) {
++            this.out = out;
++        }
++
++        @Override
++        public void write(int b) throws IOException {
++            writeByte(b);
++        }
++
++        @Override
++        public void flush() throws IOException {
++            if (pos > 0) {
++                out.write(buf, 0, pos);
++                pos = 0;
++            }
++            out.flush();
++        }
++
++        private void ensure(int n) throws IOException {
++            if (buf.length - pos < n) {
++                out.write(buf, 0, pos);
++                pos = 0;
++            }
++        }
++
++        void writeByte(int b) throws IOException {
++            if (pos >= buf.length) {
++                out.write(buf, 0, pos);
++                pos = 0;
++            }
++            buf[pos++] = (byte) b;
++        }
++
++        void writeShort(int v) throws IOException {
++            ensure(2);
++            int p = pos;
++            buf[p] = (byte) (v >>> 8);
++            buf[p + 1] = (byte) v;
++            pos = p + 2;
++        }
++
++        void writeInt(int v) throws IOException {
++            ensure(4);
++            int p = pos;
++            buf[p] = (byte) (v >>> 24);
++            buf[p + 1] = (byte) (v >>> 16);
++            buf[p + 2] = (byte) (v >>> 8);
++            buf[p + 3] = (byte) v;
++            pos = p + 4;
++        }
++
++        void writeLong(long v) throws IOException {
++            ensure(8);
++            int p = pos;
++            buf[p] = (byte) (v >>> 56);
++            buf[p + 1] = (byte) (v >>> 48);
++            buf[p + 2] = (byte) (v >>> 40);
++            buf[p + 3] = (byte) (v >>> 32);
++            buf[p + 4] = (byte) (v >>> 24);
++            buf[p + 5] = (byte) (v >>> 16);
++            buf[p + 6] = (byte) (v >>> 8);
++            buf[p + 7] = (byte) v;
++            pos = p + 8;
++        }
++
++        void writeFloat(float v) throws IOException {
++            writeInt(Float.floatToIntBits(v));
++        }
++
++        void writeDouble(double v) throws IOException {
++            writeLong(Double.doubleToLongBits(v));
++        }
++
++        @Override
++        public void write(byte[] data, int off, int len) throws IOException {
++            if (len >= buf.length) {
++                if (pos > 0) {
++                    out.write(buf, 0, pos);
++                    pos = 0;
++                }
++                out.write(data, off, len);
++                return;
++            }
++            if (len > 0) {
++                ensure(len);
++                System.arraycopy(data, off, buf, pos, len);
++                pos += len;
++            }
++        }
++
++        /** UTF-16BE, matching {@code DataOutputStream.writeChars}. */
++        void writeChars(String s) throws IOException {
++            int len = s.length();
++            int i = 0;
++            while (i < len) {
++                int room = buf.length - pos;
++                if (room < 2) {
++                    out.write(buf, 0, pos);
++                    pos = 0;
++                    room = buf.length;
++                }
++                int n = Math.min(len - i, room >>> 1);
++                int p = pos;
++                int end = i + n;
++                for (; i < end; i++) {
++                    char c = s.charAt(i);
++                    buf[p++] = (byte) (c >>> 8);
++                    buf[p++] = (byte) c;
++                }
++                pos = p;
++            }
++        }
++    }
++
++    /**
++     * Big-endian input buffer with the same wire format as {@code DataInputStream}.
++     */
++    private static final class InStream extends InputStream {
++        private final InputStream in;
++        private final byte[] buf = new byte[BUFFER_SIZE];
++        private int pos;
++        private int limit;
++
++        InStream(InputStream in) {
++            this.in = in;
++        }
++
++        @Override
++        public int read() throws IOException {
++            if (limit == pos) {
++                pos = 0;
++                limit = 0;
++                int r = in.read(buf);
++                if (r <= 0) {
++                    return -1;
++                }
++                limit = r;
++            }
++            return buf[pos++] & 0xff;
++        }
++
++        @Override
++        public int read(byte[] b, int off, int len) throws IOException {
++            if (len <= 0) {
++                return 0;
++            }
++            int avail = limit - pos;
++            if (avail <= 0) {
++                pos = 0;
++                limit = 0;
++                if (len >= buf.length) {
++                    return in.read(b, off, len);
++                }
++                int r = in.read(buf);
++                if (r <= 0) {
++                    return -1;
++                }
++                limit = r;
++                avail = r;
++            }
++            int n = Math.min(avail, len);
++            System.arraycopy(buf, pos, b, off, n);
++            pos += n;
++            return n;
++        }
++
++        private void ensure(int n) throws IOException {
++            if (limit - pos >= n) {
++                return;
++            }
++            int rem = limit - pos;
++            if (rem > 0 && pos > 0) {
++                System.arraycopy(buf, pos, buf, 0, rem);
++            }
++            pos = 0;
++            limit = rem;
++            do {
++                int r = in.read(buf, limit, buf.length - limit);
++                if (r < 0) {
++                    throw new EOFException();
++                }
++                limit += r;
++            } while (limit < n);
++        }
++
++        byte readByte() throws IOException {
++            ensure(1);
++            return buf[pos++];
++        }
++
++        short readShort() throws IOException {
++            ensure(2);
++            int p = pos;
++            int v = ((buf[p] & 0xff) << 8) | (buf[p + 1] & 0xff);
++            pos = p + 2;
++            return (short) v;
++        }
++
++        int readInt() throws IOException {
++            ensure(4);
++            int p = pos;
++            int v = ((buf[p] & 0xff) << 24)
++                    | ((buf[p + 1] & 0xff) << 16)
++                    | ((buf[p + 2] & 0xff) << 8)
++                    | (buf[p + 3] & 0xff);
++            pos = p + 4;
++            return v;
++        }
++
++        long readLong() throws IOException {
++            ensure(8);
++            int p = pos;
++            long v = ((long) (buf[p] & 0xff) << 56)
++                    | ((long) (buf[p + 1] & 0xff) << 48)
++                    | ((long) (buf[p + 2] & 0xff) << 40)
++                    | ((long) (buf[p + 3] & 0xff) << 32)
++                    | ((long) (buf[p + 4] & 0xff) << 24)
++                    | ((long) (buf[p + 5] & 0xff) << 16)
++                    | ((long) (buf[p + 6] & 0xff) << 8)
++                    | (buf[p + 7] & 0xff);
++            pos = p + 8;
++            return v;
++        }
++
++        float readFloat() throws IOException {
++            return Float.intBitsToFloat(readInt());
++        }
++
++        double readDouble() throws IOException {
++            return Double.longBitsToDouble(readLong());
++        }
++
++        void readFully(byte[] b) throws IOException {
++            readFully(b, 0, b.length);
++        }
++
++        void readFully(byte[] b, int off, int len) throws IOException {
++            while (len > 0) {
++                int avail = limit - pos;
++                if (avail <= 0) {
++                    if (len >= buf.length) {
++                        int r = in.read(b, off, len);
++                        if (r < 0) {
++                            throw new EOFException();
++                        }
++                        off += r;
++                        len -= r;
++                        continue;
++                    }
++                    ensure(1);
++                    avail = limit - pos;
++                }
++                int n = Math.min(avail, len);
++                System.arraycopy(buf, pos, b, off, n);
++                pos += n;
++                off += n;
++                len -= n;
++            }
++        }
++
++        /** UTF-16BE, matching {@code DataInputStream.readChar} in a loop. */
++        void readChars(char[] chars) throws IOException {
++            int len = chars.length;
++            int i = 0;
++            while (i < len) {
++                int avail = limit - pos;
++                if (avail < 2) {
++                    ensure(2);
++                    avail = limit - pos;
++                }
++                int n = Math.min(len - i, avail >>> 1);
++                int p = pos;
++                int end = i + n;
++                for (; i < end; i++) {
++                    chars[i] = (char) (((buf[p] & 0xff) << 8) | (buf[p + 1] & 0xff));
++                    p += 2;
++                }
++                pos = p;
++            }
++        }
++    }
++
+ }
+diff --git a/h2/src/main/org/h2/value/Value.java b/h2/src/main/org/h2/value/Value.java
+index b483e14..4a345ff 100644
+--- a/h2/src/main/org/h2/value/Value.java
++++ b/h2/src/main/org/h2/value/Value.java
+@@ -2631,6 +2631,18 @@ public final int compareTo(Value v, CastDataProvider provider, CompareMode compa
+     }
+ 
+     private static int compareToNotNullable(Value l, Value r, CastDataProvider provider, CompareMode compareMode) {
++        Class<?> lc = l.getClass();
++        if (lc == r.getClass()) {
++            if (lc == ValueInteger.class) {
++                return Integer.compare(((ValueInteger) l).getInt(), ((ValueInteger) r).getInt());
++            }
++            if (lc == ValueBigint.class) {
++                return Long.compare(((ValueBigint) l).getLong(), ((ValueBigint) r).getLong());
++            }
++            if (lc == ValueVarchar.class && compareMode.getClass() == CompareMode.class) {
++                return ((ValueVarchar) l).getString().compareTo(((ValueVarchar) r).getString());
++            }
++        }
+         int leftType = l.getValueType();
+         int rightType = r.getValueType();
+         if (leftType != rightType || leftType == ENUM) {

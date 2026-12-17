@@ -1,0 +1,210 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..df5ffb7 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -32,6 +32,8 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.channels.SeekableByteChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -40,6 +42,7 @@
+ import java.nio.file.FileVisitOption;
+ import java.nio.file.FileVisitResult;
+ import java.nio.file.Files;
++import java.nio.file.InvalidPathException;
+ import java.nio.file.LinkOption;
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+@@ -64,8 +67,11 @@
+ import java.util.Iterator;
+ import java.util.List;
+ import java.util.Objects;
++import java.util.Queue;
+ import java.util.Set;
++import java.util.concurrent.ArrayBlockingQueue;
+ import java.util.stream.Collectors;
++import java.util.stream.IntStream;
+ import java.util.stream.Stream;
+ import java.util.zip.CRC32;
+ import java.util.zip.CheckedInputStream;
+@@ -82,6 +88,7 @@
+ import org.apache.commons.io.filefilter.SuffixFileFilter;
+ import org.apache.commons.io.filefilter.TrueFileFilter;
+ import org.apache.commons.io.function.IOConsumer;
++import org.apache.commons.io.function.IOStream;
+ import org.apache.commons.io.function.Uncheck;
+ 
+ /**
+@@ -114,6 +121,91 @@
+  */
+ public class FileUtils {
+ 
++    private static final class ContentComparison {
++
++        private static final int BUFFER_SIZE = 128 * 1024;
++        private static final int CACHE_LINE_PADDING = 64;
++        private static final int PARALLELISM = Math.min(4, Runtime.getRuntime().availableProcessors());
++        private static final Queue<ByteBuffer[]> BUFFERS = new ArrayBlockingQueue<>(PARALLELISM);
++
++        private static ByteBuffer[] acquireBuffers() {
++            final ByteBuffer[] buffers = BUFFERS.poll();
++            if (buffers != null) {
++                return buffers;
++            }
++            final ByteBuffer storage = ByteBuffer.allocateDirect(CACHE_LINE_PADDING + 2 * BUFFER_SIZE);
++            storage.position(CACHE_LINE_PADDING);
++            storage.limit(CACHE_LINE_PADDING + BUFFER_SIZE);
++            final ByteBuffer first = storage.slice();
++            storage.position(storage.limit());
++            storage.limit(storage.capacity());
++            return new ByteBuffer[] { first, storage.slice() };
++        }
++
++        private static ByteBuffer readBlock(final SeekableByteChannel input, final ByteBuffer buffer, final int size, final long position) throws IOException {
++            buffer.clear();
++            buffer.limit(size);
++            if (position < 0) {
++                IOUtils.read(input, buffer);
++            } else {
++                final FileChannel channel = (FileChannel) input;
++                while (buffer.hasRemaining()) {
++                    if (channel.read(buffer, position + buffer.position()) == IOUtils.EOF) {
++                        break;
++                    }
++                }
++            }
++            buffer.flip();
++            return buffer;
++        }
++
++        private final SeekableByteChannel input1;
++        private final SeekableByteChannel input2;
++        private volatile boolean mismatch;
++
++        private ContentComparison(final SeekableByteChannel input1, final SeekableByteChannel input2) {
++            this.input1 = input1;
++            this.input2 = input2;
++        }
++
++        private boolean compare(final long length) throws IOException {
++            if (length < ONE_MB || PARALLELISM == 1 || !(input1 instanceof FileChannel) || !(input2 instanceof FileChannel)) {
++                return compareRange(0, Long.MAX_VALUE);
++            }
++            if (!compareRange(0, IOUtils.DEFAULT_BUFFER_SIZE)) {
++                return false;
++            }
++            final long partSize = length / PARALLELISM;
++            return IOStream.adapt(IntStream.range(0, PARALLELISM).parallel().boxed()).allMatch(index -> {
++                final long start = index == 0 ? IOUtils.DEFAULT_BUFFER_SIZE : index * partSize;
++                final long end = index == PARALLELISM - 1 ? Long.MAX_VALUE : (index + 1) * partSize;
++                return compareRange(start, end);
++            });
++        }
++
++        private boolean compareRange(final long start, final long end) throws IOException {
++            final ByteBuffer[] buffers = acquireBuffers();
++            try {
++                for (long offset = start; offset < end && !mismatch;) {
++                    final int size = (int) Math.min(offset == 0 ? IOUtils.DEFAULT_BUFFER_SIZE : BUFFER_SIZE, end - offset);
++                    final long position = start == 0 ? -1 : offset;
++                    final ByteBuffer first = readBlock(input1, buffers[0], size, position);
++                    if (!first.equals(readBlock(input2, buffers[1], size, position))) {
++                        mismatch = true;
++                        return false;
++                    }
++                    if (first.remaining() < size) {
++                        break;
++                    }
++                    offset += size;
++                }
++                return !mismatch;
++            } finally {
++                BUFFERS.offer(buffers);
++            }
++        }
++    }
++
+     /**
+      * The number of bytes in a kilobyte.
+      */
+@@ -350,8 +442,8 @@ private static void cleanDirectoryOnExit(final File directory) throws IOExceptio
+     /**
+      * Tests whether the contents of two files are equal.
+      * <p>
+-     * This method checks to see if the two files are different lengths or if they point to the same file, before
+-     * resorting to byte-by-byte comparison of the contents.
++     * This method checks whether the files have different lengths or point to the same file before comparing their
++     * contents in blocks. For large files, blocks may be read in parallel.
+      * </p>
+      * <p>
+      * Code origin: Avalon
+@@ -371,20 +463,23 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+         if (file1 == null || file2 == null) {
+             return false;
+         }
+-        final boolean file1Exists = file1.exists();
+-        if (file1Exists != file2.exists()) {
+-            return false;
+-        }
+-
+-        if (!file1Exists) {
+-            // two not existing files are equal
+-            return true;
++        long length1 = regularFileLength(file1);
++        long length2 = length1 < 0 ? -1 : regularFileLength(file2);
++        final boolean regularFiles = length1 >= 0 && length2 >= 0;
++        if (!regularFiles) {
++            final boolean file1Exists = file1.exists();
++            if (file1Exists != file2.exists()) {
++                return false;
++            }
++            if (!file1Exists) {
++                return true;
++            }
++            requireFile(file1, "file1");
++            requireFile(file2, "file2");
++            length1 = file1.length();
++            length2 = file2.length();
+         }
+-
+-        requireFile(file1, "file1");
+-        requireFile(file2, "file2");
+-
+-        if (file1.length() != file2.length()) {
++        if (length1 != length2) {
+             // lengths differ, cannot be equal
+             return false;
+         }
+@@ -394,11 +489,28 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return true;
+         }
+ 
++        if (regularFiles && length1 > 0) {
++            try (SeekableByteChannel input1 = Files.newByteChannel(file1.toPath()); SeekableByteChannel input2 = Files.newByteChannel(file2.toPath())) {
++                return new ContentComparison(input1, input2).compare(length1);
++            }
++        }
+         try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+             return IOUtils.contentEquals(input1, input2);
+         }
+     }
+ 
++    private static long regularFileLength(final File file) {
++        if (file.getClass() != File.class) {
++            return -1;
++        }
++        try {
++            final BasicFileAttributes attributes = PathUtils.readAttributes(file.toPath(), BasicFileAttributes.class);
++            return attributes != null && attributes.isRegularFile() ? attributes.size() : -1;
++        } catch (final InvalidPathException ex) {
++            return -1;
++        }
++    }
++
+     /**
+      * Compares the contents of two files to determine if they are equal or not.
+      * <p>

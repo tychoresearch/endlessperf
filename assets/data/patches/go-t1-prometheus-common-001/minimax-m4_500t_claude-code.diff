@@ -1,0 +1,487 @@
+diff --git a/model/time.go b/model/time.go
+index c909b8a..94a8693 100644
+--- a/model/time.go
++++ b/model/time.go
+@@ -18,7 +18,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"math"
+-	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -183,11 +182,107 @@ func (d *Duration) Type() string {
+ 	return "duration"
+ }
+ 
+-var durationRE = regexp.MustCompile("^(([0-9]+)y)?(([0-9]+)w)?(([0-9]+)d)?(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?(([0-9]+)ms)?$")
++// Duration units, in the order in which they have to appear in a duration
++// string. The indices are used to index the lookup tables below; index 0 is
++// reserved for "no unit" so that the tables can be shared by all positions.
++const (
++	unitNone = iota
++	unitYear
++	unitWeek
++	unitDay
++	unitHour
++	unitMinute
++	unitSecond
++	unitMillisecond
++)
+ 
+-// ParseDuration parses a string into a time.Duration, assuming that a year
+-// always has 365d, a week always has 7d, and a day always has 24h.
+-func ParseDuration(durationStr string) (Duration, error) {
++// The number of nanoseconds in one of the units, assuming that a year always
++// has 365d, a week always has 7d, and a day always has 24h.
++const (
++	nanosPerYear        = 365 * 24 * 60 * 60 * 1000000000
++	nanosPerWeek        = 7 * 24 * 60 * 60 * 1000000000
++	nanosPerDay         = 24 * 60 * 60 * 1000000000
++	nanosPerHour        = 60 * 60 * 1000000000
++	nanosPerMinute      = 60 * 1000000000
++	nanosPerSecond      = 1000000000
++	nanosPerMillisecond = 1000000
++
++	// maxSafeDigits is the largest number that can be multiplied by ten and
++	// have a digit added without exceeding math.MaxInt64.
++	maxSafeDigits = math.MaxInt64/10 - 1
++)
++
++var (
++	// unitNanos holds the number of nanoseconds in one unit.
++	unitNanos = [256]int64{
++		unitYear:        nanosPerYear,
++		unitWeek:        nanosPerWeek,
++		unitDay:         nanosPerDay,
++		unitHour:        nanosPerHour,
++		unitMinute:      nanosPerMinute,
++		unitSecond:      nanosPerSecond,
++		unitMillisecond: nanosPerMillisecond,
++	}
++
++	// unitMax holds the largest number that may be given for one unit without
++	// overflowing time.Duration.
++	unitMax = [256]uint64{
++		unitYear:        math.MaxInt64 / nanosPerYear,
++		unitWeek:        math.MaxInt64 / nanosPerWeek,
++		unitDay:         math.MaxInt64 / nanosPerDay,
++		unitHour:        math.MaxInt64 / nanosPerHour,
++		unitMinute:      math.MaxInt64 / nanosPerMinute,
++		unitSecond:      math.MaxInt64 / nanosPerSecond,
++		unitMillisecond: math.MaxInt64 / nanosPerMillisecond,
++	}
++
++	// unitOf maps a byte to the unit it starts (unitNone if it does not start
++	// a unit). The "ms" unit is recognized by the parser, which looks at the
++	// byte following an "m".
++	unitOf = [256]uint8{
++		'y': unitYear,
++		'w': unitWeek,
++		'd': unitDay,
++		'h': unitHour,
++		'm': unitMinute,
++		's': unitSecond,
++	}
++)
++
++// parseBigDigits parses a run of decimal digits like strconv.Atoi does: it
++// returns the value of the number, ignoring leading zeros, and clamps values
++// that do not fit into an int64 to math.MaxInt64.
++func parseBigDigits(digits string) uint64 {
++	i := 0
++	for i < len(digits) && digits[i] == '0' {
++		i++
++	}
++	if len(digits)-i > 19 {
++		// 20 significant digits cannot fit into a uint64.
++		return math.MaxInt64
++	}
++	var v uint64
++	for ; i < len(digits); i++ {
++		v = v*10 + uint64(digits[i]-'0')
++	}
++	if v > math.MaxInt64 {
++		v = math.MaxInt64
++	}
++	return v
++}
++
++func invalidDuration(durationStr string) error {
++	// strconv.Quote formats a string exactly like %q does. Building the error
++	// by hand is cheaper than fmt.Errorf and keeps durationStr from escaping,
++	// so that callers that parse a []byte can convert it to a string without
++	// allocating.
++	return errors.New("not a valid duration string: " + strconv.Quote(durationStr))
++}
++
++// parseDurationSlow parses a duration string one byte at a time. It handles
++// every input. ParseDuration leaves the durations that are out of range to
++// it, so that its own loop does not have to keep track of overflows.
++func parseDurationSlow(durationStr string) (Duration, error) {
+ 	switch durationStr {
+ 	case "0":
+ 		// Allow 0 without a unit.
+@@ -195,42 +290,298 @@ func ParseDuration(durationStr string) (Duration, error) {
+ 	case "":
+ 		return 0, errors.New("empty duration string")
+ 	}
+-	matches := durationRE.FindStringSubmatch(durationStr)
+-	if matches == nil {
+-		return 0, fmt.Errorf("not a valid duration string: %q", durationStr)
+-	}
+-	var dur time.Duration
+ 
+-	// Parse the match at pos `pos` in the regex and use `mult` to turn that
+-	// into ms, then add that value to the total parsed duration.
+-	var overflowErr error
+-	m := func(pos int, mult time.Duration) {
+-		if matches[pos] == "" {
+-			return
++	var (
++		dur      int64
++		overflow bool
++		last     uint8 // The last unit seen, unitNone at the start.
++		i        int
++		n        = len(durationStr)
++	)
++	for i < n {
++		// Parse the number. Up to 19 digits always fit into a uint64, so the
++		// common case needs no overflow check.
++		start := i
++		var v uint64
++		for i < n {
++			c := durationStr[i] - '0'
++			if c > 9 {
++				break
++			}
++			v = v*10 + uint64(c)
++			i++
++		}
++		if i-start > 18 {
++			v = parseBigDigits(durationStr[start:i])
++		}
++		if i == start || i == n {
++			// No digits at all, or digits that are not followed by a unit.
++			return 0, invalidDuration(durationStr)
+ 		}
+-		n, _ := strconv.Atoi(matches[pos])
+ 
+-		// Check if the provided duration overflows time.Duration (> ~ 290years).
+-		if n > int((1<<63-1)/mult/time.Millisecond) {
+-			overflowErr = errors.New("duration out of range")
++		// Parse the unit.
++		unit := unitOf[durationStr[i]]
++		i++
++		if unit == unitMinute && i < n && durationStr[i] == 's' {
++			unit = unitMillisecond
++			i++
++		}
++		if unit <= last {
++			// Unknown unit, or a unit that is repeated or out of order.
++			return 0, invalidDuration(durationStr)
+ 		}
+-		d := time.Duration(n) * time.Millisecond
+-		dur += d * mult
++		last = unit
+ 
++		// Check if the provided duration overflows time.Duration (> ~ 290years).
++		if v > unitMax[unit] {
++			overflow = true
++		}
++		dur += int64(v) * unitNanos[unit]
+ 		if dur < 0 {
+-			overflowErr = errors.New("duration out of range")
++			overflow = true
+ 		}
+ 	}
+ 
+-	m(2, 1000*60*60*24*365) // y
+-	m(4, 1000*60*60*24*7)   // w
+-	m(6, 1000*60*60*24)     // d
+-	m(8, 1000*60*60)        // h
+-	m(10, 1000*60)          // m
+-	m(12, 1000)             // s
+-	m(14, 1)                // ms
++	if overflow {
++		return Duration(dur), errors.New("duration out of range")
++	}
++	return Duration(dur), nil
++}
+ 
+-	return Duration(dur), overflowErr
++// ParseDuration parses a string into a time.Duration, assuming that a year
++// always has 365d, a week always has 7d, and a day always has 24h.
++//
++// The accepted format is a sequence of "<number><unit>" terms, where every
++// unit may appear at most once and the units have to be given from the
++// largest to the smallest one: y, w, d, h, m, s, ms. A plain "0" is accepted
++// as well.
++//
++// Parsing is done without the regexp and the intermediate strings the format
++// used to be parsed with. Most durations found in configuration files and
++// query parameters consist of one or two short terms, which are handled
++// without a loop. Everything else is parsed by a loop over the terms that
++// keeps its work per term low and avoids branches that are hard to predict.
++func ParseDuration(durationStr string) (Duration, error) {
++	n := uint(len(durationStr))
++	if n < 2 {
++		if n == 1 && durationStr[0] == '0' {
++			// Allow 0 without a unit.
++			return 0, nil
++		}
++		if n == 0 {
++			return 0, errors.New("empty duration string")
++		}
++		return 0, invalidDuration(durationStr)
++	}
++
++	// Fast path for the most common shape of all: a single term with one or
++	// two digits and a one byte unit, such as "5m" or "30s". Such a value
++	// cannot overflow, and there is no second term to order it against.
++	// Every other string is left to the code below.
++	if n <= 3 {
++		c := durationStr[0] - '0'
++		if c <= 9 {
++			v := uint64(c)
++			uc := durationStr[1]
++			if n == 3 {
++				c = durationStr[1] - '0'
++				if c > 9 {
++					// Two bytes of unit, "5ms" and the like.
++					goto terms
++				}
++				v = v*10 + uint64(c)
++				uc = durationStr[2]
++			}
++			unit := unitOf[uc]
++			if unit != unitNone {
++				return Duration(int64(v) * unitNanos[unit]), nil
++			}
++		}
++	}
++
++terms:
++	// The next most common shape is that of two terms, such as "1h30m", each
++	// of one or two digits and a one byte unit. They are parsed here, without
++	// the loop below, which takes over for everything else. Two such terms
++	// cannot overflow.
++	var (
++		dur  int64
++		last uint8  // The last unit seen, unitNone at the start.
++		unit uint8  // The unit of the term being parsed.
++		v    uint64 // The number of the term being parsed.
++		i    uint
++	)
++
++	// The first term. Whenever one of the terms is not of the simple shape
++	// handled here, the state is reset and the loop starts over.
++	c := durationStr[0] - '0'
++	if c > 9 {
++		goto loop
++	}
++	v = uint64(c)
++	i = 1
++	if c = durationStr[1] - '0'; c <= 9 {
++		v = v*10 + uint64(c)
++		i = 2
++	}
++	if i >= n {
++		// The number is not followed by a unit.
++		return 0, invalidDuration(durationStr)
++	}
++	unit = unitOf[durationStr[i]]
++	i++
++	if unit == unitNone {
++		i = 0
++		goto loop
++	}
++	if unit == unitMinute && i+1 == n && durationStr[i] == 's' {
++		// The "ms" unit ends the input.
++		return Duration(int64(v) * nanosPerMillisecond), nil
++	}
++	dur = int64(v) * unitNanos[unit]
++	last = unit
++	if i == n {
++		return Duration(dur), nil
++	}
++
++	// The second term.
++	c = durationStr[i] - '0'
++	if c > 9 {
++		// Not a second term, which the loop below reports.
++		i, dur, last = 0, 0, 0
++		goto loop
++	}
++	v = uint64(c)
++	i++
++	if i < n {
++		if c = durationStr[i] - '0'; c <= 9 {
++			v = v*10 + uint64(c)
++			i++
++		}
++	}
++	if i >= n {
++		// The number is not followed by a unit.
++		return 0, invalidDuration(durationStr)
++	}
++	unit = unitOf[durationStr[i]]
++	i++
++	if unit == unitMinute && i+1 == n && durationStr[i] == 's' {
++		// The "ms" unit ends the input.
++		return Duration(dur + int64(v)*nanosPerMillisecond), nil
++	}
++	if unit <= last {
++		// Unknown unit, or a unit that is repeated or out of order.
++		i, dur, last = 0, 0, 0
++		goto loop
++	}
++	dur += int64(v) * unitNanos[unit]
++	last = unit
++	if i == n {
++		return Duration(dur), nil
++	}
++	if durationStr[i]-'0' > 9 {
++		// Not a third term, which the loop below reports.
++		i, dur, last = 0, 0, 0
++	}
++
++loop:
++	// The "ms" unit is the smallest one, so a term using it is always the
++	// last one of the input, and the input then ends with "ms". msPos is the
++	// position of the unit byte of that term, and n, which is never the
++	// position of a unit byte, if there is no such term.
++	msPos := n - 2
++	if uint32(durationStr[n-2])|uint32(durationStr[n-1])<<8 != 'm'|'s'<<8 {
++		msPos = n
++	}
++
++	for {
++		// Parse the number. It has to start with a digit and be followed by
++		// a unit, which the checks below make sure of.
++		c := durationStr[i] - '0'
++		if c > 9 {
++			return 0, invalidDuration(durationStr)
++		}
++		v := uint64(c)
++		i++
++		if i >= n {
++			// The number is not followed by a unit.
++			return 0, invalidDuration(durationStr)
++		}
++		c = durationStr[i] - '0'
++		// dm is all ones if c is a digit, in which case the digit is
++		// appended to the value and consumed.
++		dm := 0
++		if c <= 9 {
++			dm = -1
++		}
++		v += (v*9 + uint64(c)) & uint64(dm)
++		i -= uint(dm)
++
++		if i >= n {
++			// The number is not followed by a unit.
++			return 0, invalidDuration(durationStr)
++		}
++		// uc is the byte that ends the number, i.e. the first byte of the
++		// unit. Three digits or more are rare, a simple loop does for them.
++		uc := durationStr[i]
++		c = uc - '0'
++		if c <= 9 {
++			v = v*10 + uint64(c)
++			i++
++			for i < n {
++				uc = durationStr[i]
++				c = uc - '0'
++				if c > 9 {
++					break
++				}
++				if v > maxSafeDigits {
++					// The exact value is not needed: a number this large is
++					// out of range for every unit, which is detected below.
++					v = math.MaxInt64
++				} else {
++					v = v*10 + uint64(c)
++				}
++				i++
++			}
++			if i >= n {
++				// The number is not followed by a unit.
++				return 0, invalidDuration(durationStr)
++			}
++		}
++
++		// Parse the unit. If this is the last term and the input ends with
++		// "ms", the unit byte read is the "m" of that "ms". Whether that is
++		// the case is decided without a branch: it depends on the input,
++		// which makes it a branch that is hard to predict.
++		unit := unitOf[uc]
++		ms := uint(0)
++		if i == msPos {
++			ms = 1
++		}
++		unit += uint8(ms) * 2
++		i += 1 + ms
++
++		if unit <= last {
++			// Unknown unit, or a unit that is repeated or out of order.
++			return 0, invalidDuration(durationStr)
++		}
++		last = unit
++
++		// Check if the provided duration overflows time.Duration (> ~ 290years).
++		// The loop only handles durations that are in range, the slow path
++		// computes the wrapped value and the error for the others.
++		if v > unitMax[unit] {
++			return parseDurationSlow(durationStr)
++		}
++		dur += int64(v) * unitNanos[unit]
++		if dur < 0 {
++			return parseDurationSlow(durationStr)
++		}
++		if i >= n {
++			break
++		}
++	}
++	return Duration(dur), nil
+ }
+ 
+ func (d Duration) String() string {
+@@ -271,8 +622,37 @@ func (d Duration) MarshalJSON() ([]byte, error) {
+ 	return json.Marshal(d.String())
+ }
+ 
++// durationByte reports for every byte whether it may appear in a duration
++// string.
++var durationByte = [256]bool{
++	'0': true, '1': true, '2': true, '3': true, '4': true,
++	'5': true, '6': true, '7': true, '8': true, '9': true,
++	'y': true, 'w': true, 'd': true, 'h': true, 'm': true, 's': true,
++}
++
+ // UnmarshalJSON implements the json.Unmarshaler interface.
+ func (d *Duration) UnmarshalJSON(bytes []byte) error {
++	// A JSON string that is made of the bytes a duration consists of needs no
++	// decoding at all: its content is the bytes between the quotes. Anything
++	// else, including strings that are not valid JSON, takes the slow path.
++	if n := len(bytes); n >= 2 && bytes[0] == '"' && bytes[n-1] == '"' {
++		plain := true
++		for _, c := range bytes[1 : n-1] {
++			if !durationByte[c] {
++				plain = false
++				break
++			}
++		}
++		if plain {
++			dur, err := ParseDuration(string(bytes[1 : n-1]))
++			if err != nil {
++				return err
++			}
++			*d = dur
++			return nil
++		}
++	}
++
+ 	var s string
+ 	if err := json.Unmarshal(bytes, &s); err != nil {
+ 		return err

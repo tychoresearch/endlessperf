@@ -1,0 +1,542 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..555739e 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -12,21 +12,105 @@ package crc32
+ func haveSSE41() bool
+ func haveSSE42() bool
+ func haveCLMUL() bool
++func haveAVX() bool
++func haveAMD() bool
+ 
+ // castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+ // instruction.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+-// ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+-// instruction as well as SSE 4.1.
++// castagnoliSSE42x3 uses three independent CRC32 instruction streams. Each
++// stream covers size bytes.
++//go:noescape
++func castagnoliSSE42x3(crc uint32, p []byte, size int, tab *[2][4][256]uint32) uint32
++
++// castagnoliCLMUL and ieeeCLMUL are defined in crc_amd64.s and use the
++// PCLMULQDQ instruction as well as SSE 4.1.
++//go:noescape
++func castagnoliCLMUL(crc uint32, p []byte) uint32
++
+ //go:noescape
+ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
++var useFastCastagnoli = useFastIEEE && haveAVX()
++
++// Three CRC32 streams are faster on AMD. Folding avoids stream-combination
++// overhead on Intel, where PCLMULQDQ and CRC32 have comparable throughput.
++var useTripleCRC = sse42 && haveAMD()
++
++const castagnoliStreamBytes = 32768
++
++// castagnoliCombine contains linear maps for advancing a CRC by one or two
++// zero-filled streams. The byte-indexed tables make combining the three
++// hardware CRC streams inexpensive compared with the streams themselves. The
++// first index is log2 of the stream size; stream sizes are powers of two.
++var castagnoliCombine = makeCastagnoliCombine()
++
++func makeCastagnoliCombine() (out [16][2][4][256]uint32) {
++	if !useTripleCRC {
++		return out
++	}
++	tab := makeTable(Castagnoli)
++	for size, index := 512, 9; size <= castagnoliStreamBytes; size, index = size*2, index+1 {
++		for bit := 0; bit < 32; bit++ {
++			c := uint32(1) << uint(bit)
++			for i := 0; i < size; i++ {
++				c = tab[byte(c)] ^ (c >> 8)
++			}
++			word, mask := bit>>3, 1<<uint(bit&7)
++			for v := 0; v < 256; v++ {
++				if v&mask != 0 {
++					out[index][1][word][v] ^= c
++				}
++			}
++			for i := 0; i < size; i++ {
++				c = tab[byte(c)] ^ (c >> 8)
++			}
++			for v := 0; v < 256; v++ {
++				if v&mask != 0 {
++					out[index][0][word][v] ^= c
++				}
++			}
++		}
++	}
++	return out
++}
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
++	if len(p) < 128 {
++		if sse42 {
++			return castagnoliSSE42(crc, p)
++		}
++		return update(crc, castagnoliTable, p)
++	}
++	if useTripleCRC && len(p) >= 3*castagnoliStreamBytes {
++		n := len(p) - len(p)%(3*castagnoliStreamBytes)
++		crc = castagnoliSSE42x3(crc, p[:n], castagnoliStreamBytes, &castagnoliCombine[15])
++		p = p[n:]
++	}
++	if useTripleCRC && len(p) >= 1536 {
++		for size, index := 16384, 14; size >= 512; size, index = size/2, index-1 {
++			if len(p) >= 3*size {
++				crc = castagnoliSSE42x3(crc, p[:3*size], size, &castagnoliCombine[index])
++				p = p[3*size:]
++			}
++		}
++	}
++	if useFastCastagnoli && len(p) >= 128 {
++		left := len(p) & 15
++		do := len(p) - left
++		crc = ^castagnoliCLMUL(^crc, p[:do])
++		if left != 0 {
++			if sse42 {
++				return castagnoliSSE42(crc, p[do:])
++			}
++			return update(crc, castagnoliTable, p[do:])
++		}
++		return crc
++	}
+ 	if sse42 {
+ 		return castagnoliSSE42(crc, p)
+ 	}
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..0931035 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -121,6 +121,46 @@ TEXT ·haveSSE41(SB),NOSPLIT,$0
+ 	MOVB CX, ret+0(FP)
+ 	RET
+ 
++// func haveAVX() bool
++TEXT ·haveAVX(SB),NOSPLIT,$0
++	XORQ AX, AX
++	INCL AX
++	CPUID
++	MOVQ CX, DX
++	SHRQ $27, CX
++	ANDQ $3, CX
++	CMPQ CX, $3
++	JNE noAVX
++	SHRQ $28, DX
++	ANDQ $1, DX
++	JZ noAVX
++	XORQ CX, CX
++	XGETBV
++	ANDQ $6, AX
++	CMPQ AX, $6
++	JNE noAVX
++	MOVB $1, ret+0(FP)
++	RET
++noAVX:
++	MOVB $0, ret+0(FP)
++	RET
++
++// func haveAMD() bool
++TEXT ·haveAMD(SB),NOSPLIT,$0
++	XORQ AX, AX
++	CPUID
++	CMPL BX, $0x68747541 // Auth
++	JNE notAMD
++	CMPL DX, $0x69746e65 // enti
++	JNE notAMD
++	CMPL CX, $0x444d4163 // cAMD
++	JNE notAMD
++	MOVB $1, ret+0(FP)
++	RET
++notAMD:
++	MOVB $0, ret+0(FP)
++	RET
++
+ // CRC32 polynomial data
+ //
+ // These constants are lifted from the
+diff --git a/crc32_castagnoli_amd64.s b/crc32_castagnoli_amd64.s
+new file mode 100644
+index 0000000..4aa3337
+--- /dev/null
++++ b/crc32_castagnoli_amd64.s
+@@ -0,0 +1,139 @@
++// Copyright 2011 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++#include "textflag.h"
++
++// Folding constants for the Castagnoli polynomial. The two pairs contain
++// x^(n+32) and x^(n-32) modulo the polynomial, for n = 512 and n = 128.
++DATA castagnoliR2R1<>+0(SB)/8, $0x00000000740eef02
++DATA castagnoliR2R1<>+8(SB)/8, $0x000000009e4addf8
++DATA castagnoliR4R3<>+0(SB)/8, $0x00000000f20c0dfe
++DATA castagnoliR4R3<>+8(SB)/8, $0x000000014cd00bd6
++DATA castagnoliUPoly<>+0(SB)/8, $0x0000000105ec76f0
++DATA castagnoliUPoly<>+8(SB)/8, $0x00000000dea713f1
++DATA castagnoliR5<>+0(SB)/8, $0x00000000dd45aab8
++
++GLOBL castagnoliR2R1<>(SB),RODATA,$16
++GLOBL castagnoliR4R3<>(SB),RODATA,$16
++GLOBL castagnoliUPoly<>(SB),RODATA,$16
++GLOBL castagnoliR5<>(SB),RODATA,$8
++
++// castagnoliCLMUL folds four independent 16-byte lanes into one. This keeps
++// several PCLMULQDQ operations in flight instead of serializing the checksum
++// on the three-cycle dependency chain of the CRC32 instruction.
++//
++// len(p) must be at least 64 and a multiple of 16. Both crc and the result
++// use the internal (uncomplemented) representation.
++//
++// func castagnoliCLMUL(crc uint32, p []byte) uint32
++TEXT ·castagnoliCLMUL(SB),NOSPLIT,$0
++	MOVL crc+0(FP), X0
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++
++	MOVOU (SI), X1
++	MOVOU 16(SI), X2
++	MOVOU 32(SI), X3
++	MOVOU 48(SI), X4
++	PXOR X0, X1
++	ADDQ $64, SI
++	SUBQ $64, CX
++	CMPQ CX, $64
++	JB castagnoliRemain64
++
++	MOVOA castagnoliR2R1<>+0(SB), X0
++castagnoliLoop64:
++	MOVOA X1, X5
++	MOVOA X2, X6
++	MOVOA X3, X7
++	MOVOA X4, X8
++
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0, X0, X2
++	PCLMULQDQ $0, X0, X3
++	PCLMULQDQ $0, X0, X4
++
++	PCLMULQDQ $0x11, X0, X5
++	PCLMULQDQ $0x11, X0, X6
++	PCLMULQDQ $0x11, X0, X7
++	PCLMULQDQ $0x11, X0, X8
++
++	PXOR X5, X1
++	PXOR X6, X2
++	PXOR X7, X3
++	PXOR X8, X4
++
++	VPXOR (SI), X1, X1
++	VPXOR 16(SI), X2, X2
++	VPXOR 32(SI), X3, X3
++	VPXOR 48(SI), X4, X4
++
++	ADDQ $64, SI
++	SUBQ $64, CX
++	CMPQ CX, $64
++	JGE castagnoliLoop64
++
++castagnoliRemain64:
++	MOVOA castagnoliR4R3<>+0(SB), X0
++
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X2, X1
++
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X3, X1
++
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X4, X1
++
++	CMPQ CX, $16
++	JB castagnoliFinish
++
++castagnoliRemain16:
++	MOVOU (SI), X10
++	MOVOA X1, X5
++	PCLMULQDQ $0, X0, X1
++	PCLMULQDQ $0x11, X0, X5
++	PXOR X5, X1
++	PXOR X10, X1
++	SUBQ $16, CX
++	ADDQ $16, SI
++	CMPQ CX, $16
++	JGE castagnoliRemain16
++
++castagnoliFinish:
++	// Reduce the final 128-bit value to 32 bits.
++	PCMPEQB X3, X3
++	PCLMULQDQ $1, X1, X0
++	PSRLDQ $8, X1
++	PXOR X0, X1
++
++	MOVOA X1, X2
++	MOVQ castagnoliR5<>+0(SB), X0
++	PSRLQ $32, X3
++
++	PSRLDQ $4, X2
++	PAND X3, X1
++	PCLMULQDQ $0, X0, X1
++	PXOR X2, X1
++
++	MOVOA castagnoliUPoly<>+0(SB), X0
++	MOVOA X1, X2
++	PAND X3, X1
++	PCLMULQDQ $0x10, X0, X1
++	PAND X3, X1
++	PCLMULQDQ $0, X0, X1
++	PXOR X2, X1
++
++	PEXTRD $1, X1, AX
++	MOVL AX, ret+32(FP)
++	RET
+diff --git a/crc32_castagnoli_x3_amd64.s b/crc32_castagnoli_x3_amd64.s
+new file mode 100644
+index 0000000..63e93b6
+--- /dev/null
++++ b/crc32_castagnoli_x3_amd64.s
+@@ -0,0 +1,228 @@
++#include "textflag.h"
++
++// func castagnoliSSE42x3(crc uint32, p []byte, size int, tab *[2][4][256]uint32) uint32
++// len(p) is a nonzero multiple of 3*size; size is a power of two from 512
++// through 32768.
++TEXT ·castagnoliSSE42x3(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++	MOVQ size+32(FP), R15
++	MOVQ tab+40(FP), R10
++	NOTL AX
++
++castagnoliDispatch:
++	CMPQ R15, $32768
++	JE castagnoliStream32768
++	CMPQ R15, $16384
++	JE castagnoliStream16384
++	CMPQ R15, $8192
++	JE castagnoliStream8192
++	CMPQ R15, $4096
++	JE castagnoliStream4096
++	CMPQ R15, $2048
++	JE castagnoliStream2048
++	CMPQ R15, $1024
++	JE castagnoliStream1024
++
++	MOVQ $16, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop512:
++	CRC32Q 0(SI), AX
++	CRC32Q 512(SI), BX
++	CRC32Q 1024(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 520(SI), BX
++	CRC32Q 1032(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 528(SI), BX
++	CRC32Q 1040(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 536(SI), BX
++	CRC32Q 1048(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop512
++	JMP castagnoliCombine
++
++castagnoliStream1024:
++	MOVQ $32, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop1024:
++	CRC32Q 0(SI), AX
++	CRC32Q 1024(SI), BX
++	CRC32Q 2048(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 1032(SI), BX
++	CRC32Q 2056(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 1040(SI), BX
++	CRC32Q 2064(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 1048(SI), BX
++	CRC32Q 2072(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop1024
++	JMP castagnoliCombine
++
++castagnoliStream2048:
++	MOVQ $64, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop2048:
++	CRC32Q 0(SI), AX
++	CRC32Q 2048(SI), BX
++	CRC32Q 4096(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 2056(SI), BX
++	CRC32Q 4104(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 2064(SI), BX
++	CRC32Q 4112(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 2072(SI), BX
++	CRC32Q 4120(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop2048
++	JMP castagnoliCombine
++
++castagnoliStream4096:
++	MOVQ $128, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop4096:
++	CRC32Q 0(SI), AX
++	CRC32Q 4096(SI), BX
++	CRC32Q 8192(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 4104(SI), BX
++	CRC32Q 8200(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 4112(SI), BX
++	CRC32Q 8208(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 4120(SI), BX
++	CRC32Q 8216(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop4096
++	JMP castagnoliCombine
++
++castagnoliStream8192:
++	MOVQ $256, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop8192:
++	CRC32Q 0(SI), AX
++	CRC32Q 8192(SI), BX
++	CRC32Q 16384(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 8200(SI), BX
++	CRC32Q 16392(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 8208(SI), BX
++	CRC32Q 16400(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 8216(SI), BX
++	CRC32Q 16408(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop8192
++	JMP castagnoliCombine
++
++castagnoliStream16384:
++	MOVQ $512, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop16384:
++	CRC32Q 0(SI), AX
++	CRC32Q 16384(SI), BX
++	CRC32Q 32768(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 16392(SI), BX
++	CRC32Q 32776(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 16400(SI), BX
++	CRC32Q 32784(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 16408(SI), BX
++	CRC32Q 32792(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop16384
++	JMP castagnoliCombine
++
++castagnoliStream32768:
++	MOVQ $1024, R9
++	XORL BX, BX
++	XORL DX, DX
++castagnoliLoop32768:
++	CRC32Q 0(SI), AX
++	CRC32Q 32768(SI), BX
++	CRC32Q 65536(SI), DX
++	CRC32Q 8(SI), AX
++	CRC32Q 32776(SI), BX
++	CRC32Q 65544(SI), DX
++	CRC32Q 16(SI), AX
++	CRC32Q 32784(SI), BX
++	CRC32Q 65552(SI), DX
++	CRC32Q 24(SI), AX
++	CRC32Q 32792(SI), BX
++	CRC32Q 65560(SI), DX
++	ADDQ $32, SI
++	DECQ R9
++	JNZ castagnoliLoop32768
++
++castagnoliCombine:
++
++	// R11 = advance(AX, 2*size zero bytes).
++	XORL R11, R11
++	MOVL AX, R9
++	ANDL $255, R9
++	XORL 0(R10)(R9*4), R11
++	SHRL $8, AX
++	MOVL AX, R9
++	ANDL $255, R9
++	XORL 1024(R10)(R9*4), R11
++	SHRL $8, AX
++	MOVL AX, R9
++	ANDL $255, R9
++	XORL 2048(R10)(R9*4), R11
++	SHRL $8, AX
++	MOVL AX, R9
++	ANDL $255, R9
++	XORL 3072(R10)(R9*4), R11
++
++	// R13 = advance(BX, size zero bytes).
++	XORL R13, R13
++	MOVL BX, R9
++	ANDL $255, R9
++	XORL 4096(R10)(R9*4), R13
++	SHRL $8, BX
++	MOVL BX, R9
++	ANDL $255, R9
++	XORL 5120(R10)(R9*4), R13
++	SHRL $8, BX
++	MOVL BX, R9
++	ANDL $255, R9
++	XORL 6144(R10)(R9*4), R13
++	SHRL $8, BX
++	MOVL BX, R9
++	ANDL $255, R9
++	XORL 7168(R10)(R9*4), R13
++
++	XORL DX, R11
++	XORL R13, R11
++	MOVL R11, AX
++	LEAQ (SI)(R15*2), SI
++	LEAQ (R15)(R15*2), R14
++	SUBQ R14, CX
++	JNZ castagnoliDispatch
++
++	NOTL AX
++	MOVL AX, ret+48(FP)
++	RET

@@ -1,0 +1,863 @@
+diff --git a/src/UglyToad.PdfPig/Filters/LzwFilter.cs b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+index 0b57dae7..dc22609b 100644
+--- a/src/UglyToad.PdfPig/Filters/LzwFilter.cs
++++ b/src/UglyToad.PdfPig/Filters/LzwFilter.cs
+@@ -4,9 +4,15 @@ namespace UglyToad.PdfPig.Filters
+ {
+     using Core;
+     using System;
++    using System.Buffers;
++    using System.Buffers.Binary;
+     using System.Collections.Generic;
+-    using Lzw;
+     using System.IO;
++#if NET
++    using System.Runtime.CompilerServices;
++    using System.Runtime.InteropServices;
++    using System.Runtime.Intrinsics;
++#endif
+     using Tokens;
+     using Util;
+ 
+@@ -14,6 +20,18 @@ namespace UglyToad.PdfPig.Filters
+     /// The LZW (Lempel-Ziv-Welch) filter is a variable-length, adaptive compression method
+     /// that has been adopted as one of the standard compression methods in the Tag Image File Format (TIFF) standard. 
+     /// </summary>
++    /// <remarks>
++    /// <para>
++    /// Every string in the LZW table is an earlier string followed by one more byte, and the decoder
++    /// has written that earlier string followed by that byte to its output already. So the table
++    /// stores no bytes: an entry is the position and the length of the string in the decoded data,
++    /// and decoding a code is a copy from one part of the decoded data to its end.
++    /// </para>
++    /// <para>
++    /// The decoded data is kept in one rented buffer for this reason, and only its final length is
++    /// copied out for the caller.
++    /// </para>
++    /// </remarks>
+     public sealed class LzwFilter : IFilter
+     {
+         private const int DefaultColors = 1;
+@@ -22,11 +40,56 @@ namespace UglyToad.PdfPig.Filters
+ 
+         private const int ClearTable = 256;
+         private const int EodMarker = 257;
++        private const int FirstCode = 258;
++
++        private const int MinCodeBits = 9;
++        private const int MaxCodeBits = 12;
++        private const int MaxCodes = 1 << MaxCodeBits;
+ 
+         private const int NineBitBoundary = 511;
+-        private const int TenBitBoundary = 1023;
+-        private const int ElevenBitBoundary = 2047;
+-        
++
++        /// <summary>
++        /// The buffer starts with the 256 single byte strings, which lets the table describe them
++        /// in the same way as the strings found in the decoded data that follows.
++        /// </summary>
++        private const int LiteralsLength = 256;
++
++        /// <summary>
++        /// Strings are copied this many bytes at a time, without regard for where they end: the
++        /// bytes copied in excess are overwritten by the string of the next code.
++        /// </summary>
++        private const int ChunkLength = 16;
++
++        /// <summary>
++        /// The free space the buffer has whenever a code is decoded. No string is longer than the
++        /// number of codes, and the remainder allows for the excess of a chunked copy.
++        /// </summary>
++        private const int MinimumFree = MaxCodes + 2 * ChunkLength;
++
++        /// <summary>
++        /// When the table is full nothing more is added to it, but the decoder still records the
++        /// string of each code in the entry it would have gone to. These are the spare entries it
++        /// cycles through to do so, which no code can refer to.
++        /// </summary>
++        private const int SpareEntries = 256;
++
++        private const int TableLength = MaxCodes + SpareEntries + 1;
++
++        /// <summary>The length of the two entries which are not strings: clear table and end of data.</summary>
++        private const int MarkerLength = int.MaxValue;
++
++        /// <summary>
++        /// Where the decoded data starts out, as a multiple of the encoded length.
++        /// </summary>
++        private const int InitialCapacityFactor = 4; // A guess.
++
++        /// <summary>The largest array the runtime will hand out.</summary>
++        private const int MaximumCapacity = 0x7FFFFFC7;
++
++        private static readonly Entry[] InitialEntries = CreateInitialEntries();
++
++        private static readonly byte[] Literals = CreateLiterals();
++
+         /// <inheritdoc />
+         public bool IsSupported { get; } = true;
+ 
+@@ -48,107 +111,432 @@ namespace UglyToad.PdfPig.Filters
+ 
+         private static Memory<byte> Decode(ReadOnlySpan<byte> input, bool isEarlyChange, int predictor, int colors, int bitsPerComponent, int columns)
+         {
+-            using (var output = new MemoryStream((int)(input.Length * 1.5))) // A guess.
++            using (var output = new MemoryStream())
+             using (var result = PngPredictor.WrapPredictor(output, predictor, colors, bitsPerComponent, columns))
+             {
+-                var table = GetDefaultTable();
+-
+-                var codeBits = 9;
++                var table = ArrayPool<Entry>.Shared.Rent(TableLength);
++                var buffer = ArrayPool<byte>.Shared.Rent(
++                    (int)Math.Min(MaximumCapacity, LiteralsLength + MinimumFree + (long)input.Length * InitialCapacityFactor));
+ 
+-                var data = new BitStream(input);
++                try
++                {
++                    InitialEntries.AsSpan().CopyTo(table);
++                    Literals.AsSpan().CopyTo(buffer);
+ 
+-                var codeOffset = isEarlyChange ? 0 : 1;
++                    var length = DecodeCodes(input, isEarlyChange, table, ref buffer, out var error) - LiteralsLength;
+ 
+-                var previous = -1;
++                    if (ReferenceEquals(result, output))
++                    {
++                        // There is no predictor, so the decoded bytes are the result.
++                        if (error != null)
++                        {
++                            throw error;
++                        }
+ 
+-                while (true)
+-                {
+-                    var next = data.Get(codeBits);
++#if NET
++                        // Every byte is overwritten by the copy below, so the runtime does not
++                        // need to clear the array first.
++                        var decoded = GC.AllocateUninitializedArray<byte>(length);
++#else
++                        var decoded = new byte[length];
++#endif
++                        buffer.AsSpan(LiteralsLength, length).CopyTo(decoded);
+ 
+-                    if (next == EodMarker)
+-                    {
+-                        break;
++                        return decoded;
+                     }
+ 
+-                    if (next == ClearTable)
++                    // What was decoded ahead of an invalid code goes through the predictor as well,
++                    // which then has the same chance to object to it as when it is given each
++                    // string as soon as it is decoded.
++                    output.Capacity = length;
++                    result.Write(buffer, LiteralsLength, length);
++
++                    if (error != null)
+                     {
+-                        table = GetDefaultTable();
+-                        previous = -1;
+-                        codeBits = 9;
+-                        continue;
++                        throw error;
+                     }
+ 
+-                    if (table.TryGetValue(next, out var b))
+-                    {
+-                        result.Write(b,0, b.Length);
++                    result.Flush();
+ 
+-                        if (previous >= 0)
+-                        {
+-                            var lastSequence = table[previous];
++                    return output.AsMemory();
++                }
++                finally
++                {
++                    ArrayPool<Entry>.Shared.Return(table);
++                    ArrayPool<byte>.Shared.Return(buffer);
++                }
++            }
++        }
++
++        /// <summary>
++        /// Decodes the codes of <paramref name="input"/> into <paramref name="buffer"/>, following the literals
++        /// at its start, and returns the position in the buffer where the decoded data ends.
++        /// </summary>
++        /// <remarks>
++        /// Invalid data ends the decoding early and is reported through <paramref name="error"/>, since
++        /// what was decoded up to there is still of interest to the caller.
++        /// </remarks>
++        private static int DecodeCodes(ReadOnlySpan<byte> input, bool isEarlyChange, Entry[] table, ref byte[] buffer, out Exception error)
++        {
++            error = null;
++
++            var codeOffset = isEarlyChange ? 0 : 1;
++
++            var bitLength = input.Length * 8L;
++            var bitPosition = 0L;
++
++#if NET
++            // Up to here a code can be read as part of four whole bytes.
++            var wordBitLength = Math.Max(0, input.Length - (sizeof(uint) - 1)) * 8L;
++#endif
++
++            var position = LiteralsLength;
+ 
+-                            var newSequence = new byte[lastSequence.Length + 1];
++            var codeBits = MinCodeBits;
++            var widthLimit = NineBitBoundary + codeOffset;
+ 
+-                            Array.Copy(lastSequence, newSequence, lastSequence.Length);
++            // The number of entries in the table. The entry at this index is the one being built:
++            // it is the string of the previous code and is still to be followed by the first byte
++            // of the string of the next code. That byte is found right after the string of the
++            // previous code once the next code is decoded, so the entry is filled in ahead of it.
++            // The first code after the start or a clear has no previous code and adds no entry,
++            // which is accounted for by starting out one entry short.
++            var count = FirstCode - 1;
+ 
+-                            newSequence[lastSequence.Length] = b[0];
++            // A code above the entry being built, which stands for a string that does not exist.
++            var missing = -1;
+ 
+-                            table[table.Count] = newSequence;
++            var code = -1;
++
++            while (true)
++            {
++                if (buffer.Length - position < MinimumFree)
++                {
++                    Grow(ref buffer, position);
++                }
++
++                if (code < 0)
++                {
++                    if (count >= widthLimit)
++                    {
++                        if (codeBits < MaxCodeBits)
++                        {
++                            codeBits++;
++                            widthLimit = codeBits < MaxCodeBits ? (1 << codeBits) - 1 + codeOffset : MaxCodes + SpareEntries;
++                        }
++                        else
++                        {
++                            // The table is full, go through the spare entries once more.
++                            count = MaxCodes;
++                        }
++                    }
++
++#if NET
++                    if (missing < 0)
++                    {
++                        // The codes which can be decoded in one go: those up to the next change
++                        // in code width, that fit in the buffer if none stands for a string longer
++                        // than a chunk, and that can be read as part of four whole bytes.
++                        var batch = (int)Math.Min(
++                            Math.Min(widthLimit - count, (buffer.Length - position - ChunkLength) / ChunkLength),
++                            (wordBitLength - bitPosition + codeBits - 1) / codeBits);
++
++                        if (batch > 0)
++                        {
++                            code = DecodeBatch(input, buffer, table, ref bitPosition, ref position, ref count, count + batch, codeBits);
++                            continue;
+                         }
+                     }
+-                    else
++#endif
++
++                    if (bitPosition + codeBits > bitLength)
+                     {
+-                        var lastSequence = table[previous];
++                        error = new InvalidOperationException(
++                            $"Reached the end of the bit stream while trying to read {input.Length - (bitPosition >> 3)} bits.");
++                        break;
++                    }
+ 
+-                        var newSequence = new byte[lastSequence.Length + 1];
++                    code = ReadCode(input, bitPosition, codeBits);
++                    bitPosition += codeBits;
++                }
+ 
+-                        Array.Copy(lastSequence, newSequence, lastSequence.Length);
++                if (code == EodMarker)
++                {
++                    break;
++                }
+ 
+-                        newSequence[lastSequence.Length] = lastSequence[0];
++                if (code == ClearTable)
++                {
++                    codeBits = MinCodeBits;
++                    widthLimit = NineBitBoundary + codeOffset;
++                    count = FirstCode - 1;
++                    missing = -1;
++                    code = -1;
++                    continue;
++                }
+ 
+-                        result.Write(newSequence, 0, newSequence.Length);
+-                        
+-                        table[table.Count] = newSequence;
++                if (missing >= 0)
++                {
++                    // Nothing can be added to the table after a missing string, though the string
++                    // of this code is still output if it has one.
++                    if (code < count)
++                    {
++                        position += CopyString(buffer, table[code], position);
+                     }
+ 
+-                    previous = next;
++                    error = MissingString(missing);
++                    break;
++                }
+ 
+-                    if (table.Count >= ElevenBitBoundary + codeOffset)
++                var index = code;
++
++                if (code >= count)
++                {
++                    if (count < FirstCode)
+                     {
+-                        codeBits = 12;
++                        error = MissingString(-1);
++                        break;
+                     }
+-                    else if (table.Count >= TenBitBoundary + codeOffset)
++
++                    // The code can only be the entry being built, so the previous string followed
++                    // by the first byte of this string, which is therefore that of the previous
++                    // string too. A code past that entry is decoded as if it were that entry, but
++                    // since no entry is added for it nothing can be built on it by the next code.
++                    index = count;
++                    buffer[position] = buffer[table[count].Start];
++
++                    if (code > count)
+                     {
+-                        codeBits = 11;
++                        missing = code;
+                     }
+-                    else if (table.Count >= NineBitBoundary + codeOffset)
++                }
++
++                var length = CopyString(buffer, table[index], position);
++
++                count++;
++                table[count] = new Entry { Start = position, Length = length + 1 };
++
++                position += length;
++                code = -1;
++            }
++
++            return position;
++        }
++
++#if NET
++        /// <summary>
++        /// Decodes codes of the same width until the table has <paramref name="stopCount"/> entries. Returns -1 once
++        /// it does, or else the code which was read but is left for the caller to decode: a marker,
++        /// a code that is not in the table, or a long string the buffer may not have the space for.
++        /// </summary>
++        /// <remarks>
++        /// This is where nearly all codes are decoded, so it is kept out of line for the sake of a loop
++        /// that calls nothing and has all of its state in registers. Nothing is bounds checked here,
++        /// the caller guarantees for all <c>stopCount - count</c> codes that:
++        /// <list type="bullet">
++        /// <item>the four bytes containing each code are part of <paramref name="sourceSpan"/>.</item>
++        /// <item><paramref name="bufferSpan"/> has a chunk to spare after a chunk for each code.</item>
++        /// <item><paramref name="tableSpan"/> has an entry at <paramref name="stopCount"/>.</item>
++        /// </list>
++        /// </remarks>
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private static int DecodeBatch(
++            ReadOnlySpan<byte> sourceSpan,
++            Span<byte> bufferSpan,
++            Span<Entry> tableSpan,
++            ref long bitPositionRef,
++            ref int positionRef,
++            ref int countRef,
++            int stopCount,
++            int codeBits)
++        {
++            ref var source = ref MemoryMarshal.GetReference(sourceSpan);
++            ref var buffer = ref MemoryMarshal.GetReference(bufferSpan);
++            ref var table = ref MemoryMarshal.GetReference(tableSpan);
++
++            nint capacity = bufferSpan.Length;
++            var bitPosition = bitPositionRef;
++            nint position = positionRef;
++            nuint count = (uint)countRef;
++            nuint stop = (uint)stopCount;
++            var shift = 32 - codeBits;
++            var remaining = -1;
++
++            do
++            {
++                var window = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref source, (nint)(bitPosition >> 3)));
++
++                if (BitConverter.IsLittleEndian)
++                {
++                    window = BinaryPrimitives.ReverseEndianness(window);
++                }
++
++                nuint code = (window << (int)(bitPosition & 7)) >> shift;
++                bitPosition += codeBits;
++
++                if (code >= count)
++                {
++                    if (code > count)
++                    {
++                        remaining = (int)code;
++                        break;
++                    }
++
++                    // The entry being built, see the same case in DecodeCodes.
++                    Unsafe.Add(ref buffer, position) = Unsafe.Add(ref buffer, Unsafe.Add(ref table, code).Start);
++                }
++
++                nint start = Unsafe.Add(ref table, code).Start;
++                nint length = Unsafe.Add(ref table, code).Length;
++
++                // Most strings are no longer than a chunk, so that much is copied before looking
++                // at the length.
++                Unsafe.WriteUnaligned(
++                    ref Unsafe.Add(ref buffer, position),
++                    Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref buffer, start)));
++
++                if (length > ChunkLength)
++                {
++                    // The space for a long string is only there if it leaves the chunks for the
++                    // codes still to come. A marker never passes for its length.
++                    if (length > capacity - position - ChunkLength * (nint)(stop - count))
+                     {
+-                        codeBits = 10;
++                        remaining = (int)code;
++                        break;
+                     }
+-                    else
++
++                    // Each chunk ends up in the buffer before the next one is read, which makes
++                    // the copy correct for the entry being built: it ends with the first byte of
++                    // the copy, the only one of its bytes that is not ahead of all bytes written.
++                    ref var from = ref Unsafe.Add(ref buffer, start);
++                    ref var to = ref Unsafe.Add(ref buffer, position);
++                    nint offset = ChunkLength;
++
++                    do
+                     {
+-                        codeBits = 9;
++                        Unsafe.WriteUnaligned(
++                            ref Unsafe.Add(ref to, offset),
++                            Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref from, offset)));
++                        offset += ChunkLength;
+                     }
++                    while (offset < length);
+                 }
+ 
+-                result.Flush();
++                count++;
++                Unsafe.Add(ref table, count).Start = (int)position;
++                Unsafe.Add(ref table, count).Length = (int)length + 1;
+ 
+-                return output.AsMemory();
++                position += length;
+             }
++            while (count != stop);
++
++            bitPositionRef = bitPosition;
++            positionRef = (int)position;
++            countRef = (int)count;
++
++            return remaining;
+         }
++#endif
+ 
+-        private static Dictionary<int, byte[]> GetDefaultTable()
++        /// <summary>
++        /// Reads a code the caller has checked to be within the data.
++        /// </summary>
++        private static int ReadCode(ReadOnlySpan<byte> input, long bitPosition, int codeBits)
+         {
+-            var table = new Dictionary<int, byte[]>();
++            var index = (int)(bitPosition >> 3);
++
++            uint window;
+ 
+-            for (var i = 0; i < 256; i++)
++            if (input.Length - index >= sizeof(uint))
++            {
++                window = BinaryPrimitives.ReadUInt32BigEndian(input.Slice(index));
++            }
++            else
+             {
+-                table[i] = [(byte)i];
++                window = 0;
++
++                for (var i = index; i < input.Length; i++)
++                {
++                    window |= (uint)input[i] << (24 - 8 * (i - index));
++                }
+             }
+ 
+-            table[ClearTable] = null;
+-            table[EodMarker] = null;
++            return (int)((window << (int)(bitPosition & 7)) >> (32 - codeBits));
++        }
++
++        /// <summary>
++        /// Copies the string of an entry to the end of the decoded data and returns its length.
++        /// </summary>
++        private static int CopyString(byte[] buffer, Entry entry, int position)
++        {
++            // The string of the entry being built ends with the byte at position, which the copy
++            // preserves: it behaves as if the string were read in full before it is written.
++            buffer.AsSpan(entry.Start, entry.Length).CopyTo(buffer.AsSpan(position));
++
++            return entry.Length;
++        }
++
++        private static void Grow(ref byte[] buffer, int position)
++        {
++            var length = (int)Math.Min(MaximumCapacity, buffer.Length * 2L);
++
++            if (length - position < MinimumFree)
++            {
++                throw new IOException("LZW compressed stream decodes to more than can be held in one array.");
++            }
++
++            var grown = ArrayPool<byte>.Shared.Rent(length);
++
++            buffer.AsSpan(0, position).CopyTo(grown);
++            ArrayPool<byte>.Shared.Return(buffer);
++
++            buffer = grown;
++        }
++
++        /// <summary>
++        /// The error for a string that is to be extended with a byte but is not in the table, as it is
++        /// reported by a dictionary which has the codes for its keys.
++        /// </summary>
++        private static KeyNotFoundException MissingString(int code)
++        {
++            return new KeyNotFoundException($"The given key '{code}' was not present in the dictionary.");
++        }
++
++        private static Entry[] CreateInitialEntries()
++        {
++            var entries = new Entry[FirstCode];
++
++            for (var i = 0; i < LiteralsLength; i++)
++            {
++                entries[i] = new Entry { Start = i, Length = 1 };
++            }
++
++            entries[ClearTable] = new Entry { Length = MarkerLength };
++            entries[EodMarker] = new Entry { Length = MarkerLength };
++
++            return entries;
++        }
++
++        private static byte[] CreateLiterals()
++        {
++            var literals = new byte[LiteralsLength];
++
++            for (var i = 0; i < literals.Length; i++)
++            {
++                literals[i] = (byte)i;
++            }
++
++            return literals;
++        }
++
++        /// <summary>
++        /// A string in the table, as the part of the buffer it was decoded to.
++        /// </summary>
++        private struct Entry
++        {
++            public int Start;
+ 
+-            return table;
++            public int Length;
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/src/UglyToad.PdfPig/Filters/PngPredictor.cs b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+index 52af2832..b1972d12 100644
+--- a/src/UglyToad.PdfPig/Filters/PngPredictor.cs
++++ b/src/UglyToad.PdfPig/Filters/PngPredictor.cs
+@@ -2,6 +2,12 @@
+ {
+     using System;
+     using System.IO;
++#if NET8_0_OR_GREATER
++    using System.Buffers.Binary;
++    using System.Runtime.CompilerServices;
++    using System.Runtime.InteropServices;
++    using System.Runtime.Intrinsics;
++#endif
+ 
+     // https://github.com/apache/pdfbox/blob/a53a70db16ea3133994120bcf1e216b9e760c05b/pdfbox/src/main/java/org/apache/pdfbox/filter/Predictor.java#L30
+ 
+@@ -38,12 +44,7 @@
+                     if (bitsPerComponent == 8)
+                     {
+                         // for 8 bits per component it is the same algorithm as PRED SUB of PNG format
+-                        for (int p = bytesPerPixel; p < rowLength; p++)
+-                        {
+-                            int sub = actline[p] & 0xff;
+-                            int left = actline[p - bytesPerPixel] & 0xff;
+-                            actline[p] = (byte)(sub + left);
+-                        }
++                        DecodeSub(actline, bytesPerPixel);
+                     }
+                     else if (bitsPerComponent == 16)
+                     {
+@@ -123,17 +124,12 @@
+ 
+                 case 11:
+                     // PRED SUB
+-                    for (int p = bytesPerPixel; p < rowLength; p++)
+-                    {
+-                        int sub = actline[p];
+-                        int left = actline[p - bytesPerPixel];
+-                        actline[p] = (byte)(sub + left);
+-                    }
++                    DecodeSub(actline, bytesPerPixel);
+                     break;
+ 
+                 case 12:
+                     // PRED UP
+-                    for (int p = 0; p < rowLength; p++)
++                    for (int p = DecodeUpByVector(actline, lastline); p < rowLength; p++)
+                     {
+                         int up = actline[p] & 0xff;
+                         int prior = lastline[p] & 0xff;
+@@ -143,7 +139,7 @@
+ 
+                 case 13:
+                     // PRED AVG
+-                    for (int p = 0; p < rowLength; p++)
++                    for (int p = DecodeAverageByPixel(actline, lastline, bytesPerPixel); p < rowLength; p++)
+                     {
+                         int avg = actline[p] & 0xff;
+                         int left = p - bytesPerPixel >= 0 ? actline[p - bytesPerPixel] & 0xff : 0;
+@@ -154,7 +150,7 @@
+ 
+                 case 14:
+                     // PRED PAETH
+-                    for (int p = 0; p < rowLength; p++)
++                    for (int p = DecodePaethByPixel(actline, lastline, bytesPerPixel); p < rowLength; p++)
+                     {
+                         int paeth = actline[p] & 0xff;
+                         int a = p - bytesPerPixel >= 0 ? actline[p - bytesPerPixel] & 0xff : 0;
+@@ -185,6 +181,205 @@
+             }
+         }
+ 
++        /// <summary>
++        /// Adds to each byte the decoded byte one pixel to its left, as for PRED SUB.
++        /// </summary>
++        private static void DecodeSub(byte[] actline, int bytesPerPixel)
++        {
++            int rowLength = actline.Length;
++
++            if (bytesPerPixel <= 0 || bytesPerPixel >= rowLength)
++            {
++                // A single pixel is left as it is. Without a pixel size there is no pixel
++                // to the left either, the bytes are then added up as the parameters ask for.
++                for (int p = bytesPerPixel; p < rowLength; p++)
++                {
++                    int sub = actline[p];
++                    int left = actline[p - bytesPerPixel];
++                    actline[p] = (byte)(sub + left);
++                }
++
++                return;
++            }
++
++            // A byte of a pixel only depends on the same byte of the pixels to its left. Going through
++            // the row once for each of these bytes keeps the sum in a register, rather than have each
++            // addition wait for the byte that was only just written to be read back.
++            int lastPixel = rowLength - bytesPerPixel;
++
++            for (int first = 0; first < bytesPerPixel; first++)
++            {
++                int left = actline[first];
++
++                for (int p = first; p < lastPixel;)
++                {
++                    p += bytesPerPixel;
++                    left += actline[p];
++                    actline[p] = (byte)left;
++                }
++            }
++        }
++
++        /// <summary>
++        /// Decodes the start of a PRED UP row a vector at a time, where vectors are available.
++        /// Returns the number of bytes decoded, the rest of the row is left to the caller.
++        /// </summary>
++        private static int DecodeUpByVector(byte[] actline, byte[] lastline)
++        {
++            int p = 0;
++#if NET8_0_OR_GREATER
++            if (Vector128.IsHardwareAccelerated && lastline.Length >= actline.Length)
++            {
++                for (; p <= actline.Length - Vector128<byte>.Count; p += Vector128<byte>.Count)
++                {
++                    (Vector128.Create(actline, p) + Vector128.Create(lastline, p)).CopyTo(actline, p);
++                }
++            }
++#endif
++            return p;
++        }
++
++        /// <summary>
++        /// Decodes the start of a PRED AVG row a pixel at a time, where vectors are available to hold a pixel.
++        /// Returns the number of bytes decoded, the rest of the row is left to the caller.
++        /// </summary>
++        private static int DecodeAverageByPixel(byte[] actline, byte[] lastline, int bytesPerPixel)
++        {
++            int p = 0;
++#if NET8_0_OR_GREATER
++            if (CanDecodeByPixel(actline, lastline, bytesPerPixel))
++            {
++                ref byte current = ref MemoryMarshal.GetArrayDataReference(actline);
++                ref byte prior = ref MemoryMarshal.GetArrayDataReference(lastline);
++
++                // The decoded pixel to the left, there is none for the first pixel.
++                var left = Vector128<short>.Zero;
++
++                for (; p <= actline.Length - PixelLength; p += bytesPerPixel)
++                {
++                    var up = LoadPixel(ref Unsafe.Add(ref prior, p));
++                    var average = Vector128.ShiftRightLogical(left + up, 1);
++
++                    // Added as bytes for the sum to wrap around.
++                    left = (LoadPixel(ref Unsafe.Add(ref current, p)).AsByte() + average.AsByte()).AsInt16();
++
++                    StorePixel(ref Unsafe.Add(ref current, p), left, bytesPerPixel);
++                }
++            }
++#endif
++            return p;
++        }
++
++        /// <summary>
++        /// Decodes the start of a PRED PAETH row a pixel at a time, where vectors are available to hold a pixel.
++        /// Returns the number of bytes decoded, the rest of the row is left to the caller.
++        /// </summary>
++        private static int DecodePaethByPixel(byte[] actline, byte[] lastline, int bytesPerPixel)
++        {
++            int p = 0;
++#if NET8_0_OR_GREATER
++            if (CanDecodeByPixel(actline, lastline, bytesPerPixel))
++            {
++                ref byte current = ref MemoryMarshal.GetArrayDataReference(actline);
++                ref byte prior = ref MemoryMarshal.GetArrayDataReference(lastline);
++
++                // The decoded pixel to the left and the pixel above that one, there are none for the first pixel.
++                var a = Vector128<short>.Zero;
++                var c = Vector128<short>.Zero;
++
++                for (; p <= actline.Length - PixelLength; p += bytesPerPixel)
++                {
++                    var b = LoadPixel(ref Unsafe.Add(ref prior, p));
++
++                    // The distances of a + b - c to a, b and c.
++                    var absa = b - c;
++                    var absb = a - c;
++                    var absc = Vector128.Abs(absa + absb);
++                    absa = Vector128.Abs(absa);
++                    absb = Vector128.Abs(absb);
++
++                    // The nearest of the three is added, in the order a, b, c where they are equally near:
++                    // b is only chosen over a, and c only over both, for being strictly nearer. The sums
++                    // are of bytes for them to wrap around.
++                    var paeth = LoadPixel(ref Unsafe.Add(ref current, p)).AsByte();
++                    var nearest = Vector128.ConditionalSelect(
++                        Vector128.LessThan(absb, absa).AsByte(),
++                        paeth + b.AsByte(),
++                        paeth + a.AsByte());
++                    a = Vector128.ConditionalSelect(
++                        Vector128.LessThan(absc, Vector128.Min(absa, absb)).AsByte(),
++                        paeth + c.AsByte(),
++                        nearest).AsInt16();
++
++                    StorePixel(ref Unsafe.Add(ref current, p), a, bytesPerPixel);
++                    c = b;
++                }
++            }
++#endif
++            return p;
++        }
++
++#if NET8_0_OR_GREATER
++        /// <summary>
++        /// The bytes read for a pixel, of which only those that are part of the pixel are used.
++        /// </summary>
++        private const int PixelLength = sizeof(ulong);
++
++        /// <summary>
++        /// Whether a row can be decoded a pixel at a time, with all bytes of the pixel in one vector.
++        /// This goes up to the last pixel that still has <see cref="PixelLength"/> bytes of the row
++        /// from its start, for both the current and the previous row.
++        /// </summary>
++        private static bool CanDecodeByPixel(byte[] actline, byte[] lastline, int bytesPerPixel)
++        {
++            return Vector128.IsHardwareAccelerated
++                   && bytesPerPixel > 0
++                   && bytesPerPixel <= PixelLength
++                   && actline.Length >= PixelLength
++                   && lastline.Length >= actline.Length;
++        }
++
++        /// <summary>
++        /// Reads the pixel starting at <paramref name="source"/>, widened to leave room for the sums and
++        /// differences of its bytes. The caller checks that <see cref="PixelLength"/> bytes can be read.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static Vector128<short> LoadPixel(ref byte source)
++        {
++            ulong bytes = BinaryPrimitives.ReadUInt64LittleEndian(MemoryMarshal.CreateReadOnlySpan(ref source, PixelLength));
++
++            return Vector128.WidenLower(Vector128.CreateScalarUnsafe(bytes).AsByte()).AsInt16();
++        }
++
++        /// <summary>
++        /// Writes the low byte of the first <paramref name="bytesPerPixel"/> values of a pixel to <paramref name="target"/>,
++        /// and nothing beyond these as the bytes that follow are still to be decoded.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static void StorePixel(ref byte target, Vector128<short> pixel, int bytesPerPixel)
++        {
++            ulong bytes = Vector128.Narrow(pixel.AsUInt16(), pixel.AsUInt16()).AsUInt64().ToScalar();
++
++            // Two writes of a fixed size which overlap where the pixel is shorter than both together.
++            if (bytesPerPixel >= sizeof(uint))
++            {
++                int rest = bytesPerPixel - sizeof(uint);
++                BinaryPrimitives.WriteUInt32LittleEndian(MemoryMarshal.CreateSpan(ref target, sizeof(uint)), (uint)bytes);
++                BinaryPrimitives.WriteUInt32LittleEndian(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref target, rest), sizeof(uint)), (uint)(bytes >> (8 * rest)));
++            }
++            else if (bytesPerPixel >= sizeof(ushort))
++            {
++                int rest = bytesPerPixel - sizeof(ushort);
++                BinaryPrimitives.WriteUInt16LittleEndian(MemoryMarshal.CreateSpan(ref target, sizeof(ushort)), (ushort)bytes);
++                BinaryPrimitives.WriteUInt16LittleEndian(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref target, rest), sizeof(ushort)), (ushort)(bytes >> (8 * rest)));
++            }
++            else
++            {
++                target = (byte)bytes;
++            }
++        }
++#endif
++
+         public static int CalculateRowLength(int colors, int bitsPerComponent, int columns)
+         {
+             int bitsPerPixel = colors * bitsPerComponent;

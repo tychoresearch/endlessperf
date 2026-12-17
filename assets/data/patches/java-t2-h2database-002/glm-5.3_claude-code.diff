@@ -1,0 +1,669 @@
+diff --git a/h2/src/main/org/h2/engine/Constants.java b/h2/src/main/org/h2/engine/Constants.java
+index ca9a00f..2119c90 100644
+--- a/h2/src/main/org/h2/engine/Constants.java
++++ b/h2/src/main/org/h2/engine/Constants.java
+@@ -473,6 +473,14 @@ public class Constants {
+      */
+     public static final int VIEW_INDEX_CACHE_SIZE = 64;
+ 
++    /**
++     * The maximum number of rows in a spooled result of a query expression
++     * (a view, derived table, or non-recursive CTE). When the result of a query
++     * expression is larger, its index does not spool the result once per
++     * statement and falls back to execution of the query on each lookup.
++     */
++    public static final int QUERY_EXPRESSION_MAX_SPOOLED_ROWS = 1_000_000;
++
+     /**
+      * The maximum number of entries in query statistics.
+      */
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..0a7df2a 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -1,26 +1,39 @@
+ /*
+  * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
+  * and the EPL 1.0 (https://h2database.com/html/license.html).
+- * Initial Developer: H2 Group
++ * Initial Developer: H2 Group.
+  */
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
+ 
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
++import org.h2.engine.DbObject;
++import org.h2.message.DbException;
+ import org.h2.engine.SessionLocal;
++import org.h2.expression.ExpressionVisitor;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.result.ResultInterface;
++import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+ import org.h2.table.IndexColumn;
++import org.h2.table.Table;
+ import org.h2.table.QueryExpressionTable;
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
+ import org.h2.value.Value;
++import org.h2.value.ValueBigint;
++import org.h2.value.ValueNull;
++import org.h2.value.ValueRow;
+ 
+ /**
+  * A regular query expression index.
+@@ -34,6 +47,71 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * The number of leading index columns with an equality condition.
++     */
++    private final int equalityColumns;
++
++    /**
++     * Whether the query without pushed conditions is deterministic and does
++     * not reference columns of outer queries, so its result depends only on
++     * its parameters and the data in the database. Deterministic here also
++     * excludes non-deterministic functions such as RANDOM() and sequences:
++     * such a query may return different results on each execution, and each
++     * lookup must re-execute it to preserve that behavior. Evaluated lazily
++     * because parameters are not set during construction of this index.
++     */
++    private int reusable = -1;
++
++    /**
++     * The spooled result of the query, or {@code null} if the query is not
++     * spooled.
++     */
++    private Spool spool;
++
++    /**
++     * The maximum data modification id of the query on the last spooling.
++     */
++    private long spoolMaxDataModificationId;
++
++    /**
++     * The modification id of the database on the last spooling. If it did not
++     * change and the current transaction did not modify a table of the query,
++     * no table was modified and the spool is still valid, so the more
++     * expensive per-table check can be skipped.
++     */
++    private long spoolDatabaseModificationId;
++
++    /**
++     * Values of the parameters on the last spooling.
++     */
++    private Value[] spoolParameters;
++
++    /**
++     * The tables that the spooled query reads from.
++     */
++    private Table[] spoolTables;
++
++    /**
++     * Whether the next lookup is the first one after the spool was created.
++     * The first lookup is executed directly, without the spool, so that plan
++     * statistics of the query (such as the scan count) are collected the same
++     * way as for a query without a spool.
++     */
++    private boolean spoolFirstLookup;
++
++    /**
++     * The query without conditions pushed into it, used to spool its complete
++     * result once. May be the same object as {@link #query}.
++     */
++    private final Query spoolQuery;
++
++    /**
++     * The index of the first parameter of the pushed conditions, computed
++     * once because it does not change after construction.
++     */
++    private final int parameterOffset;
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -53,12 +131,37 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         super(table, querySQL, originalParameters);
+         indexMasks = masks;
+         Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
++        boolean conditionsAdded = false;
+         if (masks != null && q.allowGlobalConditions()) {
++            // Keep a separate instance of the query without the pushed
++            // conditions to spool its complete result. The conditions are
++            // added to another instance, because addConditions modifies the
++            // query in place.
++            spoolQuery = session.prepareQueryExpression(querySQL, table.getQueryScope());
++            spoolQuery.preparePlan();
+             q = addConditions(table, querySQL, originalParameters, session, masks, q);
++            conditionsAdded = true;
++        } else {
++            spoolQuery = q;
+         }
+         q.preparePlan();
+         query = q;
++        parameterOffset = table.getParameterOffset(originalParameters);
+         evaluatedAt = table.getTopQuery() == null ? System.nanoTime() : 0L;
++        equalityColumns = conditionsAdded ? countEqualityColumns(masks) : 0;
++    }
++
++    private static int countEqualityColumns(int[] masks) {
++        if (masks == null) {
++            return 0;
++        }
++        int count = 0;
++        for (int i = 0; i < masks.length; i++) {
++            if ((masks[i] & IndexCondition.EQUALITY) != 0) {
++                count++;
++            }
++        }
++        return count;
+     }
+ 
+     private Query addConditions(QueryExpressionTable table, String querySQL, ArrayList<Parameter> originalParameters,
+@@ -170,6 +273,10 @@ public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow la
+     }
+ 
+     private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
++        Cursor cursor = findSpooled(session, first, last);
++        if (cursor != null) {
++            return cursor;
++        }
+         ArrayList<Parameter> paramList = query.getParameters();
+         if (originalParameters != null) {
+             for (Parameter orig : originalParameters) {
+@@ -190,7 +297,7 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         } else {
+             len = 0;
+         }
+-        int idx = table.getParameterOffset(originalParameters);
++        int idx = parameterOffset;
+         for (int i = 0; i < len; i++) {
+             int mask = indexMasks[i];
+             if ((mask & IndexCondition.EQUALITY) != 0) {
+@@ -209,6 +316,357 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         return new QueryExpressionCursor(this, query.query(0), first, last);
+     }
+ 
++    private void propagateParameters(SessionLocal session, ArrayList<Parameter> paramList) {
++        if (originalParameters != null) {
++            for (Parameter orig : originalParameters) {
++                if (orig != null) {
++                    setParameter(paramList, orig.getIndex(), orig.getValue(session));
++                }
++            }
++        }
++    }
++
++    /**
++     * Attempts to serve the lookup from a spooled result of the query. The
++     * spool is materialized on the first lookup, so a join does not re-execute
++     * the whole query for every row of the outer table. The spool is reused
++     * only when the parameters of the query expression have the same values
++     * and the data modification id of the database did not change, otherwise
++     * it is re-created.
++     *
++     * @param session the session
++     * @param first the lower bound, or {@code null}
++     * @param last the upper bound, or {@code null}
++     * @return a cursor, or {@code null} to fall back to a fresh execution
++     */
++    private Cursor findSpooled(SessionLocal session, SearchRow first, SearchRow last) {
++        if (reusable < 0) {
++            reusable = spoolQuery.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)
++                    && spoolQuery.isEverything(ExpressionVisitor.INDEPENDENT_VISITOR) ? 1 : 0;
++        }
++        if (reusable == 0) {
++            return null;
++        }
++        Spool spool = this.spool;
++        if (spool != null && !canReuseSpool(session)) {
++            this.spool = null;
++            spool = null;
++        }
++        if (spool == null) {
++            // Propagate the parameters of the statement to the spool query.
++            // Parameters of the pushed conditions are not set, so the spool
++            // contains the complete result of the query expression.
++            if (spoolQuery != query) {
++                propagateParameters(session, spoolQuery.getParameters());
++            }
++            spool = spoolResult(session);
++            if (spool == null) {
++                return null;
++            }
++            this.spool = spool;
++            spoolMaxDataModificationId = spoolQuery.getMaxDataModificationId();
++            spoolDatabaseModificationId = session.getDatabase().getModificationDataId();
++            spoolParameters = getOriginalParameterValues(session);
++            HashSet<DbObject> dependencies = new HashSet<>();
++            spoolQuery.collectDependencies(dependencies);
++            ArrayList<Table> tables = new ArrayList<>(dependencies.size());
++            for (DbObject dependency : dependencies) {
++                if (dependency instanceof Table) {
++                    tables.add((Table) dependency);
++                }
++            }
++            spoolTables = tables.toArray(new Table[0]);
++            spoolFirstLookup = true;
++        }
++        if (spoolFirstLookup) {
++            // Execute the first lookup directly to collect plan statistics
++            // (scan count) of the query the same way as without a spool.
++            spoolFirstLookup = false;
++            return null;
++        }
++        if (first != null && last != null && equalityColumns > 0) {
++            ValueRow key = equalityKey(first, last, session);
++            if (key != null) {
++                List<Row> rows = spool.lookup(key);
++                return rows == null || rows.isEmpty()
++                        ? new SpooledRowsCursor(this, List.of(), null, null)
++                        : new SpooledRowsCursor(this, rows, null, null);
++            }
++        }
++        return new SpooledRowsCursor(this, spool.rows, first, last);
++    }
++
++    /**
++     * Determines whether the spooled result can be reused: the parameters of
++     * the query expression must have the same values, the data modification
++     * id of the query must not change, and the current transaction must not
++     * have modified a table that the query reads after the spool was created.
++     * Uncommitted changes of the current session are visible to it, but are
++     * reflected in the data modification id of a table only at commit time.
++     */
++    private boolean canReuseSpool(SessionLocal session) {
++        if (session.getDatabase().getModificationDataId() != spoolDatabaseModificationId) {
++            // Some statement in the database modified data since the spool was
++            // created. Check whether it affected one of the tables of the
++            // query; iterate over the tables directly to avoid walking the
++            // whole query expression tree.
++            for (Table table : spoolTables) {
++                if (table.getMaxDataModificationId() > spoolMaxDataModificationId) {
++                    return false;
++                }
++            }
++            if (session.getSnapshotDataModificationId() > spoolMaxDataModificationId) {
++                return false;
++            }
++        }
++        for (Table table : spoolTables) {
++            if (session.isUpdatedInCurrentTransaction(table)) {
++                return false;
++            }
++        }
++        return sameParameterValues(session);
++    }
++
++    private boolean sameParameterValues(SessionLocal session) {
++        Value[] spooled = spoolParameters;
++        if (spooled == null) {
++            return false;
++        }
++        int len = spooled.length;
++        if (len == 0) {
++            return true;
++        }
++        for (int i = 0; i < len; i++) {
++            Value a = spooled[i];
++            Value b;
++            if (originalParameters != null && i < originalParameters.size()) {
++                Parameter p = originalParameters.get(i);
++                b = p != null ? p.getValue(session) : null;
++            } else {
++                b = null;
++            }
++            if (a != b && (a == null || b == null || a != ValueNull.INSTANCE && !a.equals(b))) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private Value[] getOriginalParameterValues(SessionLocal session) {
++        if (originalParameters == null) {
++            return Value.EMPTY_VALUES;
++        }
++        Value[] values = new Value[originalParameters.size()];
++        for (int i = 0; i < values.length; i++) {
++            Parameter p = originalParameters.get(i);
++            values[i] = p != null ? p.getValue(session) : null;
++        }
++        return values;
++    }
++
++    /**
++     * Returns the key of an equality lookup, or {@code null} if bounds do not
++     * specify an equality condition on all equality columns or if values are
++     * not safe for hash lookups.
++     */
++    private ValueRow equalityKey(SearchRow first, SearchRow last, SessionLocal session) {
++        Value[] key = new Value[equalityColumns];
++        for (int i = 0; i < equalityColumns; i++) {
++            int columnId = columnIds[i];
++            if (columnId < 0 || columnId >= first.getColumnCount()) {
++                return null;
++            }
++            Value v = first.getValue(columnId);
++            if (v == null || v == ValueNull.INSTANCE) {
++                // NULL never matches anything
++                return null;
++            }
++            Value v2 = last.getValue(columnId);
++            if (v2 != v && (v2 == null || v2 == ValueNull.INSTANCE || session.compare(v, v2) != 0)) {
++                return null;
++            }
++            v = probeKey(v, columnId, session);
++            if (v == null) {
++                return null;
++            }
++            key[i] = v;
++        }
++        return ValueRow.get(key);
++    }
++
++    /**
++     * Returns a canonical value for a hash key, or {@code null} when the value
++     * cannot be used in a hash key. Integer values of different types are
++     * normalized to BIGINT, so they hash and compare identically. Strings are
++     * used only with the binary (OFF) compare mode; other collations may
++     * consider different strings equal. Other types are safe only when equal
++     * values are equal in the Java sense, which is not true for all types (for
++     * example, DECIMAL values with different scale).
++     */
++    private static Value canonical(Value v, SessionLocal session) {
++        int type = v.getValueType();
++        switch (type) {
++        case Value.TINYINT:
++        case Value.SMALLINT:
++        case Value.INTEGER:
++            return ValueBigint.get(v.getInt());
++        case Value.BIGINT:
++            return v;
++        case Value.BOOLEAN:
++        case Value.DATE:
++        case Value.TIME:
++        case Value.TIME_TZ:
++        case Value.TIMESTAMP:
++        case Value.TIMESTAMP_TZ:
++        case Value.VARBINARY:
++        case Value.UUID:
++        case Value.ENUM:
++            return v;
++        case Value.VARCHAR:
++        case Value.CHAR:
++            return session.getDatabase().getCompareMode().isBinary() ? v : null;
++        default:
++            return null;
++        }
++    }
++
++    /**
++     * Converts a probe value of an equality lookup to the type of the indexed
++     * column, mirroring the conversion of the pushed equality condition, so
++     * the hash lookup finds rows even when the probe value has a different
++     * but compatible type (for example, a VARCHAR probe for a BIGINT column).
++     * Returns {@code null} when the value cannot be converted or used in a
++     * hash key.
++     */
++    private Value probeKey(Value v, int columnId, SessionLocal session) {
++        int columnType = table.getColumn(columnId).getType().getValueType();
++        int valueType = v.getValueType();
++        if (valueType != columnType) {
++            try {
++                v = v.convertTo(columnType, session);
++            } catch (DbException e) {
++                return null;
++            }
++        }
++        return canonical(v, session);
++    }
++
++    /**
++     * Materializes the complete result of the query without pushed conditions.
++     *
++     * @param session the session
++     * @return the spool, or {@code null} if the result is too large to spool
++     */
++    private Spool spoolResult(SessionLocal session) {
++        ResultInterface result = spoolQuery.query(0);
++        if (result == null) {
++            return null;
++        }
++        List<Row> rows = new ArrayList<>();
++        Row template = table.getTemplateRow();
++        int columnCount = template.getColumnCount();
++        try {
++            while (result.next()) {
++                if (rows.size() >= Constants.QUERY_EXPRESSION_MAX_SPOOLED_ROWS) {
++                    return null;
++                }
++                Value[] values = result.currentRow();
++                Row row = table.getTemplateRow();
++                for (int i = 0; i < columnCount; i++) {
++                    row.setValue(i, i < values.length ? values[i] : ValueNull.INSTANCE);
++                }
++                rows.add(row);
++            }
++        } finally {
++            result.close();
++        }
++        return new Spool(rows, buildLookup(rows, session));
++    }
++
++    /**
++     * Builds the hash lookup from the equality key to the list of rows, or
++     * returns {@code null} when the values of the equality columns cannot be
++     * used as hash keys (for example, DECIMAL values with different scales
++     * that are equal in SQL but not in Java).
++     */
++    private Map<ValueRow, List<Row>> buildLookup(List<Row> rows, SessionLocal session) {
++        if (equalityColumns == 0) {
++            return null;
++        }
++        Map<ValueRow, List<Row>> lookup = new HashMap<>(rows.size() * 2);
++        for (int i = 0; i < rows.size(); i++) {
++            Row row = rows.get(i);
++            ValueRow key = rowKey(row, session);
++            if (key == null) {
++                if (rowIsNullKey(row)) {
++                    // Rows with NULL keys never match an equality lookup,
++                    // they are simply not added to the lookup.
++                    continue;
++                }
++                // A value cannot be used in a hash key; do not create the
++                // lookup at all, because a hash lookup could miss rows.
++                return null;
++            }
++            List<Row> list = lookup.get(key);
++            if (list == null) {
++                list = new ArrayList<>(1);
++                list.add(row);
++                lookup.put(key, list);
++            } else {
++                list.add(row);
++            }
++        }
++        return lookup;
++    }
++
++    private boolean rowIsNullKey(Row row) {
++        for (int i = 0; i < equalityColumns; i++) {
++            Value v = row.getValue(columnIds[i]);
++            if (v == null || v == ValueNull.INSTANCE) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private ValueRow rowKey(Row row, SessionLocal session) {
++        Value[] key = new Value[equalityColumns];
++        for (int i = 0; i < equalityColumns; i++) {
++            int columnId = columnIds[i];
++            Value v = row.getValue(columnId);
++            if (v == null || v == ValueNull.INSTANCE) {
++                // Rows with NULL keys never match an equality lookup
++                return null;
++            }
++            v = probeKey(v, columnId, session);
++            if (v == null) {
++                return null;
++            }
++            key[i] = v;
++        }
++        return ValueRow.get(key);
++    }
++
++    /**
++     * The spooled result of the query with an optional hash lookup.
++     */
++    private static final class Spool {
++
++        final List<Row> rows;
++
++        final Map<ValueRow, List<Row>> lookup;
++
++        Spool(List<Row> rows, Map<ValueRow, List<Row>> lookup) {
++            this.rows = rows;
++            this.lookup = lookup;
++        }
++
++        List<Row> lookup(ValueRow key) {
++            return lookup != null ? lookup.get(key) : null;
++        }
++
++    }
++
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+         if (x >= paramList.size()) {
+             // the parameter may be optimized away as in
+diff --git a/h2/src/main/org/h2/index/SpooledRowsCursor.java b/h2/src/main/org/h2/index/SpooledRowsCursor.java
+new file mode 100644
+index 0000000..327451f
+--- /dev/null
++++ b/h2/src/main/org/h2/index/SpooledRowsCursor.java
+@@ -0,0 +1,89 @@
++/*
++ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
++ * and the EPL 1.0 (https://h2database.com/html/license.html).
++ * Initial Developer: H2 Group.
++ */
++package org.h2.index;
++
++import java.util.List;
++
++import org.h2.result.Row;
++import org.h2.result.SearchRow;
++import org.h2.value.Value;
++import org.h2.value.ValueNull;
++
++/**
++ * A cursor over pre-materialized rows of a query expression index (a derived
++ * table, view, or a non-recursive CTE), used when the result of the query
++ * expression is spooled once per statement execution and all lookups are
++ * served from that spool. Bound checking is identical to
++ * {@link QueryExpressionCursor}.
++ */
++public final class SpooledRowsCursor implements Cursor {
++
++    private final Index index;
++
++    private final List<Row> rows;
++
++    private final SearchRow first, last;
++
++    private int position;
++
++    private Row current;
++
++    /**
++     * Creates a new cursor.
++     *
++     * @param index the query expression index
++     * @param rows the spooled rows in the order produced by the query
++     * @param first the lower bound, or {@code null}
++     * @param last the upper bound, or {@code null}
++     */
++    public SpooledRowsCursor(Index index, List<Row> rows, SearchRow first, SearchRow last) {
++        this.index = index;
++        this.rows = rows;
++        this.first = first;
++        this.last = last;
++    }
++
++    @Override
++    public Row get() {
++        return current;
++    }
++
++    @Override
++    public SearchRow getSearchRow() {
++        return current;
++    }
++
++    @Override
++    public boolean next() {
++        int size = rows.size();
++        while (position < size) {
++            Row row = rows.get(position++);
++            int comp;
++            if (first != null) {
++                comp = index.compareRows(row, first);
++                if (comp < 0) {
++                    continue;
++                }
++            }
++            if (last != null) {
++                comp = index.compareRows(row, last);
++                if (comp > 0) {
++                    continue;
++                }
++            }
++            current = row;
++            return true;
++        }
++        current = null;
++        return false;
++    }
++
++    @Override
++    public boolean previous() {
++        throw new UnsupportedOperationException();
++    }
++
++}
+diff --git a/h2/src/main/org/h2/value/CompareMode.java b/h2/src/main/org/h2/value/CompareMode.java
+index 03d97d5..3b136a8 100644
+--- a/h2/src/main/org/h2/value/CompareMode.java
++++ b/h2/src/main/org/h2/value/CompareMode.java
+@@ -245,6 +245,17 @@ public String getName() {
+         return name == null ? OFF : name;
+     }
+ 
++    /**
++     * Returns whether strings are compared in binary (case-sensitive,
++     * code-point) order, so equality of strings coincides with equality of
++     * their Java representations.
++     *
++     * @return {@code true} if strings are compared in binary order
++     */
++    public boolean isBinary() {
++        return name == null || OFF.equals(name);
++    }
++
+     public int getStrength() {
+         return strength;
+     }

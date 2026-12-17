@@ -1,0 +1,494 @@
+diff --git a/crc32.go b/crc32.go
+index c3ac7b8..f92ef3e 100644
+--- a/crc32.go
++++ b/crc32.go
+@@ -182,7 +182,14 @@ func (d *digest) Sum(in []byte) []byte {
+ 
+ // Checksum returns the CRC-32 checksum of data
+ // using the polynomial represented by the Table.
+-func Checksum(data []byte, tab *Table) uint32 { return Update(0, tab, data) }
++func Checksum(data []byte, tab *Table) uint32 {
++	// Castagnoli skips Update. The Go 1.7 ABI passes args on the stack, so
++	// that extra call is visible on a few-hundred-byte input.
++	if tab == castagnoliTable {
++		return updateCastagnoli(0, data)
++	}
++	return Update(0, tab, data)
++}
+ 
+ // ChecksumIEEE returns the CRC-32 checksum of data
+ // using the IEEE polynomial.
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..f9d6b4d 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -18,6 +18,16 @@ func haveCLMUL() bool
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
++// castagnoliSSE42Large is the same function for long inputs: three CRC32
++// chains in parallel, recombined with PCLMULQDQ. Defined in crc_amd64.s.
++//go:noescape
++func castagnoliSSE42Large(crc uint32, p []byte) uint32
++
++// mulPoly returns (a*b) mod P in the normal (non-reflected) polynomial
++// representation, P = x^32 + 0x1edc6f41 (Castagnoli).
++//go:noescape
++func mulPoly(a, b uint32) uint32
++
+ // ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+ // instruction as well as SSE 4.1.
+ //go:noescape
+@@ -25,12 +35,48 @@ func ieeeCLMUL(crc uint32, p []byte) uint32
+ 
+ var sse42 = haveSSE42()
+ var useFastIEEE = haveCLMUL() && haveSSE41()
++var useTriple = haveSSE42() && haveCLMUL()
+ 
+-func updateCastagnoli(crc uint32, p []byte) uint32 {
++// x8tab[i][b] = x^(8 * b * 256^i) mod P, normal form (b = 0..255).
++// Appending n zero bytes is multiplication by x^(8*n), assembled from the
++// base-256 digits of n so a combine costs one multiply per nonzero byte.
++var x8tab [8][256]uint32
++
++func init() {
++	if !useTriple {
++		return
++	}
++	base := uint32(1) << 8 // x^8
++	for i := 0; i < len(x8tab); i++ {
++		x8tab[i][0] = 1
++		x := base
++		for b := 1; b < 256; b++ {
++			x8tab[i][b] = x
++			x = mulPoly(x, base)
++		}
++		// base = x^(8 * 256^(i+1)) = base^256.
++		for s := 0; s < 8; s++ {
++			base = mulPoly(base, base)
++		}
++	}
++}
++
++// castagnoliTripleCutoff is the input length at which three parallel CRC32
++// chains overtake one latency-bound chain, including the cost of recombining.
++// The same constant is the compare in updateCastagnoli in crc32_amd64.s.
++// Measured on aligned and misaligned buffers; below this the single chain wins.
++const castagnoliTripleCutoff = 384
++
++// updateCastagnoli is the amd64 entry in crc32_amd64.s. It tail-jumps to the
++// SSE4.2 routines so Checksum and Update do not pay a second Go call.
++//go:noescape
++func updateCastagnoli(crc uint32, p []byte) uint32
++
++// updateCastagnoliSlow handles CPUs without SSE4.2+CLMUL.
++func updateCastagnoliSlow(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+ 		return castagnoliSSE42(crc, p)
+ 	}
+-	// Use slicing-by-8 on larger inputs.
+ 	if len(p) >= sliceBy8Cutoff {
+ 		return updateSlicingBy8(crc, castagnoliTable8, p)
+ 	}
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..b6d387b 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -268,3 +268,397 @@ finish:
+ 	MOVL        AX, ret+32(FP)
+ 
+ 	RET
++
++// func mulPoly(a, b uint32) uint32
++// (a*b) mod (x^32 + 0x1edc6f41), bit i = coefficient of x^i.
++// Barrett reduction: mu = floor(x^64 / P) = 0x11f91caf6, P = 0x11edc6f41.
++TEXT ·mulPoly(SB),NOSPLIT,$0
++	MOVL a+0(FP), AX
++	MOVL b+4(FP), BX
++
++	MOVQ AX, X0
++	MOVQ BX, X1
++	PCLMULQDQ $0, X1, X0    // prod = a*b
++	MOVQ X0, R11            // save prod
++
++	PSRLQ $32, X0           // q1 = prod >> 32
++	MOVQ $0x11f91caf6, AX   // mu
++	MOVQ AX, X1
++	PCLMULQDQ $0, X1, X0    // q1 * mu
++
++	PSRLQ $32, X0           // q3
++	MOVQ $0x11edc6f41, AX   // P
++	MOVQ AX, X1
++	PCLMULQDQ $0, X1, X0    // q3 * P
++
++	MOVQ X0, AX
++	XORQ R11, AX
++	MOVL AX, ret+8(FP)
++	RET
++
++// Bit-reverse a 32-bit register. TMP is a scratch register.
++#define BITREV(REG, TMP) \
++	MOVL REG, TMP \
++	ANDL $0x55555555, REG \
++	SHLL $1, REG \
++	SHRL $1, TMP \
++	ANDL $0x55555555, TMP \
++	ORL  TMP, REG \
++	MOVL REG, TMP \
++	ANDL $0x33333333, REG \
++	SHLL $2, REG \
++	SHRL $2, TMP \
++	ANDL $0x33333333, TMP \
++	ORL  TMP, REG \
++	MOVL REG, TMP \
++	ANDL $0x0f0f0f0f, REG \
++	SHLL $4, REG \
++	SHRL $4, TMP \
++	ANDL $0x0f0f0f0f, TMP \
++	ORL  TMP, REG \
++	MOVL REG, TMP \
++	ANDL $0x00ff00ff, REG \
++	SHLL $8, REG \
++	SHRL $8, TMP \
++	ANDL $0x00ff00ff, TMP \
++	ORL  TMP, REG \
++	ROLL $16, REG
++
++// AX = (AX * BX) mod P, P = x^32 + 0x1edc6f41. Clobbers DX, X0, X1, R10.
++// R10 is free at the only call site (the factor-build loop); R11 is not.
++#define MULAB() \
++	MOVQ AX, X0 \
++	MOVQ BX, X1 \
++	PCLMULQDQ $0, X1, X0 \
++	MOVQ X0, R10 \
++	PSRLQ $32, X0 \
++	MOVQ $0x11f91caf6, DX \
++	MOVQ DX, X1 \
++	PCLMULQDQ $0, X1, X0 \
++	PSRLQ $32, X0 \
++	MOVQ $0x11edc6f41, DX \
++	MOVQ DX, X1 \
++	PCLMULQDQ $0, X1, X0 \
++	MOVQ X0, AX \
++	XORQ R10, AX \
++	MOVL AX, AX
++
++// AX = (AX * R13) mod P. X5 = mu = floor(x^64/P), X6 = P, both preserved.
++// Clobbers DX, X0, X1, X2.
++#define MULF() \
++	MOVQ AX, X0 \
++	MOVQ R13, X1 \
++	PCLMULQDQ $0, X1, X0 \
++	MOVQ X0, X2 \
++	PSRLQ $32, X0 \
++	PCLMULQDQ $0, X5, X0 \
++	PSRLQ $32, X0 \
++	PCLMULQDQ $0, X6, X0 \
++	PXOR X2, X0 \
++	MOVQ X0, AX \
++	MOVL AX, AX
++
++// func castagnoliSSE42Large(crc uint32, p []byte) uint32
++// CRC-32C for long inputs. The CRC32 instruction has latency 3 and throughput 1,
++// so one chain moves 8 bytes every 3 cycles. Three independent chains over
++// contiguous thirds of the buffer saturate the unit at 8 bytes/cycle. The lanes
++// are recombined by multiplying by x^(8*lane) mod the Castagnoli polynomial.
++TEXT ·castagnoliSSE42Large(SB),NOSPLIT,$0
++	MOVL crc+0(FP), AX
++	MOVQ p+8(FP), SI
++	MOVQ p_len+16(FP), CX
++
++	NOTL AX
++
++	// Short inputs are handled by castagnoliSSE42. This path is still correct
++	// for them, so the cutoff can move without changing results.
++	CMPQ CX, $8
++	JAE  Lbig
++	MOVQ SI, R12
++	MOVQ CX, DI
++	JMP  Ltail
++
++Lbig:
++	// Align to 8 bytes with one CRC32B, CRC32W and CRC32L, same as the
++	// scalar path. A byte loop here costs more than the whole combine on
++	// a few-hundred-byte input.
++	MOVQ SI, BX
++	ANDQ $7, BX
++	JZ   Laligned
++
++	SUBQ $1, BX
++	XORQ $7, BX
++
++	BTQ $0, BX
++	JNC Lalign2
++	CRC32B (SI), AX
++	DECQ CX
++	INCQ SI
++
++Lalign2:
++	BTQ $1, BX
++	JNC Lalign4
++	// CRC32W (SI), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	SUBQ $2, CX
++	ADDQ $2, SI
++
++Lalign4:
++	BTQ $2, BX
++	JNC Laligned
++	// CRC32L (SI), AX
++	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
++	SUBQ $4, CX
++	ADDQ $4, SI
++
++Laligned:
++	CMPQ CX, $24
++	JAE  Lsplit
++	MOVQ SI, R12
++	MOVQ CX, DI
++	JMP  Ltail
++
++Lsplit:
++	// Raw CRC of the prefix, kept live across the setup below.
++	MOVL AX, R14
++
++	// R11 = qword count, CX = trailing bytes (0..7).
++	MOVQ CX, R11
++	SHRQ $3, R11
++	ANDQ $7, CX
++
++	// k = qwords / 3.  floor(n/3) = floor(n * 0xAAAAAAAAAAAAAAAB / 2^65).
++	MOVQ R11, AX
++	MOVQ $0xAAAAAAAAAAAAAAAB, BX
++	MULQ BX
++	SHRQ $1, DX
++
++	// Remainder qwords (0, 1 or 2) join the byte tail.
++	MOVQ DX, BX
++	SHLQ $1, BX
++	ADDQ DX, BX
++	SUBQ BX, R11
++	SHLQ $3, R11
++	ADDQ R11, CX
++	MOVQ CX, DI
++
++	// Lane length in bytes. k >= 1 because at least 3 qwords remain.
++	MOVQ DX, R15
++	SHLQ $3, R15
++
++	// Tail starts at byte 3*lane.
++	MOVQ SI, R12
++	ADDQ R15, R12
++	ADDQ R15, R12
++	ADDQ R15, R12
++
++	// f = x^(8*lane) mod P, normal form, in R13.
++	// x8tab[i][b] = x^(8 * b * 256^i) mod P.
++	LEAQ ·x8tab(SB), R8
++	CMPQ R15, $256
++	JAE  Lfac
++	MOVQ R15, CX
++	MOVL (R8)(CX*4), R13
++	JMP  LfacDone
++
++Lfac:
++	XORQ R9, R9
++	XORL R13, R13
++	MOVQ R15, R11
++LfacLoop:
++	TESTQ R11, R11
++	JZ    LfacDone
++	MOVQ  R11, CX
++	ANDQ  $0xff, CX
++	SHRQ  $8, R11
++	TESTQ CX, CX
++	JZ    LfacNext
++	LEAQ  (R8)(R9*1), R10
++	MOVL  (R10)(CX*4), BX
++	TESTL R13, R13
++	JZ    LfacSet
++	MOVL  R13, AX
++	MULAB()
++	MOVL  AX, R13
++	JMP   LfacNext
++LfacSet:
++	MOVL BX, R13
++LfacNext:
++	ADDQ $1024, R9
++	JMP  LfacLoop
++
++LfacDone:
++	// Barrett constants, live across the CRC loop (it does not touch XMM).
++	MOVQ $0x11f91caf6, R10
++	MOVQ R10, X5
++	MOVQ $0x11edc6f41, R10
++	MOVQ R10, X6
++
++	// f2 = f*f so the two lane folds are independent multiplies
++	// (crc0*f2 and crc1*f) instead of two dependent multiplies by f.
++	// Issued here so it overlaps the CRC loop.
++	MOVL R13, AX
++	MULF()
++	MOVL AX, R11
++
++	MOVQ SI, R8
++	ADDQ R15, R8
++	MOVQ R8, R9
++	ADDQ R15, R9
++
++	MOVL R14, AX
++	XORL BX, BX
++	XORL DX, DX
++
++	// Unroll 8 qwords per lane. CX = k % 8, R10 = k / 8.
++	MOVQ R15, CX
++	SHRQ $3, CX
++	MOVQ CX, R10
++	SHRQ $3, R10
++	ANDQ $7, CX
++	TESTQ R10, R10
++	JZ   Lqtail
++
++Lloop:
++	CRC32Q 0(SI), AX
++	CRC32Q 0(R8), BX
++	CRC32Q 0(R9), DX
++
++	CRC32Q 8(SI), AX
++	CRC32Q 8(R8), BX
++	CRC32Q 8(R9), DX
++
++	CRC32Q 16(SI), AX
++	CRC32Q 16(R8), BX
++	CRC32Q 16(R9), DX
++
++	CRC32Q 24(SI), AX
++	CRC32Q 24(R8), BX
++	CRC32Q 24(R9), DX
++
++	CRC32Q 32(SI), AX
++	CRC32Q 32(R8), BX
++	CRC32Q 32(R9), DX
++
++	CRC32Q 40(SI), AX
++	CRC32Q 40(R8), BX
++	CRC32Q 40(R9), DX
++
++	CRC32Q 48(SI), AX
++	CRC32Q 48(R8), BX
++	CRC32Q 48(R9), DX
++
++	CRC32Q 56(SI), AX
++	CRC32Q 56(R8), BX
++	CRC32Q 56(R9), DX
++
++	ADDQ $64, SI
++	ADDQ $64, R8
++	ADDQ $64, R9
++	DECQ R10
++	JNZ  Lloop
++
++Lqtail:
++	TESTQ CX, CX
++	JZ    Lcombine
++
++LqtailLoop:
++	CRC32Q (SI), AX
++	CRC32Q (R8), BX
++	CRC32Q (R9), DX
++	ADDQ   $8, SI
++	ADDQ   $8, R8
++	ADDQ   $8, R9
++	DECQ   CX
++	JNZ    LqtailLoop
++
++Lcombine:
++	// crc_out = T^lane(T^lane(crc0) xor crc1) xor crc2, with T^n the
++	// "append n zero bytes" map. Done in the normal basis: bit-reverse,
++	// multiply by f twice, bit-reverse back. The three input reversals
++	// are independent.
++	BITREV(AX, CX)
++	BITREV(BX, R8)
++	BITREV(DX, R9)
++	MOVL DX, R14
++
++	// bitrev(crc_out) = (a*f2) xor (b*f) xor c. a/b in AX/BX, c in R14.
++	// R11 = f2, R13 = f, X5 = mu, X6 = P. The two products overlap.
++	MOVQ AX, X0
++	MOVQ R11, X1
++	PCLMULQDQ $0, X1, X0
++	MOVQ BX, X1
++	MOVQ R13, X2
++	PCLMULQDQ $0, X2, X1
++	MOVQ X0, X3
++	MOVQ X1, X4
++
++	PSRLQ $32, X0
++	PSRLQ $32, X1
++	PCLMULQDQ $0, X5, X0
++	PCLMULQDQ $0, X5, X1
++
++	PSRLQ $32, X0
++	PSRLQ $32, X1
++	PCLMULQDQ $0, X6, X0
++	PCLMULQDQ $0, X6, X1
++
++	PXOR X3, X0
++	PXOR X4, X1
++	MOVQ X0, AX
++	MOVQ X1, BX
++	XORL BX, AX
++	XORL R14, AX
++	MOVL AX, AX
++	BITREV(AX, CX)
++
++Ltail:
++	CMPQ DI, $8
++	JB   Lless8
++Lt8:
++	CRC32Q (R12), AX
++	ADDQ   $8, R12
++	SUBQ   $8, DI
++	CMPQ   DI, $8
++	JAE    Lt8
++
++Lless8:
++	BTQ $2, DI
++	JNC Lless4
++	// CRC32L (R12), AX
++	BYTE $0xf2; BYTE $0x41; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x04; BYTE $0x24
++	ADDQ $4, R12
++
++Lless4:
++	BTQ $1, DI
++	JNC Lless2
++	// CRC32W (R12), AX
++	BYTE $0x66; BYTE $0xf2; BYTE $0x41; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x04; BYTE $0x24
++	ADDQ $2, R12
++
++Lless2:
++	BTQ $0, DI
++	JNC Ldone
++	CRC32B (R12), AX
++
++Ldone:
++	NOTL AX
++	MOVL AX, ret+32(FP)
++	RET
++
++// func updateCastagnoli(crc uint32, p []byte) uint32
++// One entry for Checksum and Update. With SSE4.2+CLMUL this tail-jumps
++// into the scalar or 3-way routine (same stack layout), so there is no
++// second Go call and no argument copy. 384 matches castagnoliTripleCutoff.
++TEXT ·updateCastagnoli(SB),$0-36
++	MOVBQZX ·useTriple(SB), R10
++	TESTQ   R10, R10
++	JZ      Lslow
++	MOVQ    p_len+16(FP), CX
++	CMPQ    CX, $384
++	JB      Lscalar
++	JMP     ·castagnoliSSE42Large(SB)
++Lscalar:
++	JMP     ·castagnoliSSE42(SB)
++Lslow:
++	JMP ·updateCastagnoliSlow(SB)

@@ -1,0 +1,205 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..2209b5c 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -366,7 +366,7 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  * @return `true` if a new line separator was found or max bytes appended. `false` if no new line separator and no bytes read.
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+-@OptIn(InternalAPI::class, InternalIoApi::class)
++@OptIn(InternalAPI::class, InternalIoApi::class, UnsafeIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return false
+@@ -375,58 +375,155 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+     while (!isClosedForRead) {
+         awaitContent()
+ 
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++        val search = readBuffer.buffer.searchForLineDelimiter()
++        if (search != NO_DELIMITER) {
++            val idx = search ushr 1
++            val isCr = (search and 1L) == 1L
+ 
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
+-            if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
++            out.append(readBuffer.readString(idx))
++            if (isCr) {
++                readBuffer.discard(1)
++
++                // Check if LF follows CR after awaiting
++                if (readBuffer.exhausted()) awaitContent()
++                if (readBuffer.buffer[0] == LF_BYTE) {
++                    readBuffer.discard(1)
++                }
+             } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
+-                consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++                readBuffer.discard(1)
++            }
+ 
+-                if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
++            return true
++        }
++
++        // No new line separator
++        if (max == Int.MAX_VALUE) {
++            val size = readBuffer.remaining
++            val incomplete = readBuffer.buffer.incompleteUtf8SequenceSize(size)
++            val count = size - incomplete
++            if (count > 0L) {
++                out.append(readBuffer.readString(count))
++            }
++
++            if (incomplete > 0) {
++                // The buffer ends inside a multi-byte sequence: wait for the missing continuation
++                // bytes instead of decoding a fragment into replacement characters. When the source
++                // is exhausted, the fragment is decoded as-is, exactly as a plain read would do.
++                if (!awaitContent(incomplete + 1)) {
++                    out.append(readBuffer.readString())
++                }
+             }
+ 
+             continue
+-        }
++        } else {
++            val count = minOf(max - consumed, readBuffer.remaining.toInt())
++            consumed += count
++            out.append(readBuffer.readString(count.toLong()))
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
++            if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
+         }
++    }
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++    return true
++}
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
+-            }
++// Byte values of the supported line delimiters: CR, LF.
++private const val CR_BYTE: Byte = '\r'.code.toByte()
++private const val LF_BYTE: Byte = '\n'.code.toByte()
+ 
+-            return true
++/**
++ * Returns the number of trailing bytes (up to 3) forming an incomplete UTF-8 sequence: the buffer
++ * ends inside a multi-byte character and its continuation bytes have not arrived yet. Returns 0
++ * when the tail is either a complete sequence or malformed input (decoding it is left to the reader).
++ */
++private fun Buffer.incompleteUtf8SequenceSize(size: Long): Int {
++    if (size == 0L) return 0
++    val last = get(size - 1)
++    if (last >= 0) return 0             // ends with ASCII: complete
++    if (last > -65) return 1            // ends with a lead byte: the sequence just started
++
++    // Ends with a continuation byte: locate its lead byte, at most three bytes further back.
++    val lowestLeadIndex = maxOf(0L, size - 4)
++    var leadIndex = size - 2
++    while (leadIndex >= lowestLeadIndex) {
++        val b = get(leadIndex)
++        if (b >= 0) return 0            // ASCII before a continuation: stray continuation, decode as-is
++        if (b < -64) {                  // another continuation byte
++            leadIndex--
++            continue
++        }
++        val expected = when {
++            b < -32 -> 2                // 110xxxxx
++            b < -16 -> 3                // 1110xxxx
++            else -> 4                   // 11110xxx
+         }
++        val available = (size - leadIndex).toInt()
++        return if (available < expected) available else 0
++    }
++    return 0
++}
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
++// Result of [Buffer.searchForLineDelimiter] when the buffer holds no line delimiter.
++private const val NO_DELIMITER: Long = -1L
++
++// Number of bytes scanned per window when the delimiter is beyond the head segment.
++private const val SEARCH_WINDOW: Long = 8192
++
++/**
++ * Finds the first line delimiter (CR or LF) in the buffer without consuming any bytes.
++ *
++ * The head segment is scanned directly (it usually holds a whole line, so the scan stops after the
++ * line's own bytes); only when the delimiter lies beyond it are the remaining bytes searched in
++ * windows, for LF and CR alike, so that the search never costs more than a small multiple of the
++ * line's length however rare the delimiter kind is.
++ *
++ * @return `NO_DELIMITER` when the buffer holds no delimiter, otherwise the delimiter index
++ *   (counted from the head of the buffer) shifted left by one bit and flagged with the low bit
++ *   set when the delimiter is a CR.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.searchForLineDelimiter(): Long {
++    val size = this.size
++    if (size == 0L) return NO_DELIMITER
++
++    // The head segment usually holds the whole line: scan it in one pass for either delimiter.
++    var headSize = 0L
++    var delimiter = NO_DELIMITER
++    UnsafeBufferOperations.readFromHead(this) { array, start, endExclusive ->
++        headSize = (endExclusive - start).toLong()
++        var i = start
++        while (i < endExclusive) {
++            val b = array[i]
++            if (b == CR_BYTE || b == LF_BYTE) {
++                delimiter = ((i - start).toLong() shl 1) or (if (b == CR_BYTE) 1L else 0L)
++                break
++            }
++            i++
++        }
++        0 // the scan never consumes
++    }
++    if (delimiter != NO_DELIMITER) return delimiter
++
++    // The delimiter is beyond the head segment: search the rest window by window. In every window
++    // both delimiters are looked for, so as soon as one window holds a delimiter the earlier of the
++    // two is the buffer's first. A CR found before an LF wins; an LF bounds the CR scan.
++    var windowStart = headSize
++    while (windowStart < size) {
++        val windowEnd = minOf(size, windowStart + SEARCH_WINDOW)
++        val lf = indexOf(LF_BYTE, startIndex = windowStart, endIndex = windowEnd)
++        val cr = if (lf == -1L) {
++            indexOf(CR_BYTE, startIndex = windowStart, endIndex = windowEnd)
++        } else {
++            indexOf(CR_BYTE, startIndex = windowStart, endIndex = lf)
+         }
++
++        if (cr != -1L) return (cr shl 1) or 1L
++        if (lf != -1L) return lf shl 1
++
++        windowStart = windowEnd
+     }
+ 
+-    return true
++    return NO_DELIMITER
+ }
+ 
+ @OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)

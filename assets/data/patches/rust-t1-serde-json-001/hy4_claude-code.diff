@@ -1,0 +1,167 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..9abe57e 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -436,15 +436,21 @@ impl<'a> SliceRead<'a> {
+     ) -> Result<Reference<'a, 's, T>>
+     where
+         T: ?Sized + 's,
+-        F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
+     {
+         // Index of the first byte not yet copied into the scratch space.
+         let mut start = self.index;
++        // Whether any byte with the high bit set was seen in the raw input
++        // bytes of this string. If not, the borrowed slice is pure ASCII and
++        // therefore valid UTF-8, so the caller can skip validation.
++        let mut non_ascii = false;
+ 
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            // Fast-forward over the plain (non-escaped) run of the string,
++            // scanning a machine word at a time instead of byte by byte.
++            let (skipped, seen_non_ascii) = scan_string(&self.slice[self.index..]);
++            non_ascii |= seen_non_ascii;
++            self.index += skipped;
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -455,11 +461,14 @@ impl<'a> SliceRead<'a> {
+                         // copying.
+                         let borrowed = &self.slice[start..self.index];
+                         self.index += 1;
+-                        return result(self, borrowed).map(Reference::Borrowed);
++                        return result(self, borrowed, !non_ascii).map(Reference::Borrowed);
+                     } else {
++                        // The scratch space also contains bytes produced by
++                        // decoding escape sequences, which are not covered by
++                        // `non_ascii`, so UTF-8 must still be checked here.
+                         scratch.extend_from_slice(&self.slice[start..self.index]);
+                         self.index += 1;
+-                        return result(self, scratch).map(Reference::Copied);
++                        return result(self, scratch, false).map(Reference::Copied);
+                     }
+                 }
+                 b'\\' => {
+@@ -526,21 +535,26 @@ impl<'a> Read<'a> for SliceRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.parse_str_bytes(scratch, true, as_str)
++        self.parse_str_bytes(scratch, true, |read, bytes, ascii| {
++            if ascii {
++                // The whole string is ASCII, which is guaranteed valid UTF-8.
++                Ok(unsafe { str::from_utf8_unchecked(bytes) })
++            } else {
++                as_str(read, bytes)
++            }
++        })
+     }
+ 
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+     ) -> Result<Reference<'a, 's, [u8]>> {
+-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
++        self.parse_str_bytes(scratch, false, |_, bytes, _| Ok(bytes))
+     }
+ 
+     fn ignore_str(&mut self) -> Result<()> {
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            self.index += scan_string(&self.slice[self.index..]).0;
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -653,7 +667,7 @@ impl<'a> Read<'a> for StrRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
++        self.delegate.parse_str_bytes(scratch, true, |_, bytes, _| {
+             // The deserialization input came in as &str with a UTF-8 guarantee,
+             // and the \u-escapes are checked along the way, so don't need to
+             // check here.
+@@ -807,6 +821,78 @@ static ESCAPE: [bool; 256] = {
+     ]
+ };
+ 
++// Bytes that terminate the "plain" run of a JSON string are exactly the ones
++// marked in ESCAPE above: control characters (0x00..=0x1F), the quote (0x22)
++// and the backslash (0x5C). Instead of testing every byte against the ESCAPE
++// table one at a time, scan a whole machine word (8 bytes) at a time using
++// SWAR (SIMD Within A Register), which is portable to every target and needs
++// no intrinsics.
++//
++// Each detector below sets the high bit (0x80) of a byte whose corresponding
++// input byte is "special". Borrows in the byte-wise subtractions may also set
++// high bits in *later* bytes, but never in an earlier one, so the position of
++// the lowest set bit is always the first special byte. (We only ever look at
++// the lowest set bit.)
++const LO: u64 = 0x0101_0101_0101_0101;
++const HI: u64 = 0x8080_8080_8080_8080;
++
++// Sets the high bit of each byte of `v` that is zero.
++#[inline]
++fn has_zero_byte(v: u64) -> u64 {
++    v.wrapping_sub(LO) & !v & HI
++}
++
++// Sets the high bit of each byte of `v` that is less than `n` (with `n` having
++// the threshold replicated in every byte). Bytes with their high bit set are
++// never flagged, which is what we want for UTF-8 continuation/lead bytes.
++#[inline]
++fn has_less_than(v: u64, n: u64) -> u64 {
++    v.wrapping_sub(n) & !v & HI
++}
++
++// A bitmask with 0x80 set in the bytes that are '"', '\\', or a control char.
++#[inline]
++fn special_byte_mask(w: u64) -> u64 {
++    has_zero_byte(w ^ (0x22 * LO)) // '"'
++        | has_zero_byte(w ^ (0x5C * LO)) // '\\'
++        | has_less_than(w, 0x20 * LO) // control characters
++}
++
++// Scans the plain (non-escaped) run of a JSON string starting at `s`. Returns
++// the number of leading non-special bytes (the offset of the first control
++// character, quote or backslash, or `s.len()`) together with a flag telling
++// whether any byte with its high bit set was encountered. The latter lets the
++// caller skip UTF-8 validation entirely for strings that are pure ASCII: every
++// byte below 0x80 is valid UTF-8 on its own. High-bit bytes past the first
++// special byte may also be folded into the flag, but that only makes it more
++// conservative, which is always safe (it can trigger validation, never skip a
++// validation that was needed).
++#[inline]
++fn scan_string(s: &[u8]) -> (usize, bool) {
++    let mut i = 0;
++    let len = s.len();
++    let mut non_ascii = 0u64;
++    while i + 8 <= len {
++        // Interpret the 8 bytes little-endian so that the byte at the lowest
++        // memory address lands in the least significant bits. `from_le` keeps
++        // this correct on big-endian targets too.
++        let w = u64::from_le(unsafe { (s.as_ptr().add(i) as *const u64).read_unaligned() });
++        non_ascii |= w & HI;
++        let mask = special_byte_mask(w);
++        if mask != 0 {
++            // The lowest set bit is 8*k + 7 for the special byte at offset k.
++            return (i + (mask.trailing_zeros() as usize >> 3), non_ascii != 0);
++        }
++        i += 8;
++    }
++    // Fewer than 8 bytes remain; check them one at a time.
++    while i < len && !ESCAPE[s[i] as usize] {
++        non_ascii |= (s[i] as u64) & 0x80;
++        i += 1;
++    }
++    (i, non_ascii != 0)
++}
++
+ fn next_or_eof<'de, R>(read: &mut R) -> Result<u8>
+ where
+     R: ?Sized + Read<'de>,

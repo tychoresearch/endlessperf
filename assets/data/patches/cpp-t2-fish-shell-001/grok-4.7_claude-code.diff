@@ -1,0 +1,2424 @@
+diff --git a/src/builtins/complete.cpp b/src/builtins/complete.cpp
+index 026fab3..530ed92 100644
+--- a/src/builtins/complete.cpp
++++ b/src/builtins/complete.cpp
+@@ -26,6 +26,12 @@
+ #include "../wgetopt.h"
+ #include "../wutil.h"  // IWYU pragma: keep
+ 
++// True when escape_string(s, ESCAPE_NO_QUOTED | optional ESCAPE_NO_TILDE) would leave s unchanged.
++// Callers that need a different result fall back to escape_string().
++static bool script_escape_is_identity(const wchar_t *s, size_t n, bool no_tilde) {
++    return completion_escape_is_identity(s, n, no_tilde);
++}
++
+ // builtin_complete_* are a set of rather silly looping functions that make sure that all the proper
+ // combinations of complete_add or complete_remove get called. This is needed since complete allows
+ // you to specify multiple switches on a single commandline, like 'complete -s a -s b -s c', but the
+@@ -391,10 +397,131 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+             if (!have_do_complete_param)
+                 parser.libdata().builtin_complete_current_commandline = true;
+ 
++            // A slab left by an earlier completion must not be printed for this one.
++            completion_sorted_text_clear();
+             completion_list_t comp = complete(
+                 do_complete_param, completion_request_options_t::normal(), parser.context());
+ 
+-            for (const auto &next : comp) {
++            // `complete -C` prints each completion applied to the current token, then strips the
++            // trailing space that completion_apply_to_command_line() adds. By default it then
++            // unescapes that text (unless --escape). For an unquoted token with no backslashes the
++            // cursor is at the end, so a completion that needs no escapes survives escape-then-
++            // unescape unchanged: the line is token + completion. Re-tokenizing the token for every
++            // completion dominates large directory listings.
++            bool plain_token = token != nullptr;
++            if (plain_token) {
++                for (const wchar_t *p = token; *p != L'\0'; p++) {
++                    if (*p == L'\'' || *p == L'"' || *p == L'\\') {
++                        plain_token = false;
++                        break;
++                    }
++                }
++            }
++            const wcstring plain_token_str = plain_token ? wcstring(token) : wcstring();
++
++            // Build the whole listing, then write it once. Per-completion appends become a write()
++            // (and a wcrtomb per character) each, which dominates large directory listings.
++            // When every completion is appended raw (no escapes, no descriptions), fill one buffer
++            // with memcpy instead of a wcstring append per piece.
++            const wchar_t *schars = nullptr;
++            const uint32_t *soff = nullptr;
++            const uint32_t *sorder = nullptr;
++            size_t sn = 0;
++            bool sidentity = false;
++            // Sorted texts packed during the wildcard sort. Copying from there is sequential;
++            // each completion string otherwise lives in its own heap buffer.
++            const bool slab =
++                plain_token &&
++                completion_sorted_text_take(&schars, &soff, &sorder, &sn, &sidentity) &&
++                sn == comp.size();
++            if (!slab) sidentity = completion_take_raw_identity(comp.size());
++
++            bool bulk = plain_token && !comp.empty();
++            size_t bulk_chars = 0;
++            if (bulk && slab) {
++                bulk_chars = sn * (plain_token_str.size() + 1) + static_cast<size_t>(soff[sn]);
++            }
++            if (bulk) {
++                for (const auto &next : comp) {
++                    if ((next.flags & (COMPLETE_REPLACES_TOKEN | COMPLETE_REPLACES_COMMANDLINE)) ||
++                        !next.description.empty()) {
++                        bulk = false;
++                        break;
++                    }
++                    // --escape keeps backslashes, so only an identity escape is safe. The default
++                    // unescapes afterwards; identity escapes are unchanged by that too. Anything
++                    // else can round-trip differently and uses the slow path below.
++                    // The sort already classified plain ASCII names; don't rescan those strings.
++                    if (!sidentity && !(next.flags & COMPLETE_DONT_ESCAPE) &&
++                        !script_escape_is_identity(next.completion.data(), next.completion.size(),
++                                                   next.flags & COMPLETE_DONT_ESCAPE_TILDES)) {
++                        bulk = false;
++                        break;
++                    }
++                    if (!slab) {
++                        bulk_chars += plain_token_str.size() + next.completion.size() + 1;
++                    }
++                }
++            }
++            // Reuse the listing buffer. resize() value-initializes, which is a memset of every
++            // line; when this command repeats, the size is unchanged and that memset goes away.
++            thread_local wcstring block;
++            if (bulk) {
++                if (block.size() != bulk_chars) block.resize(bulk_chars);
++                wchar_t *cursor = &block[0];
++                const wchar_t *tok = plain_token_str.data();
++                const size_t tlen = plain_token_str.size();
++                if (slab) {
++                    for (size_t i = 0; i < sn; i++) {
++                        std::wmemcpy(cursor, tok, tlen);
++                        cursor += tlen;
++                        const uint32_t src = sorder[i];
++                        const uint32_t b = soff[src];
++                        const uint32_t e = soff[src + 1];
++                        std::wmemcpy(cursor, schars + b, static_cast<size_t>(e - b));
++                        cursor += e - b;
++                        *cursor++ = L'\n';
++                    }
++                } else {
++                    for (const auto &next : comp) {
++                        std::wmemcpy(cursor, tok, tlen);
++                        cursor += tlen;
++                        const size_t clen = next.completion.size();
++                        std::wmemcpy(cursor, next.completion.data(), clen);
++                        cursor += clen;
++                        *cursor++ = L'\n';
++                    }
++                }
++            } else {
++                block.clear();
++            }
++            if (!bulk) for (const auto &next : comp) {
++                const bool replaces = next.flags & (COMPLETE_REPLACES_TOKEN | COMPLETE_REPLACES_COMMANDLINE);
++                if (plain_token && !replaces) {
++                    const bool no_tilde = next.flags & COMPLETE_DONT_ESCAPE_TILDES;
++                    const bool as_is = (next.flags & COMPLETE_DONT_ESCAPE) ||
++                                       script_escape_is_identity(next.completion.data(),
++                                                                 next.completion.size(), no_tilde);
++                    // Default complete -C unescapes. Identity text is unchanged by escape-then-
++                    // unescape; anything else must go through completion_apply below so the
++                    // unescape matches. --escape (unescape_output == false) wants the escapes kept.
++                    if (as_is || !unescape_output) {
++                    block.append(plain_token_str);
++                    if (as_is || (next.flags & COMPLETE_DONT_ESCAPE)) {
++                        block.append(next.completion);
++                    } else {
++                        escape_flags_t eflags = ESCAPE_NO_QUOTED | (no_tilde ? ESCAPE_NO_TILDE : 0);
++                        block.append(escape_string(next.completion, eflags));
++                    }
++                    if (!next.description.empty()) {
++                        block.push_back(L'\t');
++                        block.append(next.description);
++                    }
++                    block.push_back(L'\n');
++                    continue;
++                    }
++                }
++
+                 // Make a fake commandline, and then apply the completion to it.
+                 const wcstring faux_cmdline = token;
+                 size_t tmp_cursor = faux_cmdline.size();
+@@ -416,15 +543,16 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+                     // we need to unescape the command line. See #1127.
+                     unescape_string_in_place(&faux_cmdline_with_completion, UNESCAPE_DEFAULT);
+                 }
+-                streams.out.append(faux_cmdline_with_completion);
++                block.append(faux_cmdline_with_completion);
+ 
+                 // Append any description.
+                 if (!next.description.empty()) {
+-                    streams.out.push_back(L'\t');
+-                    streams.out.append(next.description);
++                    block.push_back(L'\t');
++                    block.append(next.description);
+                 }
+-                streams.out.push_back(L'\n');
++                block.push_back(L'\n');
+             }
++            streams.out.append(block);
+ 
+             parser.libdata().builtin_complete_current_commandline = false;
+         }
+diff --git a/src/complete.cpp b/src/complete.cpp
+index b5b8975..88618f3 100644
+--- a/src/complete.cpp
++++ b/src/complete.cpp
+@@ -173,30 +173,195 @@ description_func_t const_desc(const wcstring &s) {
+ 
+ /// Clear the COMPLETE_AUTO_SPACE flag, and set COMPLETE_NO_SPACE appropriately depending on the
+ /// suffix of the string.
+-static complete_flags_t resolve_auto_space(const wcstring &comp, complete_flags_t flags) {
++static complete_flags_t resolve_auto_space(const wchar_t *comp, size_t len, complete_flags_t flags) {
+     complete_flags_t new_flags = flags;
+     if (flags & COMPLETE_AUTO_SPACE) {
+         new_flags &= ~COMPLETE_AUTO_SPACE;
+-        size_t len = comp.size();
+-        if (len > 0 && (std::wcschr(L"/=@:.,-", comp.at(len - 1)) != nullptr))
++        if (len > 0 && (std::wcschr(L"/=@:.,-", comp[len - 1]) != nullptr))
+             new_flags |= COMPLETE_NO_SPACE;
+     }
+     return new_flags;
+ }
+ 
++completion_text::completion_text(wcstring &&s) : size_(0), cap_(kInline), ptr_(inl_) {
++    inl_[0] = L'\0';
++    assign_wide(s.data(), s.size());
++    completion_string_recycle(s);
++}
++
++void completion_text::insert(size_t pos, const wcstring &s) {
++    if (pos > size_) pos = size_;
++    ensure(size_ + s.size());
++    std::wmemmove(ptr_ + pos + s.size(), ptr_ + pos, size_ - pos);
++    if (!s.empty()) std::wmemcpy(ptr_ + pos, s.data(), s.size());
++    size_ += s.size();
++    ptr_[size_] = L'\0';
++}
++
++void completion_text::erase(size_t pos, size_t n) {
++    if (pos > size_) pos = size_;
++    if (n > size_ - pos) n = size_ - pos;
++    std::wmemmove(ptr_ + pos, ptr_ + pos + n, size_ - pos - n);
++    size_ -= n;
++    ptr_[size_] = L'\0';
++}
++
++void completion_text::replace(size_t pos, size_t n, const wcstring &s) {
++    erase(pos, n);
++    insert(pos, s);
++}
++
+ /// completion_t functions. Note that the constructor resolves flags!
+ completion_t::completion_t(wcstring comp, wcstring desc, string_fuzzy_match_t mat,
+                            complete_flags_t flags_val)
+     : completion(std::move(comp)),
+       description(std::move(desc)),
+       match(mat),
+-      flags(resolve_auto_space(completion, flags_val)) {}
++      flags(resolve_auto_space(completion.data(), completion.size(), flags_val)) {}
++
++completion_t::completion_t(completion_text comp, wcstring desc, string_fuzzy_match_t mat,
++                           complete_flags_t flags_val)
++    : completion(std::move(comp)),
++      description(std::move(desc)),
++      match(mat),
++      flags(resolve_auto_space(completion.data(), completion.size(), flags_val)) {}
+ 
+ completion_t::completion_t(const completion_t &) = default;
+ completion_t::completion_t(completion_t &&) = default;
+ completion_t &completion_t::operator=(const completion_t &) = default;
+ completion_t &completion_t::operator=(completion_t &&) = default;
+-completion_t::~completion_t() = default;
++namespace {
++thread_local std::vector<wcstring> completion_string_pool;
++
++std::vector<wcstring> &completion_string_pool_get() {
++    auto &pool = completion_string_pool;
++    if (pool.capacity() < 4096) pool.reserve(4096);
++    return pool;
++}
++}  // namespace
++
++wcstring completion_string_acquire() {
++    auto &pool = completion_string_pool_get();
++    if (pool.empty()) return wcstring();
++    wcstring s = std::move(pool.back());
++    pool.pop_back();
++    s.clear();
++    return s;
++}
++
++void completion_string_recycle(wcstring &s) {
++    if (s.capacity() < 8) return;
++    auto &pool = completion_string_pool;
++    // push_back must not allocate: this runs from completion_t's destructor.
++    if (pool.capacity() == 0 || pool.size() >= pool.capacity()) return;
++    s.clear();
++    pool.push_back(std::move(s));
++}
++
++bool completion_escape_is_identity(const wchar_t *s, size_t len, bool no_tilde) {
++    for (size_t i = 0; i < len; i++) {
++        const wchar_t c = s[i];
++        if (c >= 0 && c < 128) {
++            switch (c) {
++                case L'\t':
++                case L'\n':
++                case L'\b':
++                case L'\r':
++                case 0x1B:
++                case 0x7F:
++                case L'\\':
++                case L'\'':
++                case L'&':
++                case L'$':
++                case L' ':
++                case L'#':
++                case L'<':
++                case L'>':
++                case L'(':
++                case L')':
++                case L'[':
++                case L']':
++                case L'{':
++                case L'}':
++                case L'?':
++                case L'*':
++                case L'|':
++                case L';':
++                case L'"':
++                case L'%':
++                    return false;
++                case L'~':
++                    if (!no_tilde) return false;
++                    break;
++                default:
++                    if (c < 32) return false;
++                    break;
++            }
++        } else if ((c >= ENCODE_DIRECT_BASE && c < ENCODE_DIRECT_BASE + 256) ||
++                   (c >= RESERVED_CHAR_BASE && c < RESERVED_CHAR_END) || c < 32) {
++            return false;
++        }
++    }
++    return true;
++}
++
++namespace {
++struct sorted_text_slab_t {
++    std::vector<wchar_t> chars;
++    std::vector<uint32_t> off;
++    std::vector<uint32_t> order;
++    bool identity = false;
++    bool valid = false;
++    // Packed ASCII listing: every completion text is escape-identity, and there are raw_n of them.
++    bool raw_identity = false;
++    size_t raw_n = 0;
++};
++thread_local sorted_text_slab_t sorted_text_slab;
++}  // namespace
++
++void completion_sorted_text_clear() {
++    sorted_text_slab.valid = false;
++    sorted_text_slab.raw_identity = false;
++}
++
++void completion_sorted_text_publish(std::vector<wchar_t> &chars, std::vector<uint32_t> &off,
++                                    const std::vector<uint32_t> &order, bool identity) {
++    auto &slab = sorted_text_slab;
++    slab.chars.swap(chars);
++    slab.off.swap(off);
++    slab.order.assign(order.begin(), order.end());
++    slab.identity = identity;
++    slab.valid = true;
++}
++
++void completion_note_raw_identity(size_t n, bool identity) {
++    sorted_text_slab.raw_identity = identity;
++    sorted_text_slab.raw_n = n;
++}
++
++void completion_raw_identity_invalidate() { sorted_text_slab.raw_identity = false; }
++
++bool completion_take_raw_identity(size_t n) {
++    const bool ok = sorted_text_slab.raw_identity && sorted_text_slab.raw_n == n;
++    sorted_text_slab.raw_identity = false;
++    return ok;
++}
++
++bool completion_sorted_text_take(const wchar_t **chars, const uint32_t **off, const uint32_t **order,
++                                 size_t *n, bool *identity) {
++    auto &slab = sorted_text_slab;
++    if (!slab.valid || slab.off.size() < 1 || slab.order.size() + 1 != slab.off.size()) {
++        slab.valid = false;
++        return false;
++    }
++    *chars = slab.chars.data();
++    *off = slab.off.data();
++    *order = slab.order.data();
++    *n = slab.order.size();
++    *identity = slab.identity;
++    slab.valid = false;
++    return true;
++}
+ 
+ __attribute__((always_inline)) static inline bool natural_compare_completions(
+     const completion_t &a, const completion_t &b) {
+@@ -215,6 +380,7 @@ void completion_t::prepend_token_prefix(const wcstring &prefix) {
+ }
+ 
+ bool completion_receiver_t::add(completion_t &&comp) {
++    presorted_ = false;
+     if (this->completions_.size() >= limit_) {
+         return false;
+     }
+@@ -230,6 +396,7 @@ bool completion_receiver_t::add(wcstring &&comp, wcstring desc, complete_flags_t
+ }
+ 
+ bool completion_receiver_t::add_list(completion_list_t &&lst) {
++    presorted_ = false;
+     size_t total_size = lst.size() + this->size();
+     if (total_size < this->size() || total_size > limit_) {
+         return false;
+@@ -1452,6 +1619,7 @@ void completer_t::escape_opening_brackets(const wcstring &argument) {
+     // unescaped version.
+     wcstring unescaped_argument;
+     if (!unescape_string(argument, &unescaped_argument, UNESCAPE_INCOMPLETE)) return;
++    completion_raw_identity_invalidate();
+     for (completion_t &comp : completions.get_list()) {
+         if (comp.flags & COMPLETE_REPLACES_TOKEN) continue;
+         comp.flags |= COMPLETE_REPLACES_TOKEN;
+@@ -1481,16 +1649,37 @@ void completer_t::mark_completions_duplicating_arguments(const wcstring &cmd,
+         }
+     }
+     std::sort(arg_strs.begin(), arg_strs.end());
++    if (arg_strs.empty()) return;
++
++    // A non-replacing completion duplicates an argument when prefix+text equals that argument.
++    // Strip the shared prefix once. The suffixes stay sorted, so each completion is one binary
++    // search on its own text instead of rebuilding prefix+text for every filename.
++    wcstring_list_t tails;
++    tails.reserve(arg_strs.size());
++    for (const wcstring &arg : arg_strs) {
++        if (arg.size() >= prefix.size() && arg.compare(0, prefix.size(), prefix) == 0) {
++            tails.emplace_back(arg, prefix.size());
++        }
++    }
+ 
+-    wcstring comp_str;
+     for (completion_t &comp : completions.get_list()) {
+-        comp_str = comp.completion;
+-        if (!(comp.flags & COMPLETE_REPLACES_TOKEN)) {
+-            comp_str.insert(0, prefix);
+-        }
+-        if (std::binary_search(arg_strs.begin(), arg_strs.end(), comp_str)) {
+-            comp.flags |= COMPLETE_DUPLICATES_ARGUMENT;
++        // Compare against wcstring without converting the completion text (that would allocate).
++        auto less = [](const wcstring &a, const completion_text &b) {
++            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
++        };
++        auto contains = [&](const wcstring_list_t &hay) {
++            const completion_text &needle = comp.completion;
++            auto it = std::lower_bound(hay.begin(), hay.end(), needle, less);
++            return it != hay.end() && needle.size() == it->size() &&
++                   std::equal(needle.begin(), needle.end(), it->begin());
++        };
++        bool found = false;
++        if (comp.flags & COMPLETE_REPLACES_TOKEN) {
++            found = contains(arg_strs);
++        } else if (!tails.empty()) {
++            found = contains(tails);
+         }
++        if (found) comp.flags |= COMPLETE_DUPLICATES_ARGUMENT;
+     }
+ }
+ 
+diff --git a/src/complete.h b/src/complete.h
+index 2c27e05..1b33ea4 100644
+--- a/src/complete.h
++++ b/src/complete.h
+@@ -9,6 +9,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cwchar>
+ #include <functional>
+ #include <utility>
+ #include <vector>
+@@ -59,17 +60,187 @@ using description_func_t = std::function<wcstring(const wcstring &)>;
+ /// Helper to return a description_func_t for a constant string.
+ description_func_t const_desc(const wcstring &s);
+ 
++/// Take a wcstring with spare capacity left by a previous completion, if any.
++/// Repeated directory listings otherwise allocate one heap string per filename.
++wcstring completion_string_acquire();
++/// Return a string to that cache. No-op if it is too small or the cache is full.
++void completion_string_recycle(wcstring &s);
++
++/// Completion text with a 15-wchar inline buffer. Directory listings are full of short names;
++/// std::wstring only holds three wchar_t inline, so each of those names was its own heap block.
++class completion_text {
++   public:
++    static constexpr size_t kInline = 15;
++
++    completion_text() : size_(0), cap_(kInline), ptr_(inl_) { inl_[0] = L'\0'; }
++
++    completion_text(const wchar_t *s, size_t n) : completion_text() { assign_wide(s, n); }
++    completion_text(const wcstring &s) : completion_text(s.data(), s.size()) {}
++    completion_text(wcstring &&s);
++
++    completion_text(const completion_text &o) : completion_text() { assign_wide(o.ptr_, o.size_); }
++    completion_text &operator=(const completion_text &o) {
++        if (this != &o) assign_wide(o.ptr_, o.size_);
++        return *this;
++    }
++    completion_text(completion_text &&o) noexcept : size_(0), cap_(kInline), ptr_(inl_) {
++        inl_[0] = L'\0';
++        *this = std::move(o);
++    }
++    completion_text &operator=(completion_text &&o) noexcept {
++        if (this == &o) return *this;
++        if (cap_ > kInline) delete[] ptr_;
++        size_ = o.size_;
++        if (o.cap_ == kInline) {
++            std::wmemcpy(inl_, o.inl_, size_ + 1);
++            ptr_ = inl_;
++            cap_ = kInline;
++        } else {
++            ptr_ = o.ptr_;
++            cap_ = o.cap_;
++        }
++        o.size_ = 0;
++        o.cap_ = kInline;
++        o.ptr_ = o.inl_;
++        o.inl_[0] = L'\0';
++        return *this;
++    }
++    ~completion_text() {
++        if (cap_ > kInline) delete[] ptr_;
++    }
++
++    completion_text &operator=(const wcstring &s) {
++        assign_wide(s.data(), s.size());
++        return *this;
++    }
++
++    size_t size() const { return size_; }
++    bool empty() const { return size_ == 0; }
++    const wchar_t *data() const { return ptr_; }
++    wchar_t *data() { return ptr_; }
++    const wchar_t *c_str() const { return ptr_; }
++    const wchar_t *begin() const { return ptr_; }
++    const wchar_t *end() const { return ptr_ + size_; }
++    wchar_t back() const { return ptr_[size_ - 1]; }
++    wchar_t at(size_t i) const { return ptr_[i]; }
++    wchar_t operator[](size_t i) const { return ptr_[i]; }
++
++    void assign_ascii(const char *s, size_t n) {
++        ensure(n);
++        wchar_t *d = ptr_;
++        for (size_t i = 0; i < n; i++) d[i] = static_cast<unsigned char>(s[i]);
++        d[n] = L'\0';
++        size_ = n;
++    }
++    void assign_wide(const wchar_t *s, size_t n) {
++        ensure(n);
++        if (n) std::wmemcpy(ptr_, s, n);
++        ptr_[n] = L'\0';
++        size_ = n;
++    }
++    void append(const wchar_t *s, size_t n) {
++        ensure(size_ + n);
++        if (n) std::wmemcpy(ptr_ + size_, s, n);
++        size_ += n;
++        ptr_[size_] = L'\0';
++    }
++    void append(const wcstring &s) { append(s.data(), s.size()); }
++    void push_back(wchar_t c) { append(&c, 1); }
++    void insert(size_t pos, const wcstring &s);
++    void erase(size_t pos, size_t n);
++    void replace(size_t pos, size_t n, const wcstring &s);
++    wcstring substr(size_t pos) const {
++        if (pos > size_) pos = size_;
++        return wcstring(ptr_ + pos, size_ - pos);
++    }
++    void clear() {
++        size_ = 0;
++        ptr_[0] = L'\0';
++    }
++
++    int compare(const wchar_t *s, size_t n) const {
++        const size_t m = size_ < n ? size_ : n;
++        const int r = m == 0 ? 0 : std::wmemcmp(ptr_, s, m);
++        if (r != 0) return r;
++        if (size_ < n) return -1;
++        if (size_ > n) return 1;
++        return 0;
++    }
++
++    operator wcstring() const { return wcstring(ptr_, size_); }
++
++   private:
++    size_t size_;
++    size_t cap_;
++    wchar_t *ptr_;
++    wchar_t inl_[kInline + 1];
++
++    void ensure(size_t n) {
++        if (n <= cap_) return;
++        size_t cap = cap_ * 2;
++        if (cap < n) cap = n;
++        wchar_t *p = new wchar_t[cap + 1];
++        if (size_) std::wmemcpy(p, ptr_, size_);
++        p[size_] = L'\0';
++        if (cap_ > kInline) delete[] ptr_;
++        ptr_ = p;
++        cap_ = cap;
++    }
++};
++
++inline bool operator<(const completion_text &a, const completion_text &b) {
++    return a.compare(b.data(), b.size()) < 0;
++}
++inline bool operator<(const completion_text &a, const wcstring &b) {
++    return a.compare(b.data(), b.size()) < 0;
++}
++inline bool operator<(const wcstring &a, const completion_text &b) {
++    return b.compare(a.data(), a.size()) > 0;
++}
++inline wcstring operator+(const wcstring &a, const completion_text &b) {
++    wcstring out;
++    out.reserve(a.size() + b.size());
++    out.append(a);
++    out.append(b.data(), b.size());
++    return out;
++}
++inline wcstring operator+(const completion_text &a, const wcstring &b) {
++    wcstring out;
++    out.reserve(a.size() + b.size());
++    out.append(a.data(), a.size());
++    out.append(b);
++    return out;
++}
++inline bool operator==(const completion_text &a, const completion_text &b) {
++    return a.compare(b.data(), b.size()) == 0;
++}
++inline bool operator==(const completion_text &a, const wcstring &b) {
++    return a.compare(b.data(), b.size()) == 0;
++}
++inline bool operator==(const wcstring &a, const completion_text &b) { return b == a; }
++inline bool operator==(const completion_text &a, const wchar_t *b) {
++    return b != nullptr && a.compare(b, std::wcslen(b)) == 0;
++}
++inline bool operator==(const wchar_t *a, const completion_text &b) { return b == a; }
++inline bool operator!=(const completion_text &a, const completion_text &b) { return !(a == b); }
++inline bool operator!=(const completion_text &a, const wcstring &b) { return !(a == b); }
++inline bool operator!=(const wcstring &a, const completion_text &b) { return !(b == a); }
++inline bool operator!=(const completion_text &a, const wchar_t *b) { return !(a == b); }
++inline bool operator!=(const wchar_t *a, const completion_text &b) { return !(b == a); }
++
+ class completion_t {
+    private:
+     // No public default constructor.
+     completion_t();
+ 
+    public:
+-    // Destructor. Not inlining it saves code size.
+-    ~completion_t();
++    // Inline so an empty description does not call out to the string pool.
++    ~completion_t() {
++        if (description.capacity() >= 8) completion_string_recycle(description);
++    }
+ 
+     /// The completion string.
+-    wcstring completion;
++    completion_text completion;
+     /// The description for this completion.
+     wcstring description;
+     /// The type of fuzzy match.
+@@ -81,6 +252,12 @@ class completion_t {
+     explicit completion_t(wcstring comp, wcstring desc = wcstring(),
+                           string_fuzzy_match_t match = string_fuzzy_match_t::exact_match(),
+                           complete_flags_t flags_val = 0);
++    completion_t(completion_text comp, wcstring desc, string_fuzzy_match_t match,
++                 complete_flags_t flags_val);
++    /// Description is empty and `flags_val` is already resolved (no COMPLETE_AUTO_SPACE).
++    /// Used by directory listings, which build one of these per file.
++    completion_t(complete_flags_t flags_val, string_fuzzy_match_t mat)
++        : completion(), description(), match(mat), flags(flags_val) {}
+     completion_t(const completion_t &);
+     completion_t &operator=(const completion_t &);
+ 
+@@ -129,6 +306,24 @@ struct completion_request_options_t {
+ 
+ using completion_list_t = std::vector<completion_t>;
+ 
++/// True when escape_string(s, ESCAPE_NO_QUOTED | (no_tilde ? ESCAPE_NO_TILDE : 0)) would leave the
++/// text unchanged. `len` is the string size, so embedded NULs count.
++bool completion_escape_is_identity(const wchar_t *s, size_t len, bool no_tilde);
++
++/// Drop any completion text cached for the bulk `complete -C` printer.
++void completion_sorted_text_clear();
++/// Publish the just-sorted completion texts. `chars`/`off` are in pre-sort order (`off` has n+1
++/// entries); `order[i]` is the pre-sort index of sorted position i. Buffers are swapped in.
++void completion_sorted_text_publish(std::vector<wchar_t> &chars, std::vector<uint32_t> &off,
++                                    const std::vector<uint32_t> &order, bool identity);
++/// Packed ASCII listing of `n` names. `identity` means none of them need escaping.
++void completion_note_raw_identity(size_t n, bool identity);
++void completion_raw_identity_invalidate();
++bool completion_take_raw_identity(size_t n);
++/// Take that cache if the last sort published one. Pointers stay valid until the next publish.
++bool completion_sorted_text_take(const wchar_t **chars, const uint32_t **off, const uint32_t **order,
++                                 size_t *n, bool *identity);
++
+ /// A completion receiver accepts completions. It is essentially a wrapper around std::vector with
+ /// some conveniences.
+ class completion_receiver_t {
+@@ -148,6 +343,20 @@ class completion_receiver_t {
+     /// \return true on success, false if this would overflow the limit.
+     __warn_unused bool add(wcstring &&comp);
+ 
++    /// Filename completion from an ASCII byte string. Description is empty; directories get
++    /// COMPLETE_NO_SPACE. The text is written once into the inline buffer.
++    __warn_unused bool add_ascii_completion(const char *s, size_t n, bool is_directory) {
++        if (completions_.size() >= limit_) return false;
++        presorted_ = false;
++        constexpr auto match = string_fuzzy_match_t(string_fuzzy_match_t::contain_type_t::prefix,
++                                                    string_fuzzy_match_t::case_fold_t::samecase);
++        const complete_flags_t cflags =
++            is_directory ? complete_flags_t{COMPLETE_NO_SPACE} : complete_flags_t{0};
++        completions_.emplace_back(cflags, match);
++        if (n != 0) completions_.back().completion.assign_ascii(s, n);
++        return true;
++    }
++
+     /// Add a completion with the given string, description, flags, and fuzzy match.
+     /// \return true on success, false if this would overflow the limit.
+     /// The 'desc' parameter is not && because if gettext is not enabled, then we end
+@@ -166,6 +375,17 @@ class completion_receiver_t {
+     /// useful to prevent allocations.
+     void clear() { completions_.clear(); }
+ 
++    /// Reserve room for completions known to be coming, so a large directory does not grow the
++    /// vector geometrically.
++    void reserve(size_t n) { completions_.reserve(n); }
++
++    /// How many more completions will fit.
++    size_t spare() const { return limit_ < completions_.size() ? 0 : limit_ - completions_.size(); }
++
++    /// The list is already in `wcsfilecmp_glob` order. Adding anything clears this.
++    void mark_presorted() { presorted_ = true; }
++    bool presorted() const { return presorted_; }
++
+     /// \return whether our completion list is empty.
+     bool empty() const { return completions_.empty(); }
+ 
+@@ -192,6 +412,9 @@ class completion_receiver_t {
+     // Our list of completions.
+     completion_list_t completions_;
+ 
++    // Set only when every completion was inserted already sorted. Any later add clears it.
++    bool presorted_{false};
++
+     // The maximum number of completions to add. If our list length exceeds this, then new
+     // completions are not added. Note 0 has no special significance here - use
+     // numeric_limits<size_t>::max() instead.
+diff --git a/src/expand.cpp b/src/expand.cpp
+index 17af380..ee7da07 100644
+--- a/src/expand.cpp
++++ b/src/expand.cpp
+@@ -15,6 +15,8 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cassert>
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <unordered_map>
+@@ -988,6 +990,603 @@ expand_result_t expander_t::stage_home_and_self(wcstring input, completion_recei
+     return expand_result_t::ok;
+ }
+ 
++// Byte key whose lexicographic order matches wcsfilecmp_glob's logical order for ASCII.
++// Digit runs become a marker in the digit range, a 16-bit length, then the significant digits,
++// so a longer number sorts after a shorter one and non-digits still compare as characters.
++// Trailing blanks that wcsfilecmp_leading_digits skips are omitted. Case is folded; a later
++// wcscmp breaks ties. Returns false if the string is not plain ASCII.
++static bool append_glob_sort_key(const wchar_t *s, std::vector<unsigned char> *buf, uint32_t *off,
++                                 uint16_t *len, bool *saw_upper) {
++    const size_t start = buf->size();
++    if (start > UINT32_MAX) return false;
++    auto isdig = [](wchar_t c) { return static_cast<unsigned>(c - L'0') <= 9u; };
++    auto issp = [](wchar_t c) {
++        return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r' || c == L'\v' || c == L'\f';
++    };
++    while (*s != L'\0') {
++        wchar_t c = *s;
++        if (c < 0 || c >= 128) return false;
++        if (isdig(c)) {
++            while (*s == L'0') s++;
++            const wchar_t *sig = s;
++            while (isdig(*s)) s++;
++            const size_t dlen = static_cast<size_t>(s - sig);
++            if (dlen > 65535) return false;
++            while (issp(*s)) s++;
++            buf->push_back(0x30);
++            buf->push_back(static_cast<unsigned char>((dlen >> 8) & 0xff));
++            buf->push_back(static_cast<unsigned char>(dlen & 0xff));
++            for (size_t i = 0; i < dlen; i++) buf->push_back(static_cast<unsigned char>(sig[i]));
++        } else {
++            if (c >= L'A' && c <= L'Z') {
++                c = static_cast<wchar_t>(c + (L'a' - L'A'));
++                *saw_upper = true;
++            }
++            buf->push_back(static_cast<unsigned char>(c));
++            s++;
++        }
++    }
++    const size_t klen = buf->size() - start;
++    if (klen > 65535) return false;
++    *off = static_cast<uint32_t>(start);
++    *len = static_cast<uint16_t>(klen);
++    return true;
++}
++
++static int glob_key_cmp(const unsigned char *base, uint32_t a_off, uint16_t a_len, uint32_t b_off,
++                        uint16_t b_len) {
++    const uint16_t n = a_len < b_len ? a_len : b_len;
++    int r = 0;
++    if (n != 0) r = std::memcmp(base + a_off, base + b_off, n);
++    if (r != 0) return r;
++    return static_cast<int>(a_len) - static_cast<int>(b_len);
++}
++
++static bool ascii_tolower_is_shift() {
++    for (wchar_t c = L'A'; c <= L'Z'; c++) {
++        if (towlower(c) != static_cast<wint_t>(c + (L'a' - L'A'))) return false;
++    }
++    return true;
++}
++
++struct glob_key_t {
++    uint32_t off;
++    uint16_t len;
++};
++
++// Same key as append_glob_sort_key, over a byte span that is already known to be a file name.
++static bool append_glob_sort_key_bytes(const char *s, size_t n, std::vector<unsigned char> *buf,
++                                       uint32_t *off, uint16_t *len, bool *saw_upper) {
++    const size_t start = buf->size();
++    if (start > UINT32_MAX) return false;
++    auto isdig = [](unsigned char c) { return static_cast<unsigned>(c - '0') <= 9u; };
++    auto issp = [](unsigned char c) {
++        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
++    };
++    size_t i = 0;
++    while (i < n) {
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        if (c >= 128) return false;
++        if (isdig(c)) {
++            while (i < n && s[i] == '0') i++;
++            const size_t sig = i;
++            while (i < n && isdig(static_cast<unsigned char>(s[i]))) i++;
++            const size_t dlen = i - sig;
++            if (dlen > 65535) return false;
++            while (i < n && issp(static_cast<unsigned char>(s[i]))) i++;
++            buf->push_back(0x30);
++            buf->push_back(static_cast<unsigned char>((dlen >> 8) & 0xff));
++            buf->push_back(static_cast<unsigned char>(dlen & 0xff));
++            for (size_t k = 0; k < dlen; k++) {
++                buf->push_back(static_cast<unsigned char>(s[sig + k]));
++            }
++        } else {
++            if (c >= 'A' && c <= 'Z') {
++                c = static_cast<unsigned char>(c + ('a' - 'A'));
++                *saw_upper = true;
++            }
++            buf->push_back(c);
++            i++;
++        }
++    }
++    const size_t klen = buf->size() - start;
++    if (klen > 65535) return false;
++    *off = static_cast<uint32_t>(start);
++    *len = static_cast<uint16_t>(klen);
++    return true;
++}
++
++// MSD radix over glob keys. `order` is filled with the permutation (sorted position -> source).
++static void radix_sort_glob_keys(const unsigned char *base, const glob_key_t *keys, size_t n,
++                                 std::vector<uint32_t> *order_out) {
++    auto &order = *order_out;
++    order.resize(n);
++    for (size_t i = 0; i < n; i++) order[i] = static_cast<uint32_t>(i);
++    thread_local std::vector<uint32_t> tmp;
++    tmp.resize(n);
++
++    int start_depth = static_cast<int>(keys[0].len);
++    for (size_t i = 1; i < n; i++) {
++        const int len = static_cast<int>(keys[i].len);
++        if (len < start_depth) start_depth = len;
++    }
++    for (int d = 0; d < start_depth; d++) {
++        const unsigned char b0 = base[keys[0].off + d];
++        size_t i = 1;
++        for (; i < n; i++) {
++            if (base[keys[i].off + d] != b0) break;
++        }
++        if (i < n) {
++            start_depth = d;
++            break;
++        }
++    }
++
++    struct frame_t {
++        int lo, hi, depth;
++    };
++    thread_local std::vector<frame_t> stack;
++    stack.clear();
++    stack.push_back(frame_t{0, static_cast<int>(n), start_depth});
++    while (!stack.empty()) {
++        const frame_t f = stack.back();
++        stack.pop_back();
++        const int lo = f.lo;
++        const int hi = f.hi;
++        const int depth = f.depth;
++        if (hi - lo <= 1) continue;
++        if (hi - lo <= 24) {
++            for (int i = lo + 1; i < hi; i++) {
++                const uint32_t v = order[i];
++                int j = i;
++                while (j > lo && glob_key_cmp(base, keys[v].off, keys[v].len, keys[order[j - 1]].off,
++                                              keys[order[j - 1]].len) < 0) {
++                    order[j] = order[j - 1];
++                    j--;
++                }
++                order[j] = v;
++            }
++            continue;
++        }
++        int cnt[257];
++        std::memset(cnt, 0, sizeof cnt);
++        for (int i = lo; i < hi; i++) {
++            const glob_key_t k = keys[order[i]];
++            const int b = depth < static_cast<int>(k.len) ? base[k.off + depth] + 1 : 0;
++            cnt[b]++;
++        }
++        int start[257];
++        int cursor[257];
++        int sum = lo;
++        for (int b = 0; b < 257; b++) {
++            start[b] = sum;
++            sum += cnt[b];
++        }
++        std::memcpy(cursor, start, sizeof start);
++        for (int i = lo; i < hi; i++) {
++            const glob_key_t k = keys[order[i]];
++            const int b = depth < static_cast<int>(k.len) ? base[k.off + depth] + 1 : 0;
++            tmp[cursor[b]++] = order[i];
++        }
++        std::copy(tmp.begin() + lo, tmp.begin() + hi, order.begin() + lo);
++        for (int b = 256; b >= 1; --b) {
++            if (cnt[b] > 1) stack.push_back(frame_t{start[b], start[b] + cnt[b], depth + 1});
++        }
++    }
++}
++
++static bool byte_is_glob_space(unsigned char c) {
++    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
++}
++
++// memcmp (shorter first) matches wcsfilecmp_glob when nothing needs case folding and no digit run is
++// followed by a space that wcsfilecmp would skip. Digit runs also have to be the same width in every
++// name: equal-width digit strings sort the same lexicographically and numerically, but "a2" vs "a10"
++// does not. Names with no digits may differ in length.
++static bool raw_names_have_glob_order(const char *bytes, const uint32_t *off, size_t n,
++                                         size_t *equal_len) {
++    *equal_len = 0;
++    const size_t len0 = static_cast<size_t>(off[1] - off[0]);
++    if (len0 > 256) return false;
++    unsigned char dig0[256];
++    bool any_digit = false;
++    bool same_len = true;
++    const auto *s0 = reinterpret_cast<const unsigned char *>(bytes + off[0]);
++    for (size_t k = 0; k < len0; k++) {
++        const unsigned char c = s0[k];
++        if (c >= 128 || (c >= 'A' && c <= 'Z') || byte_is_glob_space(c)) return false;
++        const bool d = c >= '0' && c <= '9';
++        dig0[k] = static_cast<unsigned char>(d);
++        any_digit = any_digit || d;
++    }
++    for (size_t i = 1; i < n; i++) {
++        const size_t len = static_cast<size_t>(off[i + 1] - off[i]);
++        if (len != len0) same_len = false;
++        if (len > 65535) return false;
++        if (any_digit && len != len0) return false;
++        if (!any_digit && len > 65535) return false;
++        const auto *s = reinterpret_cast<const unsigned char *>(bytes + off[i]);
++        for (size_t k = 0; k < len; k++) {
++            const unsigned char c = s[k];
++            if (c >= 128 || (c >= 'A' && c <= 'Z') || byte_is_glob_space(c)) return false;
++            const bool d = c >= '0' && c <= '9';
++            if (d) {
++                if (!any_digit || len != len0) return false;
++            }
++            if (any_digit && d != static_cast<bool>(dig0[k])) return false;
++        }
++    }
++    // Equal-width keys sort the same with memcmp as with wcsfilecmp_glob under the checks above.
++    if (same_len && len0 > 0 && len0 <= 48) *equal_len = len0;
++    return true;
++}
++
++// Fixed-width LSD radix. Returns 1 if `order` is wcsfilecmp_glob order, 0 if any names are identical
++// (caller must use unstable std::sort), -1 if some name needs case folding or space skipping.
++template <size_t Len>
++static int sort_fixed_width(const char *bytes, const uint32_t *off, size_t n,
++                            std::vector<uint32_t> *order) {
++    struct Rec {
++        char s[Len];
++        uint32_t idx;
++    };
++    thread_local std::vector<Rec> a;
++    thread_local std::vector<Rec> b;
++    if (a.size() < n) a.resize(n);
++    if (b.size() < n) b.resize(n);
++
++    auto bad = [](unsigned char c) {
++        return c >= 128 || (c >= 'A' && c <= 'Z') || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
++               c == '\v' || c == '\f';
++    };
++    auto isdig = [](unsigned char c) { return static_cast<unsigned>(c - '0') <= 9u; };
++
++    std::memcpy(a[0].s, bytes + off[0], Len);
++    a[0].idx = 0;
++    unsigned char dig0[Len];
++    bool any_digit = false;
++    for (size_t k = 0; k < Len; k++) {
++        const unsigned char c = static_cast<unsigned char>(a[0].s[k]);
++        if (bad(c)) return -1;
++        const bool d = isdig(c);
++        dig0[k] = static_cast<unsigned char>(d);
++        any_digit = any_digit || d;
++    }
++    for (size_t i = 1; i < n; i++) {
++        std::memcpy(a[i].s, bytes + off[i], Len);
++        a[i].idx = static_cast<uint32_t>(i);
++        for (size_t k = 0; k < Len; k++) {
++            const unsigned char c = static_cast<unsigned char>(a[i].s[k]);
++            if (bad(c)) return -1;
++            const bool d = isdig(c);
++            if (d != static_cast<bool>(dig0[k]) && (d || any_digit)) return -1;
++        }
++    }
++
++    size_t lo = 0;
++    size_t hi = Len;
++    while (lo < hi) {
++        const char c0 = a[0].s[lo];
++        size_t i = 1;
++        for (; i < n; i++) {
++            if (a[i].s[lo] != c0) break;
++        }
++        if (i < n) break;
++        lo++;
++    }
++    while (hi > lo) {
++        const char c0 = a[0].s[hi - 1];
++        size_t i = 1;
++        for (; i < n; i++) {
++            if (a[i].s[hi - 1] != c0) break;
++        }
++        if (i < n) break;
++        hi--;
++    }
++    if (lo == hi) return 0;
++    for (size_t d = hi; d-- > lo;) {
++        unsigned cnt[256];
++        std::memset(cnt, 0, sizeof cnt);
++        for (size_t i = 0; i < n; i++) cnt[static_cast<unsigned char>(a[i].s[d])]++;
++        unsigned pos[256];
++        unsigned sum = 0;
++        for (int c = 0; c < 256; c++) {
++            pos[c] = sum;
++            sum += cnt[c];
++        }
++        for (size_t i = 0; i < n; i++) {
++            const unsigned p = pos[static_cast<unsigned char>(a[i].s[d])]++;
++            b[p] = a[i];
++        }
++        a.swap(b);
++    }
++    for (size_t i = 1; i < n; i++) {
++        if (std::memcmp(a[i - 1].s, a[i].s, Len) == 0) return 0;
++    }
++    order->resize(n);
++    for (size_t i = 0; i < n; i++) (*order)[i] = a[i].idx;
++    return 1;
++}
++
++static int sort_fixed_width_dispatch(size_t len, const char *bytes, const uint32_t *off, size_t n,
++                                     std::vector<uint32_t> *order) {
++    switch (len) {
++        case 1: return sort_fixed_width<1>(bytes, off, n, order);
++        case 2: return sort_fixed_width<2>(bytes, off, n, order);
++        case 3: return sort_fixed_width<3>(bytes, off, n, order);
++        case 4: return sort_fixed_width<4>(bytes, off, n, order);
++        case 5: return sort_fixed_width<5>(bytes, off, n, order);
++        case 6: return sort_fixed_width<6>(bytes, off, n, order);
++        case 7: return sort_fixed_width<7>(bytes, off, n, order);
++        case 8: return sort_fixed_width<8>(bytes, off, n, order);
++        case 9: return sort_fixed_width<9>(bytes, off, n, order);
++        case 10: return sort_fixed_width<10>(bytes, off, n, order);
++        case 11: return sort_fixed_width<11>(bytes, off, n, order);
++        case 12: return sort_fixed_width<12>(bytes, off, n, order);
++        case 13: return sort_fixed_width<13>(bytes, off, n, order);
++        case 14: return sort_fixed_width<14>(bytes, off, n, order);
++        case 15: return sort_fixed_width<15>(bytes, off, n, order);
++        case 16: return sort_fixed_width<16>(bytes, off, n, order);
++        default: return -1;
++    }
++}
++
++// LSD radix over contiguous copies of equal-length names. Unsigned byte order matches memcmp.
++// Returns false when any two names are identical so the caller can use unstable std::sort.
++static bool sort_equal_width_bytes(const char *bytes, const uint32_t *off, size_t n, size_t len,
++                                   std::vector<uint32_t> *order) {
++    thread_local std::vector<char> a;
++    thread_local std::vector<char> b;
++    thread_local std::vector<uint32_t> ia;
++    thread_local std::vector<uint32_t> ib;
++    const size_t nbytes = n * len;
++    if (a.size() < nbytes) a.resize(nbytes);
++    if (b.size() < nbytes) b.resize(nbytes);
++    if (ia.size() < n) ia.resize(n);
++    if (ib.size() < n) ib.resize(n);
++    for (size_t i = 0; i < n; i++) {
++        std::memcpy(a.data() + i * len, bytes + off[i], len);
++        ia[i] = static_cast<uint32_t>(i);
++    }
++    size_t lo = 0;
++    size_t hi = len;
++    while (lo < hi) {
++        const char c0 = a[lo];
++        size_t i = 1;
++        for (; i < n; i++) {
++            if (a[i * len + lo] != c0) break;
++        }
++        if (i < n) break;
++        lo++;
++    }
++    while (hi > lo) {
++        const char c0 = a[hi - 1];
++        size_t i = 1;
++        for (; i < n; i++) {
++            if (a[i * len + (hi - 1)] != c0) break;
++        }
++        if (i < n) break;
++        hi--;
++    }
++    if (lo == hi) return false;
++    for (size_t d = hi; d-- > lo;) {
++        unsigned cnt[256];
++        std::memset(cnt, 0, sizeof cnt);
++        for (size_t i = 0; i < n; i++) cnt[static_cast<unsigned char>(a[i * len + d])]++;
++        unsigned pos[256];
++        unsigned sum = 0;
++        for (int c = 0; c < 256; c++) {
++            pos[c] = sum;
++            sum += cnt[c];
++        }
++        for (size_t i = 0; i < n; i++) {
++            const unsigned char ch = static_cast<unsigned char>(a[i * len + d]);
++            const unsigned p = pos[ch]++;
++            std::memcpy(b.data() + p * len, a.data() + i * len, len);
++            ib[p] = ia[i];
++        }
++        a.swap(b);
++        ia.swap(ib);
++    }
++    for (size_t i = 1; i < n; i++) {
++        if (std::memcmp(a.data() + (i - 1) * len, a.data() + i * len, len) == 0) return false;
++    }
++    order->resize(n);
++    std::copy(ia.begin(), ia.begin() + static_cast<std::ptrdiff_t>(n), order->begin());
++    return true;
++}
++
++static bool glob_sort_packed_ascii_impl(const char *bytes, const uint32_t *off, size_t n,
++                                        std::vector<uint32_t> *order) {
++    if (n < 2 || n > static_cast<size_t>(INT32_MAX)) return false;
++    thread_local std::vector<glob_key_t> raw_keys;
++    const size_t len0 = static_cast<size_t>(off[1] - off[0]);
++    if (len0 >= 1 && len0 <= 16) {
++        bool same = true;
++        for (size_t i = 1; i < n; i++) {
++            if (static_cast<size_t>(off[i + 1] - off[i]) != len0) {
++                same = false;
++                break;
++            }
++        }
++        if (same) {
++            const int rc = sort_fixed_width_dispatch(len0, bytes, off, n, order);
++            if (rc >= 0) return rc == 1;
++        }
++    }
++    size_t eqlen = 0;
++    if (raw_names_have_glob_order(bytes, off, n, &eqlen)) {
++        if (eqlen > 0) return sort_equal_width_bytes(bytes, off, n, eqlen, order);
++        raw_keys.resize(n);
++        for (size_t i = 0; i < n; i++) {
++            const size_t len = static_cast<size_t>(off[i + 1] - off[i]);
++            if (len > 65535) return false;
++            raw_keys[i].off = off[i];
++            raw_keys[i].len = static_cast<uint16_t>(len);
++        }
++        radix_sort_glob_keys(reinterpret_cast<const unsigned char *>(bytes), raw_keys.data(), n, order);
++        const auto *base = reinterpret_cast<const unsigned char *>(bytes);
++        for (size_t i = 1; i < n; i++) {
++            const glob_key_t a = raw_keys[(*order)[i - 1]];
++            const glob_key_t b = raw_keys[(*order)[i]];
++            if (glob_key_cmp(base, a.off, a.len, b.off, b.len) == 0) return false;
++        }
++        return true;
++    }
++    thread_local std::vector<unsigned char> keybuf;
++    thread_local std::vector<glob_key_t> keys;
++    keybuf.clear();
++    keybuf.reserve(n * 12);
++    keys.resize(n);
++    bool saw_upper = false;
++    for (size_t i = 0; i < n; i++) {
++        const size_t len = static_cast<size_t>(off[i + 1] - off[i]);
++        if (!append_glob_sort_key_bytes(bytes + off[i], len, &keybuf, &keys[i].off, &keys[i].len,
++                                        &saw_upper)) {
++            return false;
++        }
++    }
++    if (saw_upper && !ascii_tolower_is_shift()) return false;
++    radix_sort_glob_keys(keybuf.data(), keys.data(), n, order);
++    const unsigned char *base = keybuf.data();
++    for (size_t i = 1; i < n; i++) {
++        const glob_key_t a = keys[(*order)[i - 1]];
++        const glob_key_t b = keys[(*order)[i]];
++        if (glob_key_cmp(base, a.off, a.len, b.off, b.len) == 0) return false;
++    }
++    return true;
++}
++
++// Same order as std::sort with wcsfilecmp_glob, including its tie break on identical strings.
++// Large ASCII listings are ordered with a radix pass over the keys above; anything else (non-ASCII,
++// a weird locale, or identical completion strings) uses the original comparator.
++static void sort_wildcard_completions(completion_list_t &comps) {
++    const size_t n = comps.size();
++    if (n < 2) return;
++    if (n > static_cast<size_t>(INT32_MAX)) {
++        std::sort(comps.begin(), comps.end(), [](const completion_t &a, const completion_t &b) {
++            return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
++        });
++        return;
++    }
++
++    thread_local std::vector<unsigned char> keybuf;
++    thread_local std::vector<glob_key_t> keys;
++    thread_local std::vector<uint32_t> order;
++    thread_local std::vector<char> seen;
++    // Completion texts packed in pre-sort order so the printer can copy names without chasing one
++    // heap string per file. Swapped into the slab on success; capacity sticks around.
++    thread_local std::vector<wchar_t> rawchars;
++    thread_local std::vector<uint32_t> raw_off;
++
++    completion_sorted_text_clear();
++    keybuf.clear();
++    keybuf.reserve(n * 12);
++    rawchars.clear();
++    rawchars.reserve(n * 12);
++    raw_off.resize(n + 1);
++    keys.resize(n);
++    bool saw_upper = false;
++    bool identity = true;
++    bool ok = true;
++    for (size_t i = 0; i < n; i++) {
++        const completion_text &text = comps[i].completion;
++        if (rawchars.size() > UINT32_MAX) {
++            ok = false;
++            break;
++        }
++        raw_off[i] = static_cast<uint32_t>(rawchars.size());
++        rawchars.insert(rawchars.end(), text.begin(), text.end());
++        if (rawchars.size() > static_cast<size_t>(UINT32_MAX)) {
++            ok = false;
++            break;
++        }
++        if (identity && !completion_escape_is_identity(text.data(), text.size(), false)) {
++            identity = false;
++        }
++        if (!append_glob_sort_key(text.c_str(), &keybuf, &keys[i].off, &keys[i].len, &saw_upper)) {
++            ok = false;
++            break;
++        }
++    }
++    if (ok && saw_upper && !ascii_tolower_is_shift()) ok = false;
++    auto plain_sort = [&]() {
++        std::sort(comps.begin(), comps.end(), [](const completion_t &a, const completion_t &b) {
++            return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
++        });
++    };
++    if (!ok) {
++        plain_sort();
++        return;
++    }
++    raw_off[n] = static_cast<uint32_t>(rawchars.size());
++
++    radix_sort_glob_keys(keybuf.data(), keys.data(), n, &order);
++    const unsigned char *base = keybuf.data();
++
++    bool identical = false;
++    for (size_t i = 0; i < n;) {
++        size_t j = i + 1;
++        while (j < n && glob_key_cmp(base, keys[order[i]].off, keys[order[i]].len, keys[order[j]].off,
++                                     keys[order[j]].len) == 0) {
++            j++;
++        }
++        if (j - i > 1) {
++            std::sort(order.begin() + static_cast<std::ptrdiff_t>(i),
++                      order.begin() + static_cast<std::ptrdiff_t>(j),
++                      [&](uint32_t a, uint32_t b) {
++                          return wcsfilecmp_glob(comps[a].completion.c_str(),
++                                                 comps[b].completion.c_str()) < 0;
++                      });
++            for (size_t k = i + 1; k < j; k++) {
++                if (wcsfilecmp_glob(comps[order[k - 1]].completion.c_str(),
++                                    comps[order[k]].completion.c_str()) == 0) {
++                    identical = true;
++                }
++            }
++        }
++        if (identical) break;
++        i = j;
++    }
++    if (identical) {
++        // std::sort is unstable. Identical strings have no comparator order, so match it exactly.
++        plain_sort();
++        return;
++    }
++
++    seen.assign(n, 0);
++    for (size_t i = 0; i < n; i++) {
++        if (seen[i] || order[i] == i) {
++            seen[i] = 1;
++            continue;
++        }
++        completion_t hold = std::move(comps[i]);
++        seen[i] = 1;
++        size_t cur = i;
++        while (order[cur] != i) {
++            comps[cur] = std::move(comps[order[cur]]);
++            seen[cur] = 1;
++            cur = order[cur];
++        }
++        comps[cur] = std::move(hold);
++        seen[cur] = 1;
++    }
++
++#ifndef NDEBUG
++    for (size_t i = 1; i < n; i++) {
++        assert(wcsfilecmp_glob(comps[i - 1].completion.c_str(), comps[i].completion.c_str()) <= 0);
++    }
++    for (size_t i = 0; i < n; i++) {
++        const uint32_t src = order[i];
++        const uint32_t b = raw_off[src];
++        const uint32_t e = raw_off[src + 1];
++        assert(comps[i].completion.size() == static_cast<size_t>(e - b));
++        assert(std::equal(comps[i].completion.begin(), comps[i].completion.end(), rawchars.begin() + b));
++    }
++#endif
++    completion_sorted_text_publish(rawchars, raw_off, order, identity);
++}
++
+ expand_result_t expander_t::stage_wildcards(wcstring path_to_expand, completion_receiver_t *out) {
+     expand_result_t result = expand_result_t::ok;
+ 
+@@ -1069,11 +1668,11 @@ expand_result_t expander_t::stage_wildcards(wcstring path_to_expand, completion_
+             }
+         }
+ 
++        const bool presorted = expanded_recv.presorted();
+         completion_list_t expanded = expanded_recv.take();
+-        std::sort(expanded.begin(), expanded.end(),
+-                  [&](const completion_t &a, const completion_t &b) {
+-                      return wcsfilecmp_glob(a.completion.c_str(), b.completion.c_str()) < 0;
+-                  });
++        // A packed directory listing is already in wcsfilecmp_glob order and published its text
++        // slab. Sorting again would throw that slab away and chase one heap string per name.
++        if (!presorted) sort_wildcard_completions(expanded);
+         if (!out->add_list(std::move(expanded))) {
+             result = expand_result_t::error;
+         }
+@@ -1116,6 +1715,8 @@ void expander_t::unexpand_tildes(const wcstring &input, completion_list_t *compl
+ 
+     // Early out if none qualify.
+     if (std::none_of(completions->begin(), completions->end(), should_process)) return;
++    // Replacing a home directory with '~' changes the text the printer must copy.
++    completion_raw_identity_invalidate();
+ 
+     // Get the username_with_tilde (like ~bert) and expand it into a home directory.
+     size_t tail_idx;
+@@ -1205,6 +1806,11 @@ expand_result_t expander_t::expand_string(wcstring input, completion_receiver_t
+ }
+ }  // namespace
+ 
++bool glob_sort_packed_ascii(const char *bytes, const uint32_t *off, size_t n,
++                            std::vector<uint32_t> *order) {
++    return glob_sort_packed_ascii_impl(bytes, off, n, order);
++}
++
+ expand_result_t expand_string(wcstring input, completion_list_t *out_completions,
+                               expand_flags_t flags, const operation_context_t &ctx,
+                               parse_error_list_t *errors) {
+diff --git a/src/expand.h b/src/expand.h
+index 5649abc..e42ebf3 100644
+--- a/src/expand.h
++++ b/src/expand.h
+@@ -7,6 +7,7 @@
+ 
+ #include "config.h"
+ 
++#include <cstdint>
+ #include <initializer_list>
+ #include <map>
+ #include <string>
+@@ -214,4 +215,11 @@ std::map<wcstring, wcstring> get_abbreviations(const environment_t &vars);
+ // Terrible hacks
+ bool fish_xdm_login_hack_hack_hack_hack(std::vector<std::string> *cmds, int argc,
+                                         const char *const *argv);
++
++/// Order `n` ASCII names packed in `bytes` at `off[0..n]` the way `wcsfilecmp_glob` would.
++/// On success `(*order)[i]` is the source index of sorted position `i`.
++/// Returns false when a name is not plain ASCII, case-folding is not a simple shift, or two keys
++/// tie (the caller must use `wcsfilecmp_glob`, which breaks those ties on the original strings).
++bool glob_sort_packed_ascii(const char *bytes, const uint32_t *off, size_t n,
++                            std::vector<uint32_t> *order);
+ #endif
+diff --git a/src/util.cpp b/src/util.cpp
+index fae9d9e..42acedd 100644
+--- a/src/util.cpp
++++ b/src/util.cpp
+@@ -3,193 +3,7 @@
+ 
+ #include "util.h"
+ 
+-#include <stddef.h>
+ #include <sys/time.h>
+-#include <wctype.h>
+-
+-#include <cwchar>
+-
+-#include "common.h"
+-#include "fallback.h"  // IWYU pragma: keep
+-#include "wutil.h"     // IWYU pragma: keep
+-
+-// Compare the strings to see if they begin with an integer that can be compared and return the
+-// result of that comparison.
+-static int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
+-    const wchar_t *a1 = *a;
+-    const wchar_t *b1 = *b;
+-
+-    // Ignore leading 0s.
+-    while (*a1 == L'0') a1++;
+-    while (*b1 == L'0') b1++;
+-
+-    int ret = 0;
+-
+-    while (true) {
+-        if (iswdigit(*a1) && iswdigit(*b1)) {
+-            // We keep the cmp value for the
+-            // first differing digit.
+-            //
+-            // If the numbers have the same length, that's the value.
+-            if (ret == 0) {
+-                // Comparing the string value is the same as numerical
+-                // for wchar_t digits!
+-                if (*a1 > *b1) ret = 1;
+-                if (*b1 > *a1) ret = -1;
+-            }
+-        } else {
+-            // We don't have negative numbers and we only allow ints,
+-            // and we have already skipped leading zeroes,
+-            // so the longer number is larger automatically.
+-            if (iswdigit(*a1)) ret = 1;
+-            if (iswdigit(*b1)) ret = -1;
+-            break;
+-        }
+-        a1++;
+-        b1++;
+-    }
+-
+-    // For historical reasons, we skip trailing whitespace
+-    // like fish_wcstol does!
+-    // This is used in sorting globs, and that's supposed to be stable.
+-    while (iswspace(*a1)) a1++;
+-    while (iswspace(*b1)) b1++;
+-    *a = a1;
+-    *b = b1;
+-    return ret;
+-}
+-
+-/// Compare two strings, representing file names, using "natural" ordering. This means that letter
+-/// case is ignored. It also means that integers in each string are compared based on the decimal
+-/// value rather than the string representation. It only handles base 10 integers and they can
+-/// appear anywhere in each string, including multiple integers. This means that a file name like
+-/// "0xAF0123" is treated as the literal "0xAF" followed by the integer 123.
+-///
+-/// The intent is to ensure that file names like "file23" and "file5" are sorted so that the latter
+-/// appears before the former.
+-///
+-/// This does not handle esoterica like Unicode combining characters. Nor does it use collating
+-/// sequences. Which means that an ASCII "A" will be less than an equivalent character with a higher
+-/// Unicode code point. In part because doing so is really hard without the help of something like
+-/// the ICU library. But also because file names might be in a different encoding than is used by
+-/// the current fish process which results in weird situations. This is basically a best effort
+-/// implementation that will do the right thing 99.99% of the time.
+-///
+-/// Returns: -1 if a < b, 0 if a == b, 1 if a > b.
+-int wcsfilecmp(const wchar_t *a, const wchar_t *b) {
+-    assert(a && b && "Null parameter");
+-    const wchar_t *orig_a = a;
+-    const wchar_t *orig_b = b;
+-    int retval = 0;  // assume the strings will be equal
+-
+-    while (*a && *b) {
+-        if (iswdigit(*a) && iswdigit(*b)) {
+-            retval = wcsfilecmp_leading_digits(&a, &b);
+-            // If we know the strings aren't logically equal or we've reached the end of one or both
+-            // strings we can stop iterating over the chars in each string.
+-            if (retval || *a == 0 || *b == 0) break;
+-        }
+-
+-        // Fast path: Skip towupper.
+-        if (*a == *b) {
+-            a++;
+-            b++;
+-            continue;
+-        }
+-
+-        wint_t al = towupper(*a);
+-        wint_t bl = towupper(*b);
+-        // Sort dashes after Z - see #5634
+-        if (al == L'-') al = L'[';
+-        if (bl == L'-') bl = L'[';
+-
+-        if (al < bl) {
+-            retval = -1;
+-            break;
+-        } else if (al > bl) {
+-            retval = 1;
+-            break;
+-        } else {
+-            a++;
+-            b++;
+-        }
+-    }
+-
+-    if (retval != 0) return retval;  // we already know the strings aren't logically equal
+-
+-    if (*a == 0) {
+-        if (*b == 0) {
+-            // The strings are logically equal. They may or may not be the same length depending on
+-            // whether numbers were present but that doesn't matter. Disambiguate strings that
+-            // differ by letter case or length. We don't bother optimizing the case where the file
+-            // names are literally identical because that won't occur given how this function is
+-            // used. And even if it were to occur (due to being reused in some other context) it
+-            // would be so rare that it isn't worth optimizing for.
+-            retval = std::wcscmp(orig_a, orig_b);
+-            return retval < 0 ? -1 : retval == 0 ? 0 : 1;
+-        }
+-        return -1;  // string a is a prefix of b and b is longer
+-    }
+-
+-    assert(*b == 0);
+-    return 1;  // string b is a prefix of a and a is longer
+-}
+-
+-/// wcsfilecmp, but frozen in time for glob usage.
+-int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b) {
+-    assert(a && b && "Null parameter");
+-    const wchar_t *orig_a = a;
+-    const wchar_t *orig_b = b;
+-    int retval = 0;  // assume the strings will be equal
+-
+-    while (*a && *b) {
+-        if (iswdigit(*a) && iswdigit(*b)) {
+-            retval = wcsfilecmp_leading_digits(&a, &b);
+-            // If we know the strings aren't logically equal or we've reached the end of one or both
+-            // strings we can stop iterating over the chars in each string.
+-            if (retval || *a == 0 || *b == 0) break;
+-        }
+-
+-        // Fast path: Skip towlower.
+-        if (*a == *b) {
+-            a++;
+-            b++;
+-            continue;
+-        }
+-
+-        wint_t al = towlower(*a);
+-        wint_t bl = towlower(*b);
+-        if (al < bl) {
+-            retval = -1;
+-            break;
+-        } else if (al > bl) {
+-            retval = 1;
+-            break;
+-        } else {
+-            a++;
+-            b++;
+-        }
+-    }
+-
+-    if (retval != 0) return retval;  // we already know the strings aren't logically equal
+-
+-    if (*a == 0) {
+-        if (*b == 0) {
+-            // The strings are logically equal. They may or may not be the same length depending on
+-            // whether numbers were present but that doesn't matter. Disambiguate strings that
+-            // differ by letter case or length. We don't bother optimizing the case where the file
+-            // names are literally identical because that won't occur given how this function is
+-            // used. And even if it were to occur (due to being reused in some other context) it
+-            // would be so rare that it isn't worth optimizing for.
+-            retval = wcscmp(orig_a, orig_b);
+-            return retval < 0 ? -1 : retval == 0 ? 0 : 1;
+-        }
+-        return -1;  // string a is a prefix of b and b is longer
+-    }
+-
+-    assert(*b == 0);
+-    return 1;  // string b is a prefix of a and a is longer
+-}
+ 
+ /// Return microseconds since the epoch.
+ long long get_time() {
+diff --git a/src/util.h b/src/util.h
+index 5cfb712..e102d1c 100644
+--- a/src/util.h
++++ b/src/util.h
+@@ -2,6 +2,11 @@
+ #ifndef FISH_UTIL_H
+ #define FISH_UTIL_H
+ 
++#include <cwchar>
++#include <wctype.h>
++
++#include <cassert>
++
+ /// Compares two wide character strings with an (arguably) intuitive ordering. This function tries
+ /// to order strings in a way which is intuitive to humans with regards to sorting strings
+ /// containing numbers.
+@@ -29,10 +34,135 @@
+ /// a 'file1' and 'File1' will not be considered identical, and hence their internal sort order is
+ /// not arbitrary, but the names 'file1', 'File2' and 'file3' will still be sorted in the order
+ /// given above.
+-int wcsfilecmp(const wchar_t *a, const wchar_t *b);
++
++// iswdigit/iswspace are locale calls and dominate natural-order sorts of large directories.
++// For the ASCII range they have fixed answers in every locale fish supports (Unicode / POSIX):
++// digits are '0'-'9', and the only ASCII spaces are the six C-locale whitespace characters.
++static inline bool fast_iswdigit(wchar_t c) {
++    if (c >= L'0' && c <= L'9') return true;
++    if (c >= 0 && c < 128) return false;
++    return iswdigit(c);
++}
++
++static inline bool fast_iswspace(wchar_t c) {
++    if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\r' || c == L'\v' || c == L'\f') return true;
++    if (c >= 0 && c < 128) return false;
++    return iswspace(c);
++}
++
++// Compare the strings to see if they begin with an integer that can be compared and return the
++// result of that comparison.
++static inline int wcsfilecmp_leading_digits(const wchar_t **a, const wchar_t **b) {
++    const wchar_t *a1 = *a;
++    const wchar_t *b1 = *b;
++
++    // Ignore leading 0s.
++    while (*a1 == L'0') a1++;
++    while (*b1 == L'0') b1++;
++
++    int ret = 0;
++
++    while (true) {
++        if (fast_iswdigit(*a1) && fast_iswdigit(*b1)) {
++            // We keep the cmp value for the
++            // first differing digit.
++            //
++            // If the numbers have the same length, that's the value.
++            if (ret == 0) {
++                // Comparing the string value is the same as numerical
++                // for wchar_t digits!
++                if (*a1 > *b1) ret = 1;
++                if (*b1 > *a1) ret = -1;
++            }
++        } else {
++            // We don't have negative numbers and we only allow ints,
++            // and we have already skipped leading zeroes,
++            // so the longer number is larger automatically.
++            if (fast_iswdigit(*a1)) ret = 1;
++            if (fast_iswdigit(*b1)) ret = -1;
++            break;
++        }
++        a1++;
++        b1++;
++    }
++
++    // For historical reasons, we skip trailing whitespace
++    // like fish_wcstol does!
++    // This is used in sorting globs, and that's supposed to be stable.
++    while (fast_iswspace(*a1)) a1++;
++    while (fast_iswspace(*b1)) b1++;
++    *a = a1;
++    *b = b1;
++    return ret;
++}
++
++static inline int wcsfilecmp_impl(const wchar_t *a, const wchar_t *b, bool use_upper) {
++    assert(a && b && "Null parameter");
++    const wchar_t *orig_a = a;
++    const wchar_t *orig_b = b;
++    int retval = 0;  // assume the strings will be equal
++
++    while (*a && *b) {
++        if (fast_iswdigit(*a) && fast_iswdigit(*b)) {
++            retval = wcsfilecmp_leading_digits(&a, &b);
++            // If we know the strings aren't logically equal or we've reached the end of one or both
++            // strings we can stop iterating over the chars in each string.
++            if (retval || *a == 0 || *b == 0) break;
++        }
++
++        // Fast path: Skip case folding.
++        if (*a == *b) {
++            a++;
++            b++;
++            continue;
++        }
++
++        wint_t al = use_upper ? towupper(*a) : towlower(*a);
++        wint_t bl = use_upper ? towupper(*b) : towlower(*b);
++        // Sort dashes after Z - see #5634. Glob ordering (use_upper == false) does not.
++        if (use_upper) {
++            if (al == L'-') al = L'[';
++            if (bl == L'-') bl = L'[';
++        }
++
++        if (al < bl) {
++            retval = -1;
++            break;
++        } else if (al > bl) {
++            retval = 1;
++            break;
++        } else {
++            a++;
++            b++;
++        }
++    }
++
++    if (retval != 0) return retval;  // we already know the strings aren't logically equal
++
++    if (*a == 0) {
++        if (*b == 0) {
++            // The strings are logically equal. They may or may not be the same length depending on
++            // whether numbers were present but that doesn't matter. Disambiguate strings that
++            // differ by letter case or length. We don't bother optimizing the case where the file
++            // names are literally identical because that won't occur given how this function is
++            // used. And even if it were to occur (due to being reused in some other context) it
++            // would be so rare that it isn't worth optimizing for.
++            retval = std::wcscmp(orig_a, orig_b);
++            return retval < 0 ? -1 : retval == 0 ? 0 : 1;
++        }
++        return -1;  // string a is a prefix of b and b is longer
++    }
++
++    assert(*b == 0);
++    return 1;  // string b is a prefix of a and a is longer
++}
++
++inline int wcsfilecmp(const wchar_t *a, const wchar_t *b) { return wcsfilecmp_impl(a, b, true); }
+ 
+ /// wcsfilecmp, but frozen in time for glob usage.
+-int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b);
++inline int wcsfilecmp_glob(const wchar_t *a, const wchar_t *b) {
++    return wcsfilecmp_impl(a, b, false);
++}
+ 
+ /// Get the current time in microseconds since Jan 1, 1970.
+ long long get_time();
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..08520c3 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdint.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -30,6 +31,28 @@
+ #include "wcstringutil.h"
+ #include "wutil.h"  // IWYU pragma: keep
+ 
++// Directory names are almost always ASCII. Build the wide string into a recycled buffer so a
++// large listing does not malloc once per file. Non-ASCII falls back to str2wcstring.
++static wcstring wcstring_from_dirent_name(const char *narrow) {
++    wcstring name = completion_string_acquire();
++    const char *p = narrow;
++    for (; *p != '\0'; p++) {
++        if (static_cast<unsigned char>(*p) >= 128) {
++            completion_string_recycle(name);
++            return str2wcstring(narrow);
++        }
++    }
++    const size_t n = static_cast<size_t>(p - narrow);
++    const size_t old = name.size();
++    // Callers may append a trailing slash. Reserve it so that does not allocate.
++    name.reserve(old + n + 1);
++    name.resize(old + n);
++    for (size_t i = 0; i < n; i++) {
++        name[old + i] = static_cast<unsigned char>(narrow[i]);
++    }
++    return name;
++}
++
+ /// Finds an internal (ANY_STRING, etc.) style wildcard, or wcstring::npos.
+ static size_t wildcard_find(const wchar_t *wc) {
+     for (size_t i = 0; wc[i] != L'\0'; i++) {
+@@ -430,24 +453,127 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+     return COMPLETE_FILE_DESC;
+ }
+ 
++// dirent::d_type values, or DT_UNKNOWN when the type is not known / not trustworthy.
++// Stat can be skipped when the type already answers the question we would stat to ask.
++#ifndef DT_UNKNOWN
++#define DT_UNKNOWN 0
++#endif
++
++static bool dtype_known_dir(unsigned char t) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    return t == DT_DIR;
++#else
++    (void)t;
++    return false;
++#endif
++}
++
++// True for types that are definitely not directories and not symlinks (so not "maybe a directory").
++static bool dtype_known_not_dir(unsigned char t) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    switch (t) {
++        case DT_REG:
++        case DT_FIFO:
++        case DT_SOCK:
++        case DT_CHR:
++        case DT_BLK:
++            return true;
++        default:
++            return false;
++    }
++#else
++    (void)t;
++    return false;
++#endif
++}
++
++// True for types that cannot be executable regular files (symlinks and unknown still might).
++static bool dtype_known_not_executable(unsigned char t) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    switch (t) {
++        case DT_DIR:
++        case DT_FIFO:
++        case DT_SOCK:
++        case DT_CHR:
++        case DT_BLK:
++            return true;
++        default:
++            return false;
++    }
++#else
++    (void)t;
++    return false;
++#endif
++}
++
++// opendir needs only read permission; stat of children needs search (+x). If search is denied,
++// lstat fails and a DT_DIR entry must not be reported as a directory. faccessat as root succeeds
++// even without +x, which matches root's stat also succeeding.
++static bool directory_type_is_trustworthy(int dir_fd) {
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    if (dir_fd < 0) return false;
++    return faccessat(dir_fd, ".", X_OK, 0) == 0;
++#else
++    (void)dir_fd;
++    return false;
++#endif
++}
++
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+ /// up. Note that the filename came from a readdir() call, so we know it exists.
++///
++/// \p dir_fd and \p narrow_name, when set, are used to stat via fstatat instead of building a wide
++/// absolute path. \p d_type is DT_UNKNOWN if the file type is not already known.
+ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
+                                               const wchar_t *wc, expand_flags_t expand_flags,
+-                                              completion_receiver_t *out) {
++                                              completion_receiver_t *out, int dir_fd,
++                                              const char *narrow_name, unsigned char d_type) {
++    const bool need_directory = expand_flags & expand_flag::directories_only;
++    const bool executables_only = expand_flags & expand_flag::executables_only;
++    const bool want_desc = expand_flags & expand_flag::gen_descriptions;
++
++    // Reject impossible types before matching or stating. wildcard_complete(..., nullptr) has no
++    // side effects, so skipping it does not change the completion list.
++    if (need_directory && dtype_known_not_dir(d_type)) return false;
++    if (executables_only && dtype_known_not_executable(d_type)) return false;
++
+     // Check if it will match before stat().
+     if (wildcard_complete(filename, wc, {}, nullptr, expand_flags, 0) != wildcard_result_t::match) {
+         return false;
+     }
+ 
++    // Known directory: the only thing stat would tell us is the description, which is constant,
++    // and that it is not a regular file (so it fails executables_only, already handled).
++    const bool known_dir = dtype_known_dir(d_type);
++    if (known_dir && !want_desc) {
++        return wildcard_complete(filename + L'/', wc, const_desc(wcstring()), out, expand_flags,
++                                 COMPLETE_NO_SPACE) == wildcard_result_t::match;
++    }
++
++    // Known non-directory, and we don't need mode bits or a description. Not a directory, so no
++    // trailing slash.
++    if (dtype_known_not_dir(d_type) && !executables_only && !want_desc) {
++        return wildcard_complete(filename, wc, const_desc(wcstring()), out, expand_flags, 0) ==
++               wildcard_result_t::match;
++    }
++
+     struct stat lstat_buf = {}, stat_buf = {};
+     int stat_res = -1;
+     int stat_errno = 0;
+-    int lstat_res = lwstat(filepath, &lstat_buf);
++    int lstat_res;
++    if (dir_fd >= 0 && narrow_name != nullptr) {
++        lstat_res = fstatat(dir_fd, narrow_name, &lstat_buf, AT_SYMLINK_NOFOLLOW);
++    } else {
++        lstat_res = lwstat(filepath, &lstat_buf);
++    }
+     if (lstat_res >= 0) {
+         if (S_ISLNK(lstat_buf.st_mode)) {
+-            stat_res = wstat(filepath, &stat_buf);
++            if (dir_fd >= 0 && narrow_name != nullptr) {
++                stat_res = fstatat(dir_fd, narrow_name, &stat_buf, 0);
++            } else {
++                stat_res = wstat(filepath, &stat_buf);
++            }
+ 
+             if (stat_res < 0) {
+                 // In order to differentiate between e.g. broken symlinks and symlink loops, we also
+@@ -461,15 +587,13 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     }
+ 
+     const long long file_size = stat_res == 0 ? stat_buf.st_size : 0;
+-    const bool is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
++    const bool is_directory = known_dir || (stat_res == 0 && S_ISDIR(stat_buf.st_mode));
+     const bool is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
+ 
+-    const bool need_directory = expand_flags & expand_flag::directories_only;
+     if (need_directory && !is_directory) {
+         return false;
+     }
+ 
+-    const bool executables_only = expand_flags & expand_flag::executables_only;
+     if (executables_only && (!is_executable || fast_waccess(stat_buf, X_OK) != 0)) {
+         return false;
+     }
+@@ -481,12 +605,16 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+ 
+     // Compute the description.
+     wcstring desc;
+-    if (expand_flags & expand_flag::gen_descriptions) {
+-        desc = file_get_desc(lstat_res, lstat_buf, stat_res, stat_buf, stat_errno);
++    if (want_desc) {
++        if (known_dir) {
++            desc = COMPLETE_DIRECTORY_DESC;
++        } else {
++            desc = file_get_desc(lstat_res, lstat_buf, stat_res, stat_buf, stat_errno);
+ 
+-        if (!is_directory && !is_executable && file_size >= 0) {
+-            if (!desc.empty()) desc.append(L", ");
+-            desc.append(format_size(file_size));
++            if (!is_directory && !is_executable && file_size >= 0) {
++                if (!desc.empty()) desc.append(L", ");
++                desc.append(format_size(file_size));
++            }
+         }
+     }
+ 
+@@ -618,20 +746,45 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
++    // Empty-wildcard completion of a file whose type is already known. The match is a same-case
++    // prefix (the empty string prefixes everything) and the completion text is the filename,
++    // with a trailing slash for directories. This matches wildcard_complete() for wc == L"".
++    void add_fast_completion(completion_text &&comp, bool is_directory) {
++        constexpr auto match = string_fuzzy_match_t(string_fuzzy_match_t::contain_type_t::prefix,
++                                                    string_fuzzy_match_t::case_fold_t::samecase);
++        complete_flags_t cflags = is_directory ? COMPLETE_NO_SPACE : 0;
++        if (!this->resolved_completions->add(
++                completion_t(std::move(comp), wcstring(), match, cflags))) {
++            this->did_overflow = true;
++        } else {
++            this->did_add = true;
++        }
++    }
++
+     void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
+-                                   const wcstring &wildcard, const wcstring &prefix) {
++                                   const wcstring &wildcard, const wcstring &prefix, int dir_fd,
++                                   const char *narrow_name, unsigned char d_type) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
+-
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        // The absolute path is only needed to stat when we have no dirfd, and to descend a unique
++        // hierarchy for cd autosuggestions. The directory was already opened (and, for cd,
++        // normalized), so fstatat(dirfd, name) sees the same file as lstat of the full path.
++        const bool need_abs =
++            (dir_fd < 0 || narrow_name == nullptr) ||
++            bool(flags & expand_flag::special_for_cd_autosuggestion);
++        wcstring abs_path;
++        if (need_abs) {
++            abs_path = this->working_directory;
++            append_path_component(abs_path, filepath);
++            // We must normalize the path to allow 'cd ..' to operate on logical paths.
++            if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        }
+ 
+         size_t before = this->resolved_completions->size();
+         if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
+-                                              this->resolved_completions)) {
++                                              this->resolved_completions, dir_fd, narrow_name,
++                                              d_type)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+             // Note that prepend_token_prefix is a no-op unless COMPLETE_REPLACES_TOKEN is set
+@@ -675,6 +828,10 @@ class wildcard_expander_t {
+         return wopendir(path);
+     }
+ 
++    // Collect every fast-path name, sort the bytes, then build wcstrings in sorted order.
++    // Returns false after rewinddir() when some entry needs the slow path.
++    bool expand_trailing_slash_packed(DIR *dir);
++
+    public:
+     wildcard_expander_t(wcstring wd, expand_flags_t f, cancel_checker_t cancel_checker,
+                         completion_receiver_t *r)
+@@ -703,6 +860,169 @@ class wildcard_expander_t {
+     }
+ };
+ 
++// ASCII bytes that escape_string would leave unchanged. Non-ASCII is rejected by the packed reader.
++static bool ascii_bytes_are_identity_completion(const char *s, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        const unsigned char c = static_cast<unsigned char>(s[i]);
++        if (c < 32 || c >= 127) return false;
++        switch (c) {
++            case '\\':
++            case '\'':
++            case '&':
++            case '$':
++            case ' ':
++            case '#':
++            case '<':
++            case '>':
++            case '(':
++            case ')':
++            case '[':
++            case ']':
++            case '{':
++            case '}':
++            case '?':
++            case '*':
++            case '|':
++            case ';':
++            case '"':
++            case '%':
++            case '~':
++                return false;
++            default:
++                break;
++        }
++    }
++    return true;
++}
++
++bool wildcard_expander_t::expand_trailing_slash_packed(DIR *dir) {
++    thread_local std::vector<char> bytes;
++    thread_local std::vector<uint32_t> offs;
++    thread_local std::vector<char> is_dir;
++    bytes.clear();
++    offs.clear();
++    offs.push_back(0);
++    is_dir.clear();
++
++    const int dir_fd = dirfd(dir);
++    const bool trust_dtype = directory_type_is_trustworthy(dir_fd);
++    const bool dirs_only = flags & expand_flag::directories_only;
++    const bool exec_only = flags & expand_flag::executables_only;
++    size_t cancel_tick = 0;
++    bool pure = true;
++    while (!this->did_overflow && pure) {
++        if ((++cancel_tick & 31) == 0 && interrupted_or_overflowed()) break;
++        struct dirent *dent = readdir(dir);
++        if (!dent) break;
++        const char *narrow = dent->d_name;
++        if (narrow[0] == '\0' || narrow[0] == '.') continue;
++
++        unsigned char dtype = DT_UNKNOWN;
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++        if (trust_dtype) dtype = dent->d_type;
++#endif
++        bool as_dir = false;
++        if (dtype_known_dir(dtype)) {
++            as_dir = true;
++        } else if (!dirs_only && dtype_known_not_dir(dtype)) {
++            as_dir = false;
++        } else if (dirs_only && dtype_known_not_dir(dtype)) {
++            continue;
++        } else if (exec_only && dtype_known_not_executable(dtype)) {
++            continue;
++        } else {
++            pure = false;
++            break;
++        }
++        const auto *raw = reinterpret_cast<const unsigned char *>(narrow);
++        size_t nlen = 0;
++        for (; raw[nlen] != 0; nlen++) {
++            if (raw[nlen] >= 128) {
++                pure = false;
++                break;
++            }
++        }
++        if (!pure) break;
++        const size_t extra = nlen + (as_dir ? 1 : 0);
++        if (bytes.size() + extra > static_cast<size_t>(UINT32_MAX)) {
++            pure = false;
++            break;
++        }
++        bytes.insert(bytes.end(), narrow, narrow + nlen);
++        if (as_dir) bytes.push_back('/');
++        offs.push_back(static_cast<uint32_t>(bytes.size()));
++        is_dir.push_back(static_cast<char>(as_dir));
++    }
++    if (!pure) {
++        rewinddir(dir);
++        return false;
++    }
++    // Latch a cancellation that arrived during the sampled checks. Partial names are discarded;
++    // the caller reports cancel and drops this receiver.
++    interrupted_or_overflowed();
++    if (this->did_interrupt) return true;
++
++    const size_t n = is_dir.size();
++    const size_t room = this->resolved_completions->spare();
++    const bool was_empty = this->resolved_completions->empty();
++    auto emit_readdir_order = [&](size_t count) {
++        for (size_t i = 0; i < count; i++) {
++            const uint32_t b = offs[i];
++            const uint32_t e = offs[i + 1];
++            const size_t len = static_cast<size_t>(e - b);
++            if (!this->resolved_completions->add_ascii_completion(bytes.data() + b, len,
++                                                                 is_dir[i] != 0)) {
++                this->did_overflow = true;
++                break;
++            }
++            this->did_add = true;
++        }
++    };
++    if (n > room) {
++        emit_readdir_order(room);
++        this->did_overflow = true;
++        return true;
++    }
++    if (n < 2) {
++        emit_readdir_order(n);
++        return true;
++    }
++
++    thread_local std::vector<uint32_t> order;
++    const bool sorted = glob_sort_packed_ascii(bytes.data(), offs.data(), n, &order);
++    if (!sorted) {
++        emit_readdir_order(n);
++        return true;
++    }
++
++    this->resolved_completions->reserve(this->resolved_completions->size() + n);
++    bool identity = true;
++    for (size_t i = 0; i < n; i++) {
++        const uint32_t src = order[i];
++        const uint32_t b = offs[src];
++        const uint32_t e = offs[src + 1];
++        const size_t len = static_cast<size_t>(e - b);
++        const char *name = bytes.data() + b;
++        if (identity && !ascii_bytes_are_identity_completion(name, len)) identity = false;
++        if (!this->resolved_completions->add_ascii_completion(name, len, is_dir[src] != 0)) {
++            this->did_overflow = true;
++            break;
++        }
++        this->did_add = true;
++    }
++    if (!this->did_overflow) {
++        // Texts live in the completion objects (inline, already sorted). The printer copies those
++        // directly; a second wchar slab would just write each name again.
++        if (was_empty && identity) {
++            completion_note_raw_identity(n, true);
++        } else {
++            completion_raw_identity_invalidate();
++        }
++        if (was_empty) this->resolved_completions->mark_presorted();
++    }
++    return true;
++}
++
+ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const wcstring &prefix) {
+     if (interrupted_or_overflowed()) {
+         return;
+@@ -716,14 +1036,64 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         }
+     } else {
+         // Trailing slashes and accepting incomplete, e.g. `echo /xyz/<tab>`. Everything is added.
++        // The wildcard is empty, so every non-hidden name matches as a prefix.
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
+-            wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
+-                if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
++            const int dir_fd = dirfd(dir);
++            const bool trust_dtype = directory_type_is_trustworthy(dir_fd);
++            const bool dirs_only = flags & expand_flag::directories_only;
++            const bool exec_only = flags & expand_flag::executables_only;
++            const bool want_desc = flags & expand_flag::gen_descriptions;
++            // Fast path: no description, no execute-bit test, no fuzzy ancestor rewriting the
++            // token, and no cd-autosuggest descent. Completions are just the filename.
++            const bool fast_ok = !want_desc && !exec_only && !this->has_fuzzy_ancestor &&
++                                 !(flags & expand_flag::special_for_cd_autosuggestion);
++            if (fast_ok) {
++                struct stat st;
++                // Directory nlink is 2 + subdirectory count on common Linux filesystems, and a
++                // small constant otherwise. Reserving it avoids geometric growth for `cd`.
++                if (fstat(dir_fd, &st) == 0 && st.st_nlink > 2 && st.st_nlink < 1000000) {
++                    this->resolved_completions->reserve(this->resolved_completions->size() +
++                                                        static_cast<size_t>(st.st_nlink));
+                 }
+             }
++            // Sorted byte collection avoids building a wcstring per name before we know the order.
++            // Anything the fast path cannot classify falls back to the loop below.
++            bool packed_done = false;
++            if (fast_ok) packed_done = this->expand_trailing_slash_packed(dir);
++            // Cancellation is sampled. Checking it on every entry goes through std::function and
++            // shows up on large listings; a short delay does not change the uninterrupted result.
++            size_t cancel_tick = 0;
++            while (!packed_done && !this->did_overflow) {
++                if ((++cancel_tick & 31) == 0 && interrupted_or_overflowed()) break;
++                struct dirent *dent = readdir(dir);
++                if (!dent) break;
++                const char *narrow = dent->d_name;
++                if (narrow[0] == '\0' || narrow[0] == '.') continue;
++
++                unsigned char dtype = DT_UNKNOWN;
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++                if (trust_dtype) dtype = dent->d_type;
++#endif
++                if (fast_ok && dtype_known_dir(dtype)) {
++                    wcstring name = wcstring_from_dirent_name(narrow);
++                    name.push_back(L'/');
++                    this->add_fast_completion(completion_text(std::move(name)), true);
++                    continue;
++                }
++                if (fast_ok && !dirs_only && dtype_known_not_dir(dtype)) {
++                    this->add_fast_completion(completion_text(wcstring_from_dirent_name(narrow)), false);
++                    continue;
++                }
++                if (dirs_only && dtype_known_not_dir(dtype)) continue;
++                if (exec_only && dtype_known_not_executable(dtype)) continue;
++
++                wcstring name = wcstring_from_dirent_name(narrow);
++                this->try_add_completion_result(base_dir + name, name, L"", prefix, dir_fd, narrow,
++                                                dtype);
++            }
++            // Latch a cancellation that arrived during the sampled checks.
++            if (!packed_done) interrupted_or_overflowed();
+             closedir(dir);
+         }
+     }
+@@ -835,10 +1205,27 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ 
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
+-    wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
+-        if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
++    const int dir_fd = dirfd(base_dir_fp);
++    const bool trust_dtype = directory_type_is_trustworthy(dir_fd);
++    const bool for_completions = flags & expand_flag::for_completions;
++    const bool dirs_only = for_completions && (flags & expand_flag::directories_only);
++    const bool exec_only = for_completions && (flags & expand_flag::executables_only);
++    while (!interrupted_or_overflowed()) {
++        struct dirent *dent = readdir(base_dir_fp);
++        if (!dent) break;
++        const char *narrow = dent->d_name;
++        unsigned char dtype = DT_UNKNOWN;
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++        if (trust_dtype) dtype = dent->d_type;
++#endif
++        // Skip entries that cannot match before paying for a wide-string conversion.
++        if (dirs_only && dtype_known_not_dir(dtype)) continue;
++        if (exec_only && dtype_known_not_executable(dtype)) continue;
++
++        wcstring name_str = wcstring_from_dirent_name(narrow);
++        if (for_completions) {
++            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix, dir_fd,
++                                            narrow, dtype);
+         } else {
+             // Normal wildcard expansion, not for completions.
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+diff --git a/src/wutil.cpp b/src/wutil.cpp
+index 406dc00..83dad49 100644
+--- a/src/wutil.cpp
++++ b/src/wutil.cpp
+@@ -467,10 +467,11 @@ int wrename(const wcstring &old, const wcstring &newv) {
+ }
+ 
+ ssize_t wwrite_to_fd(const wchar_t *input, size_t input_len, int fd) {
+-    // Accumulate data in a local buffer.
+-    char accum[512];
++    // Accumulate data in a local buffer. Large directory completions write tens of kilobytes;
++    // a 512-byte buffer plus a wcrtomb() per character dominates that.
++    char accum[16384];
+     size_t accumlen{0};
+-    constexpr size_t maxaccum = sizeof accum / sizeof *accum;
++    constexpr size_t maxaccum = sizeof accum;
+ 
+     // Helper to perform a write to 'fd', looping as necessary.
+     // \return true on success, false on error.
+@@ -490,30 +491,82 @@ ssize_t wwrite_to_fd(const wchar_t *input, size_t input_len, int fd) {
+ 
+     // Helper to flush the accumulation buffer.
+     auto flush_accum = [&] {
++        if (accumlen == 0) return true;
+         if (!do_write(accum, accumlen)) return false;
+         accumlen = 0;
+         return true;
+     };
+ 
+-    bool success = wcs2string_callback(input, input_len, [&](const char *buff, size_t len) {
++    auto append_bytes = [&](const char *buff, size_t len) {
+         if (len + accumlen > maxaccum) {
+-            // We have to flush.
+-            // Note this modifies 'accumlen'.
+             if (!flush_accum()) return false;
+         }
+         if (len + accumlen <= maxaccum) {
+-            // Accumulate more.
+-            memmove(accum + accumlen, buff, len);
++            memcpy(accum + accumlen, buff, len);
+             accumlen += len;
+             return true;
++        }
++        // Too much data to even fit, just write it immediately.
++        return do_write(buff, len);
++    };
++
++    // wcs2string_callback() invokes its function once per character and calls wcrtomb() even for
++    // ASCII. Fish only supports ASCII-superset locales, so a run of ASCII code points (while the
++    // conversion state is initial) is emitted as those bytes. Everything else matches
++    // wcs2string_callback(), including skipping INTERNAL_SEPARATOR.
++    mbstate_t state = {};
++    char converted[MB_LEN_MAX];
++    for (size_t i = 0; i < input_len;) {
++        wchar_t wc = input[i];
++        if (wc >= 0 && wc < 128 && std::mbsinit(&state)) {
++            size_t run_end = i + 1;
++            while (run_end < input_len) {
++                wchar_t c = input[run_end];
++                if (c < 0 || c >= 128) break;
++                run_end++;
++            }
++            while (i < run_end) {
++                size_t room = maxaccum - accumlen;
++                if (room == 0) {
++                    if (!flush_accum()) return -1;
++                    room = maxaccum;
++                }
++                size_t take = run_end - i;
++                if (take > room) take = room;
++                for (size_t k = 0; k < take; k++) {
++                    accum[accumlen + k] = static_cast<char>(input[i + k]);
++                }
++                accumlen += take;
++                i += take;
++            }
++            continue;
++        }
++
++        if (wc == INTERNAL_SEPARATOR) {
++            i++;
++            continue;
++        }
++        if (wc >= ENCODE_DIRECT_BASE && wc < ENCODE_DIRECT_BASE + 256) {
++            converted[0] = static_cast<char>(wc - ENCODE_DIRECT_BASE);
++            if (!append_bytes(converted, 1)) return -1;
++        } else if (MB_CUR_MAX == 1) {
++            if (wc & ~0xFF) wc = L'?';
++            converted[0] = static_cast<char>(wc);
++            if (!append_bytes(converted, 1)) return -1;
+         } else {
+-            // Too much data to even fit, just write it immediately.
+-            return do_write(buff, len);
++            std::memset(converted, 0, sizeof converted);
++            size_t len = std::wcrtomb(converted, wc, &state);
++            if (len == static_cast<size_t>(-1)) {
++                wcs2string_bad_char(wc);
++                std::memset(&state, 0, sizeof state);
++            } else if (!append_bytes(converted, len)) {
++                return -1;
++            }
+         }
+-    });
+-    // Flush any remaining.
+-    if (success) success = flush_accum();
+-    return success ? total_written : -1;
++        i++;
++    }
++    if (!flush_accum()) return -1;
++    return total_written;
+ }
+ 
+ /// Return one if the code point is in a Unicode private use area.

@@ -1,0 +1,123 @@
+diff --git a/server/consumer.go b/server/consumer.go
+index 39f845c..6e213a6 100644
+--- a/server/consumer.go
++++ b/server/consumer.go
+@@ -5691,10 +5691,33 @@ func (o *consumer) sendIdleHeartbeat(subj string) {
+ }
+ 
+ func (o *consumer) ackReply(sseq, dseq, dc uint64, ts int64, pending uint64) string {
++	t := o.ackReplyOldT
+ 	if o.useV2Ack {
+-		return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
+-	}
+-	return fmt.Sprintf(o.ackReplyOldT, dc, sseq, dseq, ts, pending)
++		t = o.ackReplyT
++	}
++	// Both templates always end in ".%d.%d.%d.%d.%d" with a fully escaped
++	// prefix. Format directly instead of going through fmt, which is on the
++	// hot path for every delivered message.
++	const suffix = ".%d.%d.%d.%d.%d"
++	if !strings.HasSuffix(t, suffix) {
++		return fmt.Sprintf(t, dc, sseq, dseq, ts, pending)
++	}
++	// Stream/consumer/domain names have their '%' doubled when the template
++	// was built, so undo that here (Sprintf used to do it for us).
++	pre := strings.ReplaceAll(t[:len(t)-len(suffix)], "%%", "%")
++	b := make([]byte, 0, len(pre)+1+5*20)
++	b = append(b, pre...)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, dc, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, sseq, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, dseq, 10)
++	b = append(b, '.')
++	b = strconv.AppendInt(b, ts, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, pending, 10)
++	return bytesToString(b)
+ }
+ 
+ // Used mostly for testing. Sets max pending bytes for flow control setups.
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..3cc8868 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3045,6 +3045,55 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
+ 
++	// Fast path for dense filters.
++	//
++	// The intersection walk below has to visit every subject that matches the
++	// filter(s) on every call, which is expensive when the filters match a
++	// large portion of the block. In that case the next matching message is
++	// usually right at (or very close to) our starting sequence, so probe a
++	// bounded window linearly first. Since consumers advance monotonically,
++	// each sequence is probed at most once over the life of the block, so
++	// this is O(messages) overall regardless of the probe window size.
++	if mb.cacheAlreadyLoaded() && start <= lseq {
++		if sm == nil {
++			sm = new(StoreMsg)
++		}
++		// Use a scratch message for probing so that sm keeps its own buffer
++		// when we do the real (copying) lookup below. Otherwise the no-copy
++		// peek would leave sm referencing the block cache.
++		var psm StoreMsg
++		const maxProbe = 256
++		end := min(lseq, start+maxProbe-1)
++		for seq := start; seq <= end; seq++ {
++			if mb.dmap.Exists(seq) {
++				// Optimisation to avoid calling cacheLookup which hits time.Now().
++				// Instead we will update it only once in a defer.
++				updateLLTS = true
++				continue
++			}
++			llseq := mb.llseq
++			fsm, err := mb.cacheLookupNoCopy(seq, &psm)
++			if err != nil {
++				continue
++			}
++			updateLLTS = false // cacheLookup already updated it.
++			if sl.HasInterest(fsm.subj) {
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++				// Re-read with a copy since we only peeked above.
++				if fsm, err = mb.cacheLookup(seq, sm); err == nil {
++					return fsm, expireOk, nil
++				}
++			}
++			// If we are here we did not match, so put the llseq back.
++			mb.llseq = llseq
++		}
++		if end == lseq {
++			return nil, didLoad, ErrStoreMsgNotFound
++		}
++		// No match in the probe window, continue from after it.
++		start = end + 1
++	}
++
+ 	// If the FSS state has fewer entries than sequences in the linear scan,
+ 	// then use intersection instead as likely going to be cheaper. This will
+ 	// often be the case with high numbers of deletes, as well as a smaller
+@@ -3083,6 +3132,10 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+ 					sm = fsm
+ 					hseq = ss.First
++					// Cannot do better than our start sequence.
++					if hseq == start {
++						return false
++					}
+ 				}
+ 				return true
+ 			}
+@@ -3105,7 +3158,9 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 				if sl.HasInterest(fsm.subj) {
+ 					hseq = seq
+ 					sm = fsm
+-					break
++					// This is the first matching sequence at or after start, so
++					// it is globally minimal. No need to inspect other subjects.
++					return false
+ 				}
+ 				// If we are here we did not match, so put the llseq back.
+ 				mb.llseq = llseq

@@ -1,0 +1,697 @@
+diff --git a/lib/bt_matchfinder.h b/lib/bt_matchfinder.h
+index b247d4b..0abf1ec 100644
+--- a/lib/bt_matchfinder.h
++++ b/lib/bt_matchfinder.h
+@@ -136,7 +136,11 @@ bt_right_child(struct bt_matchfinder *mf, s32 node)
+ #define BT_MATCHFINDER_REQUIRED_NBYTES	5
+ 
+ /* Advance the binary tree matchfinder by one byte, optionally recording
+- * matches.  @record_matches should be a compile-time constant.  */
++ * matches.  @record_matches should be a compile-time constant.  In the
++ * three-byte table, an expired entry is compared at the current position
++ * so that it produces offset zero.  In the tree, a differing word gives
++ * both the common prefix length and the lexicographic order.  Only use this
++ * shortcut below nice_len, since reaching it terminates the search.  */
+ static forceinline struct lz_match *
+ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 				const u8 * const in_base,
+@@ -183,22 +187,21 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 	cur_node_2 = mf->hash3_tab[hash3][1];
+ 	mf->hash3_tab[hash3][1] = cur_node;
+ #endif
+-	if (record_matches && cur_node > cutoff) {
++	if (record_matches) {
+ 		u32 seq3 = load_u24_unaligned(in_next);
+-		if (seq3 == load_u24_unaligned(&in_base[cur_node])) {
+-			lz_matchptr->length = 3;
+-			lz_matchptr->offset = in_next - &in_base[cur_node];
+-			lz_matchptr++;
+-		}
++		u32 offset = 0;
++
+ 	#if BT_MATCHFINDER_HASH3_WAYS >= 2
+-		else if (cur_node_2 > cutoff &&
+-			seq3 == load_u24_unaligned(&in_base[cur_node_2]))
+-		{
+-			lz_matchptr->length = 3;
+-			lz_matchptr->offset = in_next - &in_base[cur_node_2];
+-			lz_matchptr++;
+-		}
++		cur_node_2 = cur_node_2 > cutoff ? cur_node_2 : cur_pos;
++		if (seq3 == load_u24_unaligned(&in_base[cur_node_2]))
++			offset = cur_pos - cur_node_2;
+ 	#endif
++		cur_node = cur_node > cutoff ? cur_node : cur_pos;
++		if (seq3 == load_u24_unaligned(&in_base[cur_node]))
++			offset = cur_pos - cur_node;
++		lz_matchptr->length = 3;
++		lz_matchptr->offset = offset;
++		lz_matchptr += offset != 0;
+ 	}
+ 
+ 	cur_node = mf->hash4_tab[hash4];
+@@ -215,42 +218,55 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 
+ 	best_lt_len = 0;
+ 	best_gt_len = 0;
+-	len = 0;
+ 
+ 	for (;;) {
+-		matchptr = &in_base[cur_node];
++		bool less;
+ 
+-		if (matchptr[len] == in_next[len]) {
+-			len = lz_extend(in_next, matchptr, len + 1, max_len);
+-			if (!record_matches || len > best_len) {
+-				if (record_matches) {
+-					best_len = len;
+-					lz_matchptr->length = len;
+-					lz_matchptr->offset = in_next - matchptr;
+-					lz_matchptr++;
+-				}
+-				if (len >= nice_len) {
+-					*pending_lt_ptr = *bt_left_child(mf, cur_node);
+-					*pending_gt_ptr = *bt_right_child(mf, cur_node);
+-					return lz_matchptr;
+-				}
++		matchptr = &in_base[cur_node];
++		len = MIN(best_lt_len, best_gt_len);
++		while (UNALIGNED_ACCESS_IS_FAST && WORDBYTES == 8 &&
++		       likely(len + 8 <= nice_len)) {
++			u64 word = load_u64_unaligned(matchptr + len);
++			u64 input = load_u64_unaligned(in_next + len);
++			u64 diff = word ^ input;
++
++			if (likely(diff != 0)) {
++				len += bsfw(le64_bswap(diff)) >> 3;
++				less = be64_bswap(word) < be64_bswap(input);
++				goto compared;
+ 			}
++			len += 8;
++		}
++		len = lz_extend(in_next, matchptr, len, max_len);
++		if (len >= nice_len) {
++			if (record_matches) {
++				lz_matchptr->length = len;
++				lz_matchptr->offset = in_next - matchptr;
++				lz_matchptr++;
++			}
++			*pending_lt_ptr = *bt_left_child(mf, cur_node);
++			*pending_gt_ptr = *bt_right_child(mf, cur_node);
++			return lz_matchptr;
++		}
++		less = matchptr[len] < in_next[len];
++compared:
++		if (record_matches) {
++			lz_matchptr->length = len;
++			lz_matchptr->offset = in_next - matchptr;
++			lz_matchptr += len > best_len;
++			best_len = MAX(best_len, len);
+ 		}
+ 
+-		if (matchptr[len] < in_next[len]) {
++		if (less) {
+ 			*pending_lt_ptr = cur_node;
+ 			pending_lt_ptr = bt_right_child(mf, cur_node);
+ 			cur_node = *pending_lt_ptr;
+ 			best_lt_len = len;
+-			if (best_gt_len < len)
+-				len = best_gt_len;
+ 		} else {
+ 			*pending_gt_ptr = cur_node;
+ 			pending_gt_ptr = bt_left_child(mf, cur_node);
+ 			cur_node = *pending_gt_ptr;
+ 			best_gt_len = len;
+-			if (best_lt_len < len)
+-				len = best_lt_len;
+ 		}
+ 
+ 		if (cur_node <= cutoff || !--depth_remaining) {
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index 5c2bda4..1dac446 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -395,44 +395,29 @@ struct deflate_costs {
+ };
+ 
+ /*
+- * This structure represents a byte position in the input data and a node in the
+- * graph of possible match/literal choices for the current block.
+- *
+- * Logically, each incoming edge to this node is labeled with a literal or a
+- * match that can be taken to reach this position from an earlier position; and
+- * each outgoing edge from this node is labeled with a literal or a match that
+- * can be taken to advance from this position to a later position.
+- *
+- * But these "edges" are actually stored elsewhere (in 'match_cache').  Here we
+- * associate with each node just two pieces of information:
+- *
+- *	'cost_to_end' is the minimum cost to reach the end of the block from
+- *	this position.
+- *
+- *	'item' represents the literal or match that must be chosen from here to
+- *	reach the end of the block with the minimum cost.  Equivalently, this
+- *	can be interpreted as the label of the outgoing edge on the minimum-cost
+- *	path to the "end of block" node from this node.
++ * Index the match cache once per block, not once per optimization pass.
++ * For lengths 3 through 10, slots[] gives one plus the offset slot of the
++ * first match covering that length, or zero if none.  index points to the
++ * match count header, with its high bit set if longer matches also exist.
++ * Only those longer matches and the final output need the original lists.
+  */
+-struct deflate_optimum_node {
+-
+-	u32 cost_to_end;
+-
+-	/*
+-	 * Notes on the match/literal representation used here:
+-	 *
+-	 *	The low bits of 'item' are the length: 1 if this is a literal,
+-	 *	or the match length if this is a match.
+-	 *
+-	 *	The high bits of 'item' are the actual literal byte if this is a
+-	 *	literal, or the match offset if this is a match.
+-	 */
+-#define OPTIMUM_OFFSET_SHIFT 9
+-#define OPTIMUM_LEN_MASK (((u32)1 << OPTIMUM_OFFSET_SHIFT) - 1)
+-	u32 item;
+-
++#define NUM_SHORT_LENGTHS	8
++#define SHORT_MATCH_LEN		(DEFLATE_MIN_MATCH_LEN + NUM_SHORT_LENGTHS - 1)
++#define LONG_MATCH_FLAG		0x80000000U
++struct deflate_match_info {
++	u8 slots[NUM_SHORT_LENGTHS];
++	u32 index;
+ };
+ 
++#define SLOT_BITS		5
++#define SLOT_MASK		((1U << SLOT_BITS) - 1)
++#define ITEM_BITS		(9 + SLOT_BITS)
++#define ITEM_MASK		((1U << ITEM_BITS) - 1)
++#define COST_WINDOW_SIZE	512
++#define COST_BIAS		65536U
++#define MAX_LITERAL_COST	(MAX_LITLEN_CODEWORD_LEN * BIT_COST)
++#define UNAVAILABLE_COST	(SHORT_MATCH_LEN * MAX_LITERAL_COST + 1)
++
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 
+ /* Block split statistics.  See "Block splitting algorithm" below. */
+@@ -555,8 +540,7 @@ struct libdeflate_compressor {
+ 			 * following the matches for each position, there is a
+ 			 * special 'struct lz_match' whose 'length' member
+ 			 * contains the number of matches found at that
+-			 * position, and whose 'offset' member contains the
+-			 * literal at that position.
++			 * position.
+ 			 *
+ 			 * Note: in rare cases, there will be a very high number
+ 			 * of matches in the block and this array will overflow.
+@@ -576,15 +560,12 @@ struct libdeflate_compressor {
+ 						    DEFLATE_MAX_MATCH_LEN - 1];
+ 
+ 			/*
+-			 * Array of nodes, one per position, for running the
+-			 * minimum-cost path algorithm.
+-			 *
+-			 * This array must be large enough to accommodate the
+-			 * worst-case number of nodes, which is MAX_BLOCK_LENGTH
+-			 * plus 1 for the end-of-block node.
++			 * Keep each position's matches and chosen item for the
++			 * whole block, but only a moving window of path costs.
+ 			 */
+-			struct deflate_optimum_node optimum_nodes[
+-				MAX_BLOCK_LENGTH + 1];
++			struct deflate_match_info match_info[MAX_BLOCK_LENGTH];
++			u16 items[MAX_BLOCK_LENGTH];
++			u32 cost_to_end[COST_WINDOW_SIZE + DEFLATE_MAX_MATCH_LEN];
+ 
+ 			/* The current cost model being used */
+ 			struct deflate_costs costs;
+@@ -1703,7 +1684,7 @@ do {									\
+  * The uncompressed data of the block is @block_begin[0..@block_length-1].  The
+  * sequence of literals and matches that will be used to compress the block (if
+  * a compressed block is chosen) is given by @sequences if it's non-NULL, or
+- * else @c->p.n.optimum_nodes.  @c->freqs and @c->codes must be already set
++ * else @c->p.n.items.  @c->freqs and @c->codes must be already set
+  * according to the literals, matches, and end-of-block symbol.
+  */
+ static void
+@@ -1934,26 +1915,33 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ #if SUPPORT_NEAR_OPTIMAL_PARSING
+ 	if (sequences == NULL) {
+ 		/* Output the literals and matches from the minimum-cost path */
+-		struct deflate_optimum_node *cur_node =
+-			&c->p.n.optimum_nodes[0];
+-		struct deflate_optimum_node * const end_node =
+-			&c->p.n.optimum_nodes[block_length];
++		u32 pos = 0;
++
+ 		do {
+-			u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-			u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++			u32 item = c->p.n.items[pos];
++			u32 length = item >> SLOT_BITS;
+ 
+ 			if (length == 1) {
+ 				/* Literal */
+-				ADD_BITS(codes->codewords.litlen[offset],
+-					 codes->lens.litlen[offset]);
++				u32 literal = block_begin[pos];
++
++				ADD_BITS(codes->codewords.litlen[literal],
++					 codes->lens.litlen[literal]);
+ 				FLUSH_BITS();
+ 			} else {
+ 				/* Match */
+-				WRITE_MATCH(c, codes, length, offset,
+-					    c->p.n.offset_slot_full[offset]);
++				u32 index = c->p.n.match_info[pos].index;
++				const struct lz_match *match =
++					&c->p.n.match_cache[index & ~LONG_MATCH_FLAG];
++
++				match -= match->length;
++				while (match->length < length)
++					match++;
++				WRITE_MATCH(c, codes, length, match->offset,
++					    item & SLOT_MASK);
+ 			}
+-			cur_node += length;
+-		} while (cur_node != end_node);
++			pos += length;
++		} while (pos != block_length);
+ 	} else
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 	{
+@@ -2859,30 +2847,26 @@ deflate_compress_lazy2(struct libdeflate_compressor * restrict c,
+ /*
+  * Follow the minimum-cost path in the graph of possible match/literal choices
+  * for the current block and compute the frequencies of the Huffman symbols that
+- * would be needed to output those matches and literals.
++ * would be needed to output those matches and literals.  The unused offset
++ * slot SLOT_MASK receives all literal counts and is cleared afterwards.
+  */
+ static void
+-deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
++deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length,
++			const u8 *block)
+ {
+-	struct deflate_optimum_node *cur_node = &c->p.n.optimum_nodes[0];
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
++	u32 pos = 0;
+ 
+ 	do {
+-		u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-		u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++		u32 item = c->p.n.items[pos];
++		u32 length = item >> SLOT_BITS;
++		u32 sym = DEFLATE_FIRST_LEN_SYM + deflate_length_slot[length];
++		u32 literal = block[pos];
+ 
+-		if (length == 1) {
+-			/* Literal */
+-			c->freqs.litlen[offset]++;
+-		} else {
+-			/* Match */
+-			c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
+-					deflate_length_slot[length]]++;
+-			c->freqs.offset[c->p.n.offset_slot_full[offset]]++;
+-		}
+-		cur_node += length;
+-	} while (cur_node != end_node);
++		c->freqs.litlen[length == 1 ? literal : sym]++;
++		c->freqs.offset[item & SLOT_MASK]++;
++		pos += length;
++	} while (pos != block_length);
++	c->freqs.offset[SLOT_MASK] = 0;
+ 
+ 	/* Tally the end-of-block symbol. */
+ 	c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
+@@ -3337,92 +3321,213 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
+ 		deflate_adjust_costs(c, lit_cost, len_sym_cost);
+ }
+ 
++#if defined(ARCH_X86_64) && defined(X86_CPU_FEATURES_KNOWN)
++static _target_attribute("avx2") u32
++deflate_min_length_cost_avx2(const u32 *suffix, const u32 *lengths,
++			     u32 start, u32 end)
++{
++	__m256i best;
++	__m128i result;
++	u32 len = start;
++	__m256i last = _mm256_loadu_si256((const __m256i *)&suffix[end - 7]);
++	__m256i tail = _mm256_loadu_si256((const __m256i *)&lengths[end - 7]);
++
++	best = _mm256_add_epi32(last, tail);
++	do {
++		__m256i cost = _mm256_loadu_si256((const __m256i *)&suffix[len]);
++		__m256i add = _mm256_loadu_si256((const __m256i *)&lengths[len]);
++
++		best = _mm256_min_epu32(best, _mm256_add_epi32(cost, add));
++		len += 8;
++	} while (len < end - 7);
++	result = _mm_min_epu32(_mm256_castsi256_si128(best),
++			       _mm256_extracti128_si256(best, 1));
++	result = _mm_min_epu32(result, _mm_shuffle_epi32(result, 0x4e));
++	result = _mm_min_epu32(result, _mm_shuffle_epi32(result, 0xb1));
++	return _mm_cvtsi128_si32(result);
++}
++#endif
++
+ /*
+- * Find the minimum-cost path through the graph of possible match/literal
+- * choices for this block.
+- *
+- * We find the minimum cost path from 'c->p.n.optimum_nodes[0]', which
+- * represents the node at the beginning of the block, to
+- * 'c->p.n.optimum_nodes[block_length]', which represents the node at the end of
+- * the block.  Edge costs are evaluated using the cost model 'c->p.n.costs'.
+- *
+- * The algorithm works backwards, starting at the end node and proceeding
+- * backwards one node at a time.  At each node, the minimum cost to reach the
+- * end node is computed and the match/literal choice that begins that path is
+- * saved.
++ * Consider only the first match found for each length, not every possible
++ * offset for that length.  Fill the short slots in reverse order so that
++ * earlier matches overwrite later ones.  A single masked word covers all
++ * the lengths a short match can provide.
+  */
+ static void
+-deflate_find_min_cost_path(struct libdeflate_compressor *c,
+-			   const u32 block_length,
+-			   const struct lz_match *cache_ptr)
++deflate_index_matches(struct libdeflate_compressor *c, u32 block_length,
++		      const struct lz_match *cache_ptr)
+ {
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
+-	struct deflate_optimum_node *cur_node = end_node;
++	STATIC_ASSERT(sizeof(c->p.n.match_info[0].slots) == sizeof(u64));
++	STATIC_ASSERT(ARRAY_LEN(c->p.n.match_cache) < LONG_MATCH_FLAG);
+ 
+-	cur_node->cost_to_end = 0;
+ 	do {
+-		unsigned num_matches;
+-		u32 literal;
+-		u32 best_cost_to_end;
++		struct deflate_match_info *info =
++			&c->p.n.match_info[--block_length];
++		const struct lz_match *start;
++		u64 slots = 0;
+ 
+-		cur_node--;
+ 		cache_ptr--;
++		info->index = cache_ptr - c->p.n.match_cache;
++		start = cache_ptr - cache_ptr->length;
++		if (start != cache_ptr) {
++			if (cache_ptr[-1].length > SHORT_MATCH_LEN)
++				info->index |= LONG_MATCH_FLAG;
++			do {
++				u32 len;
++				u64 mask, slot;
++
++				cache_ptr--;
++				len = MIN(cache_ptr->length, SHORT_MATCH_LEN);
++				mask = ~(u64)0 >> ((SHORT_MATCH_LEN - len) * 8);
++				slot = c->p.n.offset_slot_full[cache_ptr->offset] + 1;
++				slot *= 0x0101010101010101ULL;
++				slots = (slots & ~mask) | (slot & mask);
++			} while (cache_ptr != start);
++		}
++		put_unaligned_le64(slots, info->slots);
++	} while (block_length);
++}
+ 
+-		num_matches = cache_ptr->length;
+-		literal = cache_ptr->offset;
++static forceinline u32
++deflate_min_length_cost(const u32 *suffix, const u32 *lengths,
++			u32 start, u32 end, bool use_avx2)
++{
++	u32 best;
+ 
+-		/* It's always possible to choose a literal. */
+-		best_cost_to_end = c->p.n.costs.literal[literal] +
+-				   (cur_node + 1)->cost_to_end;
+-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++#if defined(ARCH_X86_64) && defined(X86_CPU_FEATURES_KNOWN)
++	if (use_avx2 && end - start + 1 >= 16)
++		return deflate_min_length_cost_avx2(suffix, lengths, start, end);
++#endif
++	best = UINT32_MAX;
++	do {
++		u32 cost = suffix[start] + lengths[start];
+ 
+-		/* Also consider matches if there are any. */
+-		if (num_matches) {
+-			const struct lz_match *match;
+-			u32 len;
+-			u32 offset;
+-			u32 offset_slot;
+-			u32 offset_cost;
+-			u32 cost_to_end;
++		best = MIN(best, cost);
++	} while (++start <= end);
++	return best;
++}
++
++/*
++ * Find the minimum-cost path through the graph of possible match/literal
++ * choices for this block, working backwards from the end.  Pack the cost,
++ * length, and offset slot into one unsigned integer, most significant first.
++ * A minimum then breaks ties in favor of a literal (length 1), then shorter
++ * matches.  Only one offset is considered per length.  The low ITEM_BITS
++ * identify the chosen item; only the cost propagates to earlier positions.
++ *
++ * Only the next DEFLATE_MAX_MATCH_LEN costs can be referenced.  Slide them
++ * to the end of the cost window when it fills and subtract a common bias.
++ * Two such costs differ by at most DEFLATE_MAX_MATCH_LEN literals: from
++ * either position we can emit literals to join the other path at its first
++ * node at or beyond the later position.  Thus the bias leaves all costs
++ * nonnegative and enough room for another window of literals.  Costs past
++ * the end of the block must also exceed any path from within one match of it.
++ */
++static u32
++deflate_find_min_cost_path(struct libdeflate_compressor *c,
++			   u32 block_length, const u8 *block)
++{
++	u32 length_cost[DEFLATE_MAX_MATCH_LEN + 1];
++	u32 short_cost[SHORT_MATCH_LEN + 1][DEFLATE_NUM_OFFSET_SYMS];
++	u32 literal_cost[DEFLATE_NUM_LITERALS];
++	u32 next_cost = 0;
++	u32 removed_cost = 0;
++	u32 *suffix = c->p.n.cost_to_end + COST_WINDOW_SIZE;
++	u32 i, slot;
++	bool use_avx2 = false;
++
++#if defined(ARCH_X86_64) && defined(X86_CPU_FEATURES_KNOWN)
++	use_avx2 = HAVE_AVX2(get_x86_cpu_features());
++#endif
++	STATIC_ASSERT(SLOT_MASK < DEFLATE_NUM_OFFSET_SYMS);
++	STATIC_ASSERT(ARRAY_LEN(deflate_offset_slot_base) <= SLOT_MASK);
++	STATIC_ASSERT(DEFLATE_MAX_MATCH_LEN <= (ITEM_MASK >> SLOT_BITS));
++	STATIC_ASSERT(SHORT_MATCH_LEN == 10 && DEFLATE_MIN_MATCH_LEN == 3);
++	STATIC_ASSERT(COST_WINDOW_SIZE >= DEFLATE_MAX_MATCH_LEN);
++	STATIC_ASSERT(DEFLATE_MAX_MATCH_LEN * MAX_LITERAL_COST < COST_BIAS);
++	STATIC_ASSERT((MAX_LITLEN_CODEWORD_LEN + DEFLATE_MAX_EXTRA_LENGTH_BITS +
++		       MAX_OFFSET_CODEWORD_LEN + DEFLATE_MAX_EXTRA_OFFSET_BITS) *
++		      BIT_COST <= UNAVAILABLE_COST);
++	STATIC_ASSERT(COST_BIAS + COST_WINDOW_SIZE * MAX_LITERAL_COST +
++		      UNAVAILABLE_COST <= (UINT32_MAX >> ITEM_BITS));
++
++	for (i = 0; i < DEFLATE_NUM_LITERALS; i++)
++		literal_cost[i] = (c->p.n.costs.literal[i] << ITEM_BITS) |
++				  (1 << SLOT_BITS) | SLOT_MASK;
++	for (i = DEFLATE_MIN_MATCH_LEN; i <= DEFLATE_MAX_MATCH_LEN; i++)
++		length_cost[i] = (c->p.n.costs.length[i] << ITEM_BITS) |
++				 (i << SLOT_BITS);
++	for (i = DEFLATE_MIN_MATCH_LEN; i <= SHORT_MATCH_LEN; i++) {
++		short_cost[i][0] = UNAVAILABLE_COST << ITEM_BITS;
++		for (slot = 0; slot < ARRAY_LEN(deflate_offset_slot_base); slot++)
++			short_cost[i][slot + 1] = length_cost[i] + slot +
++				(c->p.n.costs.offset_slot[slot] << ITEM_BITS);
++	}
++	suffix[0] = 0;
++	for (i = 1; i < DEFLATE_MAX_MATCH_LEN; i++)
++		suffix[i] = COST_BIAS << ITEM_BITS;
++	i = block_length;
++	do {
++		const struct deflate_match_info *info = &c->p.n.match_info[--i];
++		u32 best;
++
++		if (unlikely(suffix == c->p.n.cost_to_end)) {
++			u32 bias = next_cost - MIN(next_cost,
++						   COST_BIAS << ITEM_BITS);
++			u32 index;
++
++			for (index = 0; index < DEFLATE_MAX_MATCH_LEN; index++)
++				suffix[COST_WINDOW_SIZE + index] =
++					suffix[index] - bias;
++			suffix += COST_WINDOW_SIZE;
++			removed_cost += bias >> ITEM_BITS;
++			next_cost -= bias;
++		}
++		suffix--;
++		best = next_cost + literal_cost[block[i]];
++	#define SHORT_COST(len) (suffix[len] + \
++		short_cost[len][info->slots[(len) - DEFLATE_MIN_MATCH_LEN]])
++		best = MIN(best, SHORT_COST(3));
++		if (info->slots[1]) {
++			u32 cost45 = MIN(SHORT_COST(4), SHORT_COST(5));
++			u32 cost67 = MIN(SHORT_COST(6), SHORT_COST(7));
++			u32 cost89 = MIN(SHORT_COST(8), SHORT_COST(9));
++			u32 lower = MIN(cost45, cost67);
++			u32 upper = MIN(cost89, SHORT_COST(10));
++
++			best = MIN(best, MIN(lower, upper));
++		}
++	#undef SHORT_COST
++		if (unlikely(info->index & LONG_MATCH_FLAG)) {
++			const struct lz_match *match =
++				&c->p.n.match_cache[info->index & ~LONG_MATCH_FLAG];
++			const struct lz_match *first = match - match->length;
++			u32 prev_len;
+ 
+-			/*
+-			 * Consider each length from the minimum
+-			 * (DEFLATE_MIN_MATCH_LEN) to the length of the longest
+-			 * match found at this position.  For each length, we
+-			 * consider only the smallest offset for which that
+-			 * length is available.  Although this is not guaranteed
+-			 * to be optimal due to the possibility of a larger
+-			 * offset costing less than a smaller offset to code,
+-			 * this is a very useful heuristic.
+-			 */
+-			match = cache_ptr - num_matches;
+-			len = DEFLATE_MIN_MATCH_LEN;
+ 			do {
+-				offset = match->offset;
+-				offset_slot = c->p.n.offset_slot_full[offset];
+-				offset_cost =
+-					c->p.n.costs.offset_slot[offset_slot];
+-				do {
+-					cost_to_end = offset_cost +
+-						c->p.n.costs.length[len] +
+-						(cur_node + len)->cost_to_end;
+-					if (cost_to_end < best_cost_to_end) {
+-						best_cost_to_end = cost_to_end;
+-						cur_node->item = len |
+-							(offset <<
+-							 OPTIMUM_OFFSET_SHIFT);
+-					}
+-				} while (++len <= match->length);
+-			} while (++match != cache_ptr);
+-			cache_ptr -= num_matches;
++				u32 cost;
++
++				match--;
++				slot = c->p.n.offset_slot_full[match->offset];
++				prev_len = match == first ? SHORT_MATCH_LEN :
++					MAX(SHORT_MATCH_LEN, match[-1].length);
++				cost = deflate_min_length_cost(suffix, length_cost,
++						       prev_len + 1, match->length,
++						       use_avx2);
++				cost += c->p.n.costs.offset_slot[slot] << ITEM_BITS;
++				best = MIN(best, cost | slot);
++			} while (prev_len != SHORT_MATCH_LEN);
+ 		}
+-		cur_node->cost_to_end = best_cost_to_end;
+-	} while (cur_node != &c->p.n.optimum_nodes[0]);
++		c->p.n.items[i] = best & ITEM_MASK;
++		next_cost = best & ~ITEM_MASK;
++		*suffix = next_cost;
++	} while (i != 0);
+ 
+ 	deflate_reset_symbol_frequencies(c);
+-	deflate_tally_item_list(c, block_length);
++	deflate_tally_item_list(c, block_length, block);
+ 	deflate_make_huffman_codes(&c->freqs, &c->codes);
++	return (next_cost >> ITEM_BITS) + removed_cost;
+ }
+ 
+ /*
+@@ -3455,7 +3560,6 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 	u32 static_cost = UINT32_MAX;
+ 	struct deflate_sequence seq_;
+ 	struct deflate_sequence *seq = NULL;
+-	u32 i;
+ 
+ 	/*
+ 	 * On some data, using only literals (no matches) ends up being better
+@@ -3464,15 +3568,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 	 */
+ 	deflate_choose_all_literals(c, block_begin, block_length);
+ 	only_lits_cost = deflate_compute_true_cost(c);
+-
+-	/*
+-	 * Force the block to really end at the desired length, even if some
+-	 * matches extend beyond it.
+-	 */
+-	for (i = block_length;
+-	     i <= MIN(block_length - 1 + DEFLATE_MAX_MATCH_LEN,
+-		      ARRAY_LEN(c->p.n.optimum_nodes) - 1); i++)
+-		c->p.n.optimum_nodes[i].cost_to_end = 0x80000000;
++	deflate_index_matches(c, block_length, cache_ptr);
+ 
+ 	/*
+ 	 * Sometimes a static Huffman block ends up being cheapest, particularly
+@@ -3484,8 +3580,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		c->p.n.costs_saved = c->p.n.costs;
+ 
+ 		deflate_set_costs_from_codes(c, &c->static_codes.lens);
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
+-		static_cost = c->p.n.optimum_nodes[0].cost_to_end / BIT_COST;
++		static_cost = deflate_find_min_cost_path(c, block_length,
++							 block_begin) / BIT_COST;
+ 		static_cost += 7; /* for the end-of-block symbol */
+ 
+ 		/* Restore c->p.n.costs. */
+@@ -3500,12 +3596,12 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		 * Find the minimum-cost path for this pass.
+ 		 * Also set c->freqs and c->codes to match the path.
+ 		 */
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
++		deflate_find_min_cost_path(c, block_length, block_begin);
+ 
+ 		/*
+ 		 * Compute the exact cost of the block if the path were to be
+ 		 * used.  Note that this differs from
+-		 * c->p.n.optimum_nodes[0].cost_to_end in that true_cost uses
++		 * deflate_find_min_cost_path()'s return value in that it uses
+ 		 * the actual Huffman codes instead of c->p.n.costs.
+ 		 */
+ 		true_cost = deflate_compute_true_cost(c);
+@@ -3548,7 +3644,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		} else {
+ 			/* Static block ended up being best! */
+ 			deflate_set_costs_from_codes(c, &c->static_codes.lens);
+-			deflate_find_min_cost_path(c, block_length, cache_ptr);
++			deflate_find_min_cost_path(c, block_length, block_begin);
+ 		}
+ 	} else if (true_cost >=
+ 		   best_true_cost + c->p.n.min_bits_to_use_nonfinal_path) {
+@@ -3557,7 +3653,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		 * pass, so recover and use the min-cost path from that pass.
+ 		 */
+ 		c->p.n.costs = c->p.n.costs_saved;
+-		deflate_find_min_cost_path(c, block_length, cache_ptr);
++		deflate_find_min_cost_path(c, block_length, block_begin);
+ 		deflate_set_costs_from_codes(c, &c->codes.lens);
+ 	}
+ 	deflate_flush_block(c, os, block_begin, block_length, seq,
+@@ -3739,7 +3835,6 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 			}
+ 
+ 			cache_ptr->length = cache_ptr - matches;
+-			cache_ptr->offset = *in_next;
+ 			in_next++;
+ 			cache_ptr++;
+ 
+@@ -3782,7 +3877,6 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 							next_hashes);
+ 					}
+ 					cache_ptr->length = 0;
+-					cache_ptr->offset = *in_next;
+ 					in_next++;
+ 					cache_ptr++;
+ 				} while (--best_len);

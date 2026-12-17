@@ -1,0 +1,235 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..c56b712 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -32,6 +32,7 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -44,6 +45,7 @@
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -71,6 +73,7 @@
+ import java.util.zip.CheckedInputStream;
+ import java.util.zip.Checksum;
+ 
++import org.apache.commons.io.channels.FileChannels;
+ import org.apache.commons.io.file.AccumulatorPathVisitor;
+ import org.apache.commons.io.file.Counters;
+ import org.apache.commons.io.file.PathFilter;
+@@ -389,13 +392,19 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return false;
+         }
+ 
++        if (file1.length() == 0) {
++            // two empty files are equal
++            return true;
++        }
++
+         if (file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
+             // same file
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
++        try (FileChannel channel1 = FileChannel.open(file1.toPath(), StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(file2.toPath(), StandardOpenOption.READ)) {
++            return FileChannels.contentEquals(channel1, channel2, IOUtils.DEFAULT_BUFFER_SIZE);
+         }
+     }
+ 
+diff --git a/src/main/java/org/apache/commons/io/channels/FileChannels.java b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+index b6e2811..597afed 100644
+--- a/src/main/java/org/apache/commons/io/channels/FileChannels.java
++++ b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+@@ -19,8 +19,12 @@
+ 
+ import java.io.IOException;
+ import java.nio.ByteBuffer;
++import java.nio.MappedByteBuffer;
+ import java.nio.channels.FileChannel;
++import java.nio.channels.FileChannel.MapMode;
++import java.nio.channels.ReadableByteChannel;
+ import java.util.Objects;
++import java.util.stream.IntStream;
+ 
+ import org.apache.commons.io.IOUtils;
+ 
+@@ -31,6 +35,22 @@
+  */
+ public final class FileChannels {
+ 
++    /**
++     * Compare in parallel when each worker has at least this many bytes.
++     */
++    private static final int PARALLEL_MIN_CHUNK = 1 << 20;
++
++    /**
++     * Upper bound on comparison workers so a large file cannot flood the common pool.
++     */
++    private static final int PARALLEL_MAX_THREADS = 8;
++
++    /**
++     * Sequential prefix compared before launching workers, so an early mismatch
++     * does not pay for parallel setup or read the rest of the file.
++     */
++    private static final int EARLY_MISMATCH_BYTES = 8192;
++
+     /**
+      * Don't instantiate.
+      */
+@@ -58,21 +78,115 @@ public static boolean contentEquals(final FileChannel channel1, final FileChanne
+         if (size1 != size2) {
+             return false;
+         }
+-        if (size1 == 0 && size2 == 0) {
++        if (size1 <= 0) {
+             return true;
+         }
+-        // Dig in and do the work
++        try {
++            return contentEqualsMapped(channel1, channel2);
++        } catch (final UnsupportedOperationException ignored) {
++            // Channel does not support mapping (certain in-memory / mock file systems).
++            return contentEqualsBuffered(channel1, channel2, byteBufferSize);
++        }
++    }
++
++    /**
++     * Compares the remaining contents of two channels by memory-mapping them.
++     * <p>
++     * On modern HotSpot, {@link ByteBuffer#equals(Object)} is vectorized, so this is both
++     * zero-copy (pages already in the file cache are compared in place) and SIMD-fast.
++     * Files larger than {@link Integer#MAX_VALUE} are compared in chunks.
++     * </p>
++     */
++    private static boolean contentEqualsMapped(final FileChannel channel1, final FileChannel channel2) throws IOException {
++        final long size1 = channel1.size();
++        final long pos1 = channel1.position();
++        final long pos2 = channel2.position();
++        final long remaining = size1 - pos1;
++        if (remaining != channel2.size() - pos2) {
++            return false;
++        }
++        if (remaining <= 0) {
++            return true;
++        }
++        long compared = 0;
++        while (compared < remaining) {
++            final int chunk = (int) Math.min(remaining - compared, Integer.MAX_VALUE);
++            final MappedByteBuffer buffer1 = channel1.map(MapMode.READ_ONLY, pos1 + compared, chunk);
++            final MappedByteBuffer buffer2 = channel2.map(MapMode.READ_ONLY, pos2 + compared, chunk);
++            if (!equalsPossiblyParallel(buffer1, buffer2)) {
++                return false;
++            }
++            compared += chunk;
++        }
++        // Match FileChannel.read() behaviour: consume the compared region.
++        channel1.position(pos1 + remaining);
++        channel2.position(pos2 + remaining);
++        return true;
++    }
++
++    /**
++     * Vectorized equality on two buffers, split across cores for large regions.
++     */
++    private static boolean equalsPossiblyParallel(final ByteBuffer buffer1, final ByteBuffer buffer2) {
++        final int length = buffer1.remaining();
++        final int processors = Math.max(1, Runtime.getRuntime().availableProcessors());
++        final int threads = Math.min(PARALLEL_MAX_THREADS, Math.min(processors, Math.max(1, length / PARALLEL_MIN_CHUNK)));
++        if (threads <= 1) {
++            return buffer1.equals(buffer2);
++        }
++        final int pos1 = buffer1.position();
++        final int pos2 = buffer2.position();
++        final ByteBuffer head1 = buffer1.duplicate();
++        final ByteBuffer head2 = buffer2.duplicate();
++        head1.limit(pos1 + EARLY_MISMATCH_BYTES);
++        head2.limit(pos2 + EARLY_MISMATCH_BYTES);
++        if (!head1.equals(head2)) {
++            return false;
++        }
++        final int chunk = (int) (((long) length + threads - 1) / threads);
++        final ByteBuffer[] slices1 = new ByteBuffer[threads];
++        final ByteBuffer[] slices2 = new ByteBuffer[threads];
++        int parts = 0;
++        for (int i = 0; i < threads; i++) {
++            final int start = (int) ((long) i * chunk);
++            if (start >= length) {
++                break;
++            }
++            final int end = (int) Math.min((long) start + chunk, length);
++            final ByteBuffer slice1 = buffer1.duplicate();
++            slice1.position(pos1 + start);
++            slice1.limit(pos1 + end);
++            slices1[parts] = slice1;
++            final ByteBuffer slice2 = buffer2.duplicate();
++            slice2.position(pos2 + start);
++            slice2.limit(pos2 + end);
++            slices2[parts] = slice2;
++            parts++;
++        }
++        final int numParts = parts;
++        return IntStream.range(0, numParts).parallel().allMatch(i -> slices1[i].equals(slices2[i]));
++    }
++
++    /**
++     * Fallback comparison that reads through user-space buffers. Used when mapping is not supported.
++     * Buffers are filled completely (or until EOF) so a short read on one channel is not treated as a
++     * content difference, then {@link ByteBuffer#equals(Object)} compares only the bytes that were read.
++     */
++    private static boolean contentEqualsBuffered(final FileChannel channel1, final FileChannel channel2, final int byteBufferSize)
++            throws IOException {
+         final ByteBuffer byteBuffer1 = ByteBuffer.allocateDirect(byteBufferSize);
+         final ByteBuffer byteBuffer2 = ByteBuffer.allocateDirect(byteBufferSize);
+         while (true) {
+-            final int read1 = channel1.read(byteBuffer1);
+-            final int read2 = channel2.read(byteBuffer2);
++            final int read1 = readRemaining(channel1, byteBuffer1);
++            final int read2 = readRemaining(channel2, byteBuffer2);
+             if (read1 == IOUtils.EOF && read2 == IOUtils.EOF) {
+-                return byteBuffer1.equals(byteBuffer2);
++                return true;
+             }
+             if (read1 != read2) {
+                 return false;
+             }
++            byteBuffer1.flip();
++            byteBuffer2.flip();
+             if (!byteBuffer1.equals(byteBuffer2)) {
+                 return false;
+             }
+@@ -81,6 +195,23 @@ public static boolean contentEquals(final FileChannel channel1, final FileChanne
+         }
+     }
+ 
++    /**
++     * Reads until {@code dst} is full or the channel hits EOF.
++     *
++     * @return number of bytes read, or {@link IOUtils#EOF} if no bytes were read and the channel is at EOF
++     */
++    private static int readRemaining(final ReadableByteChannel channel, final ByteBuffer dst) throws IOException {
++        int bytesRead = 0;
++        while (dst.hasRemaining()) {
++            final int n = channel.read(dst);
++            if (n == IOUtils.EOF) {
++                return bytesRead == 0 ? IOUtils.EOF : bytesRead;
++            }
++            bytesRead += n;
++        }
++        return bytesRead;
++    }
++
+     private static long size(final FileChannel channel) throws IOException {
+         return channel != null ? channel.size() : 0;
+     }

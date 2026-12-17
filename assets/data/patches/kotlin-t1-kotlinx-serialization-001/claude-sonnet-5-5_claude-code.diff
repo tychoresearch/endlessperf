@@ -1,0 +1,158 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..bc6e335 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -5,6 +5,7 @@
+ package kotlinx.serialization.json.io.internal
+ 
+ import kotlinx.io.*
++import kotlinx.io.unsafe.*
+ import kotlinx.serialization.json.internal.*
+ 
+ private const val QUOTE_CODE = '"'.code
+@@ -34,7 +35,63 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++@OptIn(InternalIoApi::class, UnsafeIoApi::class)
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++    // Low surrogate that did not fit into the previous read, or -1
++    private var pendingLowSurrogate = -1
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var i = 0
++        if (pendingLowSurrogate != -1 && count > 0) {
++            buffer[bufferOffset] = pendingLowSurrogate.toChar()
++            pendingLowSurrogate = -1
++            i++
++        }
++
++        while (i < count && source.request(1)) {
++            // Fast path: widen the ASCII prefix of the head segment directly into the char array
++            val out = bufferOffset + i
++            val wanted = count - i
++            val ascii = UnsafeBufferOperations.readFromHead(source.buffer) { data, start, end ->
++                val limit = minOf(end - start, wanted)
++                var k = 0
++                while (k < limit) {
++                    val b = data[start + k]
++                    if (b < 0) break
++                    buffer[out + k] = b.toInt().toChar()
++                    k++
++                }
++                k
++            }
++            if (ascii > 0) {
++                i += ascii
++                continue
++            }
++            // Slow path: non-ASCII data, decode code point by code point
++            while (i < count && source.request(1) && source.buffer[0] < 0) {
++                i = appendCodePoint(source.readCodePointValue(), buffer, bufferOffset, i, count)
++            }
++        }
++        return if (i > 0) i else -1
++    }
++
++    private fun appendCodePoint(codePoint: Int, buffer: CharArray, bufferOffset: Int, index: Int, count: Int): Int {
++        var i = index
++        if (codePoint <= Char.MAX_VALUE.code) {
++            buffer[bufferOffset + i] = codePoint.toChar()
++            return i + 1
++        }
++        // UTF-16 high surrogate: 110110xxxxxxxxxx (10 bits)
++        // UTF-16 low surrogate:  110111yyyyyyyyyy (10 bits)
++        buffer[bufferOffset + i] = ((codePoint ushr 10) + (0xd800 - (0x010000 ushr 10))).toChar()
++        i++
++        val low = (codePoint and 0x03ff) + 0xdc00
++        if (i < count) {
++            buffer[bufferOffset + i] = low.toChar()
++            i++
++        } else {
++            pendingLowSurrogate = low
++        }
++        return i
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..f1102d7 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,8 +33,70 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
+-internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readUtf8CodePoint()
+-}
++internal class OkioSerialReader(private val source: BufferedSource) : InternalJsonReader {
++    private val cursor = Buffer.UnsafeCursor()
++
++    // Low surrogate that did not fit into the previous read, or -1
++    private var pendingLowSurrogate = -1
+ 
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var i = 0
++        if (pendingLowSurrogate != -1 && count > 0) {
++            buffer[bufferOffset] = pendingLowSurrogate.toChar()
++            pendingLowSurrogate = -1
++            i++
++        }
++
++        while (i < count && source.request(1)) {
++            val head = source.buffer
++            // Fast path: widen the ASCII prefix of the head segment directly into the char array
++            var ascii = 0
++            head.readUnsafe(cursor)
++            try {
++                val available = cursor.seek(0L)
++                val limit = minOf(available, count - i)
++                val data = cursor.data!!
++                val start = cursor.start
++                val out = bufferOffset + i
++                while (ascii < limit) {
++                    val b = data[start + ascii]
++                    if (b < 0) break
++                    buffer[out + ascii] = b.toInt().toChar()
++                    ascii++
++                }
++            } finally {
++                cursor.close()
++            }
++            if (ascii > 0) {
++                head.skip(ascii.toLong())
++                i += ascii
++                continue
++            }
++            // Slow path: non-ASCII data, decode code point by code point
++            while (i < count && source.request(1) && source.buffer[0L] < 0) {
++                i = appendCodePoint(source.readUtf8CodePoint(), buffer, bufferOffset, i, count)
++            }
++        }
++        return if (i > 0) i else -1
++    }
++
++    private fun appendCodePoint(codePoint: Int, buffer: CharArray, bufferOffset: Int, index: Int, count: Int): Int {
++        var i = index
++        if (codePoint <= Char.MAX_VALUE.code) {
++            buffer[bufferOffset + i] = codePoint.toChar()
++            return i + 1
++        }
++        // UTF-16 high surrogate: 110110xxxxxxxxxx (10 bits)
++        // UTF-16 low surrogate:  110111yyyyyyyyyy (10 bits)
++        buffer[bufferOffset + i] = ((codePoint ushr 10) + (0xd800 - (0x010000 ushr 10))).toChar()
++        i++
++        val low = (codePoint and 0x03ff) + 0xdc00
++        if (i < count) {
++            buffer[bufferOffset + i] = low.toChar()
++            i++
++        } else {
++            pendingLowSurrogate = low
++        }
++        return i
++    }
++}

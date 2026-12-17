@@ -1,0 +1,297 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..9b21d49 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -529,8 +529,7 @@ public final ResultInterface query(long limit, ResultTarget target) {
+                 (session.isLazyQueryExecution() && !neverLazy)) {
+             return queryWithoutCacheLazyCheck(limit, target);
+         }
+-        boolean isStable = session.getTransaction().getIsolationLevel() != IsolationLevel.READ_UNCOMMITTED
+-                            && !isUpdatedInCurrentTransaction();
++        boolean isStable = isStableForResultReuse();
+         Value[] params = getParameterValues();
+         long now = session.getStatementModificationDataId();
+         long maxDataModificationId = getMaxDataModificationId();
+@@ -567,6 +566,40 @@ private void closeLastResult() {
+         }
+     }
+ 
++    /**
++     * Close a result produced by this query unless it is the cached result.
++     * Query expression cursors consume their results completely, but keeping
++     * a reusable result open allows the normal result reuse check to serve a
++     * subsequent lookup with the same parameters.
++     *
++     * @param result the result to close
++     */
++    public final void closeResult(ResultInterface result) {
++        if (lastResult != result) {
++            result.close();
++        }
++    }
++
++    /**
++     * Check whether a result can be reused for the current parameter values.
++     *
++     * @return whether result reuse is enabled for this query
++     */
++    public final boolean canReuseResult() {
++        return !getNoCache() && getDatabase().getOptimizeReuseResults();
++    }
++
++    /**
++     * Check whether the current transaction provides a stable view for result
++     * reuse.
++     *
++     * @return whether the result is stable for this statement
++     */
++    public final boolean isStableForResultReuse() {
++        return session.getTransaction().getIsolationLevel() != IsolationLevel.READ_UNCOMMITTED
++                && !isUpdatedInCurrentTransaction();
++    }
++
+     /**
+      * Execute the EXISTS predicate over the query.
+      *
+@@ -582,8 +615,7 @@ public final boolean exists() {
+         if (getNoCache() || !getDatabase().getOptimizeReuseResults()) {
+             return executeExists();
+         }
+-        boolean isStable = session.getTransaction().getIsolationLevel() != IsolationLevel.READ_UNCOMMITTED
+-                            && !isUpdatedInCurrentTransaction();
++        boolean isStable = isStableForResultReuse();
+         Value[] params = getParameterValues();
+         long now = session.getStatementModificationDataId(), maxDataModificationId = getMaxDataModificationId();
+         if (lastExists != null
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..a45651c 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -56,7 +56,6 @@
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,7 +897,7 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                if (f != top && f.getTable().isView()) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+                     if (idx != null && idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+diff --git a/h2/src/main/org/h2/index/QueryExpressionCursor.java b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+index 43afaf8..e880988 100644
+--- a/h2/src/main/org/h2/index/QueryExpressionCursor.java
++++ b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+@@ -50,7 +50,7 @@ public boolean next() {
+                 if (index.getClass() == RecursiveIndex.class) {
+                     result.reset();
+                 } else {
+-                    result.close();
++                    index.closeResult(result);
+                 }
+                 current = null;
+                 return false;
+diff --git a/h2/src/main/org/h2/index/QueryExpressionIndex.java b/h2/src/main/org/h2/index/QueryExpressionIndex.java
+index 38f9af8..3ebd576 100644
+--- a/h2/src/main/org/h2/index/QueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/QueryExpressionIndex.java
+@@ -12,8 +12,11 @@
+ import org.h2.expression.Parameter;
+ import org.h2.message.DbException;
+ import org.h2.result.Row;
++import org.h2.result.ResultInterface;
++import org.h2.result.SearchRow;
+ import org.h2.table.Column;
+ import org.h2.table.QueryExpressionTable;
++import org.h2.value.Value;
+ 
+ /**
+  * This object represents a virtual index for a query expression.
+@@ -25,6 +28,13 @@ public abstract class QueryExpressionIndex extends Index {
+     final ArrayList<Parameter> originalParameters;
+     Query query;
+ 
++    private ResultInterface cachedResult;
++    private SearchRow cachedFirst;
++    private SearchRow cachedLast;
++    private SearchRow cachedIntersection;
++    private Value[] cachedParameters;
++    private boolean cacheStable;
++
+     QueryExpressionIndex(QueryExpressionTable table, String querySQL, ArrayList<Parameter> originalParameters) {
+         super(table, 0, null, null, 0, IndexType.createNonUnique(false));
+         this.table = table;
+@@ -44,9 +54,118 @@ public Query getQuery() {
+         return query;
+     }
+ 
++    /**
++     * Clear the result cache at the start of an execution of the owning query.
++     *
++     * @param session the current session
++     */
++    public void startQuery(SessionLocal session) {
++        clearCachedResult();
++        cacheStable = query != null && query.isStableForResultReuse();
++    }
++
++    /**
++     * Get a reusable result for the specified lookup, if one is available.
++     *
++     * @param session the current session
++     * @param first the first lookup row
++     * @param last the last lookup row
++     * @return a shallow copy, or {@code null}
++     */
++    protected final ResultInterface getCachedResult(SessionLocal session, SearchRow first, SearchRow last,
++            SearchRow intersection) {
++        if (!cacheStable || cachedResult == null || query == null || !query.canReuseResult()
++                || !sameRow(cachedFirst, first) || !sameRow(cachedLast, last)
++                || !sameRow(cachedIntersection, intersection) || !sameParameters()) {
++            return null;
++        }
++        ResultInterface result = cachedResult.createShallowCopy(session);
++        if (result != null) {
++            result.reset();
++        }
++        return result;
++    }
++
++    /**
++     * Cache the result of a lookup.
++     *
++     * @param first the first lookup row
++     * @param last the last lookup row
++     * @param result the result
++     */
++    protected final void cacheResult(SearchRow first, SearchRow last, SearchRow intersection,
++            ResultInterface result) {
++        clearCachedResult();
++        if (cacheStable && query != null && !result.isLazy() && query.canReuseResult()) {
++            cachedFirst = copyRow(first);
++            cachedLast = copyRow(last);
++            cachedIntersection = copyRow(intersection);
++            ArrayList<Parameter> parameters = query.getParameters();
++            cachedParameters = new Value[parameters.size()];
++            for (int i = 0; i < cachedParameters.length; i++) {
++                Parameter parameter = parameters.get(i);
++                cachedParameters[i] = parameter == null ? null : parameter.getParamValue();
++            }
++            cachedResult = result;
++        }
++    }
++
++    /**
++     * Close a result unless it is the cached result.
++     *
++     * @param result the result
++     */
++    final void closeResult(ResultInterface result) {
++        if (cachedResult == result) {
++            return;
++        }
++        if (query == null) {
++            result.close();
++        } else {
++            query.closeResult(result);
++        }
++    }
++
++    private void clearCachedResult() {
++        if (cachedResult != null) {
++            cachedResult.close();
++            cachedResult = null;
++            cachedFirst = cachedLast = cachedIntersection = null;
++            cachedParameters = null;
++        }
++    }
++
++    private boolean sameRow(SearchRow a, SearchRow b) {
++        return a == b || a != null && b != null && compareRows(a, b) == 0;
++    }
++
++    private boolean sameParameters() {
++        ArrayList<Parameter> parameters = query.getParameters();
++        if (parameters.size() != cachedParameters.length) {
++            return false;
++        }
++        for (int i = 0; i < cachedParameters.length; i++) {
++            Parameter parameter = parameters.get(i);
++            Value value = parameter == null ? null : parameter.getParamValue();
++            if (cachedParameters[i] != null && !cachedParameters[i].equals(value)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static SearchRow copyRow(SearchRow row) {
++        if (row == null) {
++            return null;
++        }
++        Row copy = Row.get(new Value[row.getColumnCount()], SearchRow.MEMORY_CALCULATE);
++        copy.copyFrom(row);
++        return copy;
++    }
++
+     @Override
+     public void close(SessionLocal session) {
+-        // nothing to do
++        clearCachedResult();
+     }
+ 
+     @Override
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..00d110c 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -13,6 +13,7 @@
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.result.ResultInterface;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+@@ -206,7 +207,12 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+                 setParameter(paramList, idx++, intersection.getValue(i));
+             }
+         }
+-        return new QueryExpressionCursor(this, query.query(0), first, last);
++        ResultInterface result = getCachedResult(session, first, last, intersection);
++        if (result == null) {
++            result = query.query(0);
++            cacheResult(first, last, intersection, result);
++        }
++        return new QueryExpressionCursor(this, result, first, last);
+     }
+ 
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+diff --git a/h2/src/main/org/h2/table/TableFilter.java b/h2/src/main/org/h2/table/TableFilter.java
+index e8d52c0..e6fa9bb 100644
+--- a/h2/src/main/org/h2/table/TableFilter.java
++++ b/h2/src/main/org/h2/table/TableFilter.java
+@@ -23,6 +23,7 @@
+ import org.h2.index.Index;
+ import org.h2.index.IndexCondition;
+ import org.h2.index.IndexCursor;
++import org.h2.index.QueryExpressionIndex;
+ import org.h2.message.DbException;
+ import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+@@ -407,6 +408,9 @@ public void prepare() {
+      */
+     public void startQuery(SessionLocal s) {
+         this.session = s;
++        if (index instanceof QueryExpressionIndex) {
++            ((QueryExpressionIndex) index).startQuery(s);
++        }
+         scanCount = 0;
+         if (nestedJoin != null) {
+             nestedJoin.startQuery(s);

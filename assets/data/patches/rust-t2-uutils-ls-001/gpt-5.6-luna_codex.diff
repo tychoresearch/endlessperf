@@ -1,0 +1,297 @@
+diff --git a/src/uu/ls/src/ls.rs b/src/uu/ls/src/ls.rs
+index 3feee0f..f2bbe48 100644
+--- a/src/uu/ls/src/ls.rs
++++ b/src/uu/ls/src/ls.rs
+@@ -28,6 +28,7 @@ use std::fs::{self, DirEntry, FileType, Metadata};
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+ #[cfg(windows)]
+ use std::os::windows::fs::MetadataExt;
++use std::fmt::Write as _;
+ use std::path::{Path, PathBuf};
+ #[cfg(unix)]
+ use std::time::Duration;
+@@ -1044,6 +1045,11 @@ impl PathData {
+ }
+ 
+ fn list(locs: Vec<String>, config: Config) -> i32 {
++    #[cfg(unix)]
++    if can_use_fast_recursive_path(&config) {
++        return list_fast(locs, config);
++    }
++
+     let number_of_locs = locs.len();
+ 
+     let mut files = Vec::<PathData>::new();
+@@ -1092,6 +1098,72 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+     }
+ }
+ 
++#[cfg(unix)]
++fn can_use_fast_recursive_path(config: &Config) -> bool {
++    config.recursive
++        && !config.directory
++        && config.format != Format::Long
++        && matches!(config.sort, Sort::Name | Sort::None)
++        && !matches!(config.dereference, Dereference::All)
++        && config.color.is_none()
++        && !config.inode
++        && config.indicator_style == IndicatorStyle::None
++}
++
++#[cfg(unix)]
++fn list_fast(locs: Vec<String>, config: Config) -> i32 {
++    let number_of_locs = locs.len();
++
++    // Command-line arguments still go through PathData. Besides preserving
++    // their error handling, this is needed to decide which arguments are
++    // directories and therefore need to be traversed.
++    let mut files = Vec::<PathData>::new();
++    let mut dirs = Vec::<PathData>::new();
++    let mut has_failed = false;
++
++    for loc in locs {
++        let p = PathBuf::from(&loc);
++        if !p.exists() {
++            show_error!("'{}': {}", &loc, "No such file or directory");
++            has_failed = true;
++            continue;
++        }
++
++        let path_data = PathData::new(p, &config, true);
++        let show_dir_contents = if let Ok(md) = path_data.md.as_ref() {
++            md.is_dir()
++        } else {
++            has_failed = true;
++            false
++        };
++
++        if show_dir_contents {
++            dirs.push(path_data);
++        } else {
++            files.push(path_data);
++        }
++    }
++
++    sort_entries(&mut files, &config);
++    display_items(&files, None, &config);
++
++    sort_entries(&mut dirs, &config);
++    let mut output = String::new();
++    for dir in dirs {
++        if number_of_locs > 1 {
++            writeln!(output, "\n{}:", dir.lossy_string).unwrap();
++        }
++        enter_directory_fast(&dir.p_buf, &config, &mut output);
++    }
++    print!("{}", output);
++
++    if has_failed {
++        1
++    } else {
++        0
++    }
++}
++
+ fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
+     match config.sort {
+         Sort::Time => entries.sort_by_key(|k| {
+@@ -1141,6 +1213,176 @@ fn should_display(entry: &DirEntry, config: &Config) -> bool {
+     true
+ }
+ 
++#[cfg(unix)]
++struct FastPathData {
++    entry: Option<DirEntry>,
++    p_buf: Option<PathBuf>,
++    file_name: String,
++    file_type: Option<FileType>,
++    metadata_error: Option<std::io::Error>,
++}
++
++#[cfg(unix)]
++impl FastPathData {
++    fn from_dir_entry(entry: DirEntry, ffi_name: std::ffi::OsString) -> Self {
++        let file_name = ffi_name.to_string_lossy().into_owned();
++        let (file_type, metadata_error) = match entry.file_type() {
++            Ok(file_type) => (Some(file_type), None),
++            Err(_) => match entry.path().symlink_metadata() {
++                Ok(metadata) => (Some(metadata.file_type()), None),
++                Err(error) => (None, Some(error)),
++            },
++        };
++        let entry = if file_type
++            .as_ref()
++            .map(FileType::is_dir)
++            .unwrap_or(false)
++        {
++            Some(entry)
++        } else {
++            None
++        };
++
++        Self {
++            entry,
++            p_buf: None,
++            file_name,
++            file_type,
++            metadata_error,
++        }
++    }
++
++    fn synthetic(p_buf: PathBuf, file_name: &str) -> Self {
++        Self {
++            entry: None,
++            p_buf: Some(p_buf),
++            file_name: file_name.to_owned(),
++            file_type: None,
++            metadata_error: None,
++        }
++    }
++
++    fn path(&self) -> PathBuf {
++        self.p_buf
++            .clone()
++            .unwrap_or_else(|| self.entry.as_ref().unwrap().path())
++    }
++}
++
++#[cfg(unix)]
++fn fast_path_data(entry: DirEntry, config: &Config) -> Option<FastPathData> {
++    let ffi_name = entry.file_name();
++    if config.files == Files::Normal && ffi_name.to_string_lossy().starts_with('.') {
++        return None;
++    }
++    if config.ignore_patterns.is_match(&ffi_name) {
++        return None;
++    }
++    Some(FastPathData::from_dir_entry(entry, ffi_name))
++}
++
++#[cfg(unix)]
++fn sort_fast_entries(entries: &mut Vec<FastPathData>, config: &Config) {
++    if matches!(config.sort, Sort::Name) {
++        entries.sort_by_cached_key(|entry| entry.file_name.to_lowercase());
++    }
++
++    if config.reverse {
++        entries.reverse();
++    }
++}
++
++#[cfg(unix)]
++fn display_fast_items(items: &[FastPathData], config: &Config, output: &mut String) {
++    let names = items.iter().filter_map(|item| {
++        if let Some(error) = item.metadata_error.as_ref() {
++            show_error!("'{}': {}", item.file_name, error);
++            None
++        } else {
++            Some(escape_name(item.file_name.clone(), &config.quoting_style).into())
++        }
++    });
++
++    match (&config.format, config.width) {
++        (Format::Columns, Some(width)) => {
++            output.push_str(&render_grid(names, width, Direction::TopToBottom));
++        }
++        (Format::Across, Some(width)) => {
++            output.push_str(&render_grid(names, width, Direction::LeftToRight));
++        }
++        (Format::Commas, width_opt) => {
++            let term_width = width_opt.unwrap_or(1);
++            let mut current_col = 0;
++            let mut names = names;
++            if let Some(name) = names.next() {
++                output.push_str(&name.contents);
++                current_col = name.width as u16 + 2;
++            }
++            for name in names {
++                let name_width = name.width as u16;
++                if current_col + name_width + 1 > term_width {
++                    current_col = name_width + 2;
++                    write!(output, ",\n{}", name.contents).unwrap();
++                } else {
++                    current_col += name_width + 2;
++                    write!(output, ", {}", name.contents).unwrap();
++                }
++            }
++            if current_col > 0 {
++                output.push('\n');
++            }
++        }
++        _ => {
++            for name in names {
++                writeln!(output, "{}", name.contents).unwrap();
++            }
++        }
++    }
++}
++
++#[cfg(unix)]
++fn enter_directory_fast(dir: &Path, config: &Config, output: &mut String) {
++    let mut entries = if config.files == Files::All {
++        vec![
++            FastPathData::synthetic(dir.join("."), "."),
++            FastPathData::synthetic(dir.join(".."), ".."),
++        ]
++    } else {
++        Vec::new()
++    };
++
++    let mut temp = Vec::new();
++    for result in safe_unwrap!(fs::read_dir(dir)) {
++        let entry = safe_unwrap!(result);
++        if let Some(entry) = fast_path_data(entry, config) {
++            temp.push(entry);
++        }
++    }
++
++    sort_fast_entries(&mut temp, config);
++    entries.append(&mut temp);
++
++    display_fast_items(&entries, config, output);
++
++    if config.recursive {
++        for entry in entries
++            .iter()
++            .skip(if config.files == Files::All { 2 } else { 0 })
++            .filter(|entry| {
++                entry
++                    .file_type
++                    .as_ref()
++                    .map(FileType::is_dir)
++                    .unwrap_or(false)
++            })
++        {
++            let child_path = entry.path();
++            writeln!(output, "\n{}:", child_path.to_string_lossy()).unwrap();
++            enter_directory_fast(&child_path, config, output);
++        }
++    }
++}
++
+ fn enter_directory(dir: &PathData, config: &Config) {
+     let mut entries: Vec<_> = if config.files == Files::All {
+         vec![
+@@ -1275,6 +1517,10 @@ fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
+ }
+ 
+ fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direction) {
++    print!("{}", render_grid(names, width, direction));
++}
++
++fn render_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direction) -> String {
+     let mut grid = Grid::new(GridOptions {
+         filling: Filling::Spaces(2),
+         direction,
+@@ -1285,9 +1531,9 @@ fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direct
+     }
+ 
+     match grid.fit_into_width(width as usize) {
+-        Some(output) => print!("{}", output),
++        Some(output) => output.to_string(),
+         // Width is too small for the grid, so we fit it in one column
+-        None => print!("{}", grid.fit_into_columns(1)),
++        None => grid.fit_into_columns(1).to_string(),
+     }
+ }
+ 

@@ -1,0 +1,602 @@
+diff --git a/crc32_amd64.go b/crc32_amd64.go
+index a0180a1..fd1c981 100644
+--- a/crc32_amd64.go
++++ b/crc32_amd64.go
+@@ -14,17 +14,86 @@ func haveSSE42() bool
+ func haveCLMUL() bool
+ 
+ // castagnoliSSE42 is defined in crc_amd64.s and uses the SSE4.2 CRC32
+-// instruction.
++// instruction. Inputs of 512 bytes and up are processed with four
++// independent CRC32 chains (the instruction's throughput is limited by its
++// latency) that are folded together with PCLMULQDQ; see the comments in
++// crc_amd64.s. It needs crc32cPow to have been filled in, which happens at
++// package initialization when SSE4.2 is available.
+ //go:noescape
+ func castagnoliSSE42(crc uint32, p []byte) uint32
+ 
+-// ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
+-// instruction as well as SSE 4.1.
++// crc32cMulSSE42 is defined in crc_amd64.s: it multiplies two elements of
++// GF(2^32) modulo the Castagnoli polynomial with PCLMULQDQ and a Barrett
++// reduction. Used to build crc32cPow.
+ //go:noescape
+-func ieeeCLMUL(crc uint32, p []byte) uint32
++func crc32cMulSSE42(a, b uint32) uint32
+ 
+ var sse42 = haveSSE42()
+-var useFastIEEE = haveCLMUL() && haveSSE41()
++var clmul = haveCLMUL()
++var useFastIEEE = clmul && haveSSE41()
++
++// crc32cPow[k][j] is Z^(j·256^k), where Z is the operator that advances
++// the internal register of the Castagnoli CRC by one byte: multiplication
++// by Z in GF(2^32) modulo the Castagnoli polynomial. The entries let the
++// four-chain fold in castagnoliSSE42 turn a chunk length into a
++// multiplication without a serial loop. Filled by buildCRC32CPow when
++// SSE4.2 (and so the fast path) is available.
++var crc32cPow [4][256]uint64
++
++func init() {
++	if sse42 {
++		buildCRC32CPow()
++	}
++}
++
++func buildCRC32CPow() {
++	// Z = the CRC-32C of the single byte 1, i.e. the one-byte advance
++	// operator in GF(2^32): table entry 1 of the Castagnoli table.
++	z := uint32(1)
++	for j := 0; j < 8; j++ {
++		if z&1 == 1 {
++			z = (z >> 1) ^ Castagnoli
++		} else {
++			z >>= 1
++		}
++	}
++	mul := crc32cMulSSE42
++	if !clmul {
++		mul = crc32cMulGo
++	}
++	pow := &crc32cPow
++	pow[0][0], pow[0][1] = 1, uint64(z)
++	for j := 2; j < 256; j++ {
++		pow[0][j] = uint64(mul(uint32(pow[0][j-1]), z))
++	}
++	for k := 1; k < 4; k++ {
++		pow[k][0] = 1
++		base := mul(uint32(pow[k-1][255]), uint32(pow[k-1][1])) // Z^(256^k)
++		pow[k][1] = uint64(base)
++		for j := 2; j < 256; j++ {
++			pow[k][j] = uint64(mul(uint32(pow[k][j-1]), base))
++		}
++	}
++}
++
++// crc32cMulGo multiplies two elements of GF(2^32) modulo the Castagnoli
++// polynomial without PCLMULQDQ, for CPUs with SSE4.2 but no carry-less
++// multiply (none are known, but the fold must stay correct if one appears).
++func crc32cMulGo(a, b uint32) uint32 {
++	var p uint64
++	for i := uint(0); i < 32; i++ {
++		if b&(1<<i) != 0 {
++			p ^= uint64(a) << i
++		}
++	}
++	// reduce p (degree <= 62) modulo x^32 + 0x105EC76F1
++	for d := uint(62); d >= 32; d-- {
++		if p&(1<<d) != 0 {
++			p ^= 0x105EC76F1 << (d - 32)
++		}
++	}
++	return uint32(p)
++}
+ 
+ func updateCastagnoli(crc uint32, p []byte) uint32 {
+ 	if sse42 {
+@@ -58,3 +127,8 @@ func updateIEEE(crc uint32, p []byte) uint32 {
+ 
+ 	return update(crc, IEEETable, p)
+ }
++
++// ieeeCLMUL is defined in crc_amd64.s and uses the PCLMULQDQ
++// instruction as well as SSE 4.1.
++//go:noescape
++func ieeeCLMUL(crc uint32, p []byte) uint32
+diff --git a/crc32_amd64.s b/crc32_amd64.s
+index a775a19..dcbaff5 100644
+--- a/crc32_amd64.s
++++ b/crc32_amd64.s
+@@ -1,132 +1,341 @@
+-// Copyright 2011 The Go Authors. All rights reserved.
+-// Use of this source code is governed by a BSD-style
+-// license that can be found in the LICENSE file.
+-
+ #include "textflag.h"
+ 
+-// func castagnoliSSE42(crc uint32, p []byte) uint32
+-TEXT ·castagnoliSSE42(SB),NOSPLIT,$0
+-	MOVL crc+0(FP), AX  // CRC value
+-	MOVQ p+8(FP), SI  // data pointer
+-	MOVQ p_len+16(FP), CX  // len(p)
+-
+-	NOTL AX
+-
+-	// If there are fewer than 8 bytes to process, skip alignment.
+-	CMPQ CX, $8
+-	JL less_than_8
++// --------------------------------------------------------------------
++// CRC-32C (Castagnoli) with the SSE4.2 CRC32 instruction.
++//
++// The CRC32 instruction takes 3 cycles per 8-byte word, so a single
++// dependent chain runs at 8 bytes per 3 cycles. To approach the one
++// instruction per cycle throughput, inputs of 512 bytes and more are split
++// into three contiguous chunks, checksummed with three independent chains,
++// and folded:
++//
++//	internal = c0·Z^(2q) ^ c1·Z^q ^ c2      (mod the Castagnoli polynomial)
++//
++// q is the chunk length in bytes, c0/c1/c2 are the chain registers after
++// their chunks (c0 is seeded with the initial internal register, the others
++// with zero), and Z is the operator that advances the internal register by
++// one byte, i.e. multiplication by Z in GF(2^32) modulo the Castagnoli
++// polynomial. The needed powers Z^(j·256^k) are precomputed in crc32cPow
++// (normal bit order, ready for PCLMULQDQ); the fold does two field
++// multiplications and one Barrett reduction (mu = floor(x^62/g)) with
++// PCLMULQDQ. Everything is in the normal (non-reflected) polynomial bit
++// order that PCLMULQDQ uses, so each operand is byte-reversed on the way in
++// and out with PSHUFB.
++// --------------------------------------------------------------------
++
++// mu = floor(x^62 / g) and g = the Castagnoli modulus x^32 + 0x05EC76F1
++// (normal bit order, as used by PCLMULQDQ), the Barrett-reduction
++// constants for the product of two 32-bit field elements.
++DATA ·crc32cBarrett<>+0(SB)/8, $0x417f5e6f
++DATA ·crc32cBarrett<>+8(SB)/8, $0x105ec76f1
++GLOBL ·crc32cBarrett<>(SB),RODATA,$16
++
++// byte-reversal masks for PSHUFB: converting between the reflected bit
++// order the CRC32 instruction works in and the normal order PCLMULQDQ
++// needs (bit 0 of the field element ends up in bit 0 of the low byte, so
++// reversing the 8 bytes of a 64-bit qword reverses the polynomial bits).
++DATA ·shufRev<>+0(SB)/8, $0x0f0e0d0c0b0a0908
++DATA ·shufRev<>+8(SB)/8, $0x0706050403020100
++
++// func crc32cMulSSE42(a, b uint32) uint32
++// Multiply two elements of GF(2^32) (reflected bit order, as stored in the
++// CRC registers and the power table) modulo the Castagnoli polynomial, with
++// PCLMULQDQ and a Barrett reduction. Used to build crc32cPow.
++TEXT ·crc32cMulSSE42(SB),NOSPLIT,$0-12
++	MOVL a+0(FP), AX
++	MOVL b+4(FP), BX
++	MOVQ AX, X0
++	MOVQ BX, X1
++	PCLMULQDQ $0, X1, X0     // X0 = product, degree <= 62
++	MOVQ $·crc32cBarrett<>+0(SB), CX
++	MOVOU (CX), X2           // X2 = {mu, g}
++	MOVQ X0, X1
++	PSRLQ $32, X1            // X1 = product >> 32
++	MOVQ X2, X3
++	PCLMULQDQ $0, X3, X1     // X1 = (product>>32) * mu
++	PSRLQ $30, X1            // X1 = Q
++	MOVQ X2, X3
++	MOVQ 8(CX), X3           // X3 = g
++	PCLMULQDQ $0, X3, X1     // X1 = Q * g
++	PXOR X1, X0              // X0 = remainder, < 2^32
++	MOVQ X0, AX
++	MOVL AX, ret+8(FP)
++	RET
+ 
+-	MOVQ SI, BX
++// func castagnoliSSE42(crc uint32, p []byte) uint32
++// Threshold (bytes) at which the three-way split pays for the fold; keep in
++// sync with the constant in the comparison below.
++TEXT ·castagnoliSSE42(SB),NOSPLIT,$40
++	MOVL crc+0(FP), R11   // R11 = internal (complemented) register
++	NOTL R11
++	MOVQ p+8(FP), DI      // DI = data pointer
++	MOVQ p_len+16(FP), CX // CX = len(p)
++
++	// ---- process leading bytes until the pointer is 8-byte aligned ----
++	MOVQ DI, BX
+ 	ANDQ $7, BX
+ 	JZ aligned
+-
+-	// Process the first few bytes to 8-byte align the input.
+-
+-	// BX = 8 - BX. We need to process this many bytes to align.
+-	SUBQ $1, BX
+-	XORQ $7, BX
+-
+-	BTQ $0, BX
+-	JNC align_2
+-
+-	CRC32B (SI), AX
+-	DECQ CX
+-	INCQ SI
+-
+-align_2:
+-	BTQ $1, BX
+-	JNC align_4
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $2, CX
+-	ADDQ $2, SI
+-
+-align_4:
+-	BTQ $2, BX
+-	JNC aligned
+-
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-
+-	SUBQ $4, CX
+-	ADDQ $4, SI
++	CMPQ CX, BX
++	JLE all_bytes        // cannot reach the boundary: consume it all bytewise
++	SUBQ BX, CX          // CX = bytes after alignment
++	MOVQ BX, DX          // DX = bytes to align
++align_loop:
++	CRC32B (DI), R11
++	INCQ DI
++	DECQ DX
++	JNZ align_loop
++
++all_bytes:
++	// fewer bytes than needed to reach an 8-byte boundary
++	MOVQ CX, DX
++	TESTQ DX, DX
++	JZ done
++all_bytes_loop:
++	CRC32B (DI), R11
++	INCQ DI
++	DECQ DX
++	JNZ all_bytes_loop
++	JMP done
+ 
+ aligned:
+-	// The input is now 8-byte aligned and we can process 8-byte chunks.
+-	CMPQ CX, $8
+-	JL less_than_8
+-
+-	CRC32Q (SI), AX
++	CMPQ CX, $512
++	JGE big
++	// ---- small: a single chain over 8-byte words, then the tail ----
++	MOVQ CX, DX
++	SHRQ $3, DX
++	JZ tail
++small_loop:
++	CRC32Q (DI), R11
++	ADDQ $8, DI
++	DECQ DX
++	JNZ small_loop
++	JMP tail
++
++tail:
++	// The last 0-7 bytes of the input (DI points at them). A 4-byte CRC32L,
++	// then a 2-byte CRC32W, then a byte, as in the original code, but
++	// encoded for R11 as the accumulator and (DI) as the source:
++	//   CRC32L (DI), R11  =  F2 44 0F 38 F1 17   (REX.R, reg=R11, rm=[DI])
++	//   CRC32W (DI), R11  =  66 F2 44 0F 38 F1 17
++	MOVQ p_len+16(FP), DX
++	MOVQ DI, CX
++	SUBQ p+8(FP), CX   // CX = bytes consumed so far
++	SUBQ CX, DX         // DX = bytes left, 0..7
++	TESTQ DX, DX
++	JZ done
++	CMPQ DX, $4
++	JL tail_2
++	// CRC32L (DI), R11
++	BYTE $0xf2; BYTE $0x44; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x1f
++	ADDQ $4, DI
++	SUBQ $4, DX
++tail_2:
++	CMPQ DX, $2
++	JL tail_1
++	// CRC32W (DI), R11
++	BYTE $0x66; BYTE $0xf2; BYTE $0x44; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x1f
++	ADDQ $2, DI
++	SUBQ $2, DX
++tail_1:
++	TESTQ DX, DX
++	JZ done
++	CRC32B (DI), R11
++	JMP done
++
++big:
++	// ---- three-way split ----
++	// R8 = Q0 = total 8-byte words
++	MOVQ CX, R8
++	SHRQ $3, R8
++	MOVQ $0, rembytes-24(SP) // no leftover region (unless capped below)
++	// R9 = Q = Q0/3 words per chunk, via the reciprocal 0x55555556.
++	// The power table covers q = 8Q < 2^32, so Q must stay below 2^29:
++	// larger inputs are split into regions of 3·(2^29-1) words, and the
++	// remainder (kept 8-byte aligned) re-enters this code.
++	CMPQ R8, $0x5ffffffd // 3*(2^29-1)
++	JBE nocap
++	MOVQ $0x1fffffff, R9 // Q = 2^29-1 words per chunk (region = 3Q words)
++	MOVQ R9, AX
++	ADDQ AX, AX
++	ADDQ R9, AX          // AX = 3Q words in this region
++	MOVQ AX, R8          // this region has exactly 3Q words
++	SHLQ $3, AX
++	SUBQ AX, CX          // CX = bytes remaining after this region
++	MOVQ CX, rembytes-24(SP)
++	MOVQ $0, CX          // ... so no tail words and no leftover bytes
++nocap:
++	MOVL R8, AX
++	MOVL $0x55555556, DX
++	MULL DX              // DX:AX = Q0 * 0x55555556; DX = floor(Q0/3)
++	MOVL DX, R9          // R9 = Q
++gotq:
++	// BX = q = 8*Q bytes per chunk
++	MOVQ R9, BX
++	SHLQ $3, BX
++	MOVQ BX, q-8(SP)      // save q for the fold
++	// tail words = Q0 - 3Q (0 for a capped region)
++	MOVQ R9, AX
++	ADDQ AX, AX
++	ADDQ R9, AX           // AX = 3Q
++	MOVQ R8, DX
++	SUBQ AX, DX
++	MOVQ DX, tailwords-16(SP)
++
++	// ---- three chains: c0 = R11 (seeded), c1 = R13, c2 = R14 ----
++	XORL R13, R13
++	XORL R14, R14
++	MOVQ DI, SI
++	ADDQ BX, SI           // SI = p+q
++	MOVQ SI, R12
++	ADDQ BX, R12          // R12 = p+2q
++	MOVQ R9, CX           // CX = Q iterations
++
++	// The loop is unrolled four times so that the pointer increments and
++	// the loop counter (three uops per word otherwise) don't compete with
++	// the one CRC32Q per cycle the three chains can issue.
++	MOVQ CX, AX
++	SHRQ $2, CX           // CX = Q/4 outer iterations
++	ANDQ $3, AX           // AX = Q&3 leftover words
++	MOVQ AX, tmp-32(SP)
++	TESTQ CX, CX
++	JZ loop3_remainder
++
++loop3:
++	CRC32Q (DI), R11
++	CRC32Q (SI), R13
++	CRC32Q (R12), R14
++	CRC32Q 8(DI), R11
++	CRC32Q 8(SI), R13
++	CRC32Q 8(R12), R14
++	CRC32Q 16(DI), R11
++	CRC32Q 16(SI), R13
++	CRC32Q 16(R12), R14
++	CRC32Q 24(DI), R11
++	CRC32Q 24(SI), R13
++	CRC32Q 24(R12), R14
++	ADDQ $32, DI
++	ADDQ $32, SI
++	ADDQ $32, R12
++	DECQ CX
++	JNZ loop3
++
++loop3_remainder:
++	MOVQ tmp-32(SP), CX
++	TESTQ CX, CX
++	JZ loop3_done
++loop3_r:
++	CRC32Q (DI), R11
++	ADDQ $8, DI
++	CRC32Q (SI), R13
+ 	ADDQ $8, SI
+-	SUBQ $8, CX
++	CRC32Q (R12), R14
++	ADDQ $8, R12
++	DECQ CX
++	JNZ loop3_r
++loop3_done:
++	// ---- fold the three chains: internal = c0·Z^(2q) ^ c1·Z^q ^ c2 ----
++	// Z^q is a product of at most four power-table entries (one per byte of
++	// q), each multiplication followed by a Barrett reduction; Z^(2q) is one
++	// more. All values are in the reflected bit order the CRC32 instruction
++	// and the table use, so PCLMULQDQ needs no byte swap.
++	MOVQ $·crc32cPow(SB), R15   // R15 = power table base
++	MOVQ $·crc32cBarrett<>+0(SB), AX
++	MOVQ (AX), X2               // X2 = mu (low 64 bits)
++	MOVQ 8(AX), X3              // X3 = g  (high 64 bits)
++	MOVQ q-8(SP), AX           // AX = q
++
++	// acc = pow[0][q&0xff]
++	MOVQ AX, DX
++	ANDQ $0xff, DX
++	MOVQ (R15)(DX*8), X0        // X0 = acc
++	// acc = red(acc * pow[1][(q>>8)&0xff])
++	MOVQ AX, DX
++	SHRQ $8, DX
++	ANDQ $0xff, DX
++	MOVQ 2048(R15)(DX*8), X1
++	PCLMULQDQ $0, X1, X0        // X0 = acc*e
++	MOVQ X0, X4
++	PSRLQ $32, X4
++	PCLMULQDQ $0, X2, X4        // X4 = (prod>>32)*mu
++	PSRLQ $30, X4
++	PCLMULQDQ $0, X3, X4        // X4 = Q*g
++	PXOR X4, X0                 // X0 = acc
++	// acc = red(acc * pow[2][(q>>16)&0xff])
++	MOVQ AX, DX
++	SHRQ $16, DX
++	ANDQ $0xff, DX
++	MOVQ 4096(R15)(DX*8), X1
++	PCLMULQDQ $0, X1, X0
++	MOVQ X0, X4
++	PSRLQ $32, X4
++	PCLMULQDQ $0, X2, X4
++	PSRLQ $30, X4
++	PCLMULQDQ $0, X3, X4
++	PXOR X4, X0
++	// acc = red(acc * pow[3][(q>>24)&0xff])
++	MOVQ AX, DX
++	SHRQ $24, DX
++	ANDQ $0xff, DX
++	MOVQ 6144(R15)(DX*8), X1
++	PCLMULQDQ $0, X1, X0
++	MOVQ X0, X4
++	PSRLQ $32, X4
++	PCLMULQDQ $0, X2, X4
++	PSRLQ $30, X4
++	PCLMULQDQ $0, X3, X4
++	PXOR X4, X0                 // X0 = Z^q
++	MOVQ X0, X1                 // X1 = Z^q (keep)
++	PCLMULQDQ $0, X1, X0        // X0 = Z^q · Z^q
++	MOVQ X0, X4
++	PSRLQ $32, X4
++	PCLMULQDQ $0, X2, X4
++	PSRLQ $30, X4
++	PCLMULQDQ $0, X3, X4
++	PXOR X4, X0                 // X0 = Z^(2q)
++
++	// t = c0·Z^(2q) ^ c1·Z^q ^ c2   (degree <= 62, reduced once)
++	MOVQ R11, X5
++	PCLMULQDQ $0, X0, X5        // X5 = c0·Z^(2q)
++	MOVQ R13, X6
++	PCLMULQDQ $0, X1, X6        // X6 = c1·Z^q
++	PXOR X6, X5                 // X5 = c0·Z^(2q) ^ c1·Z^q
++	MOVQ R14, X6
++	PXOR X6, X5                 // X5 = t
++	// Barrett-reduce t
++	MOVQ X5, X4
++	PSRLQ $32, X4
++	PCLMULQDQ $0, X2, X4
++	PSRLQ $30, X4
++	PCLMULQDQ $0, X3, X4
++	PXOR X4, X5                 // X5 = internal register after the fold
++	MOVQ X5, R11
++
++	// ---- tail: the remaining whole words, then r leftover bytes ----
++	MOVQ tailwords-16(SP), CX
++	TESTQ CX, CX
++	JZ tail_r
++tail_w:
++	CRC32Q (R12), R11
++	ADDQ $8, R12
++	DECQ CX
++	JNZ tail_w
++tail_r:
++	// A capped (>12 GiB) input has more regions to process: DI is 8-aligned
++	// at the region end, so re-enter the split. p+8(FP)/p_len+16(FP) still
++	// hold the original values (only consumed for the final tail).
++	MOVQ rembytes-24(SP), CX
++	TESTQ CX, CX
++	JZ tail_fin
++	MOVQ R12, DI
+ 	JMP aligned
+-
+-less_than_8:
+-	// We may have some bytes left over; process 4 bytes, then 2, then 1.
+-	BTQ $2, CX
+-	JNC less_than_4
+-
+-	// CRC32L (SI), AX
+-	BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-	ADDQ $4, SI
+-
+-less_than_4:
+-	BTQ $1, CX
+-	JNC less_than_2
+-
+-	// CRC32W (SI), AX
+-	BYTE $0x66; BYTE $0xf2; BYTE $0x0f; BYTE $0x38; BYTE $0xf1; BYTE $0x06
+-	ADDQ $2, SI
+-
+-less_than_2:
+-	BTQ $0, CX
+-	JNC done
+-
+-	CRC32B (SI), AX
++tail_fin:
++	MOVQ R12, DI   // the leftover bytes start here
++	JMP tail
+ 
+ done:
+-	NOTL AX
+-	MOVL AX, ret+32(FP)
+-	RET
+-
+-// func haveSSE42() bool
+-TEXT ·haveSSE42(SB),NOSPLIT,$0
+-	XORQ AX, AX
+-	INCL AX
+-	CPUID
+-	SHRQ $20, CX
+-	ANDQ $1, CX
+-	MOVB CX, ret+0(FP)
+-	RET
+-
+-// func haveCLMUL() bool
+-TEXT ·haveCLMUL(SB),NOSPLIT,$0
+-	XORQ AX, AX
+-	INCL AX
+-	CPUID
+-	SHRQ $1, CX
+-	ANDQ $1, CX
+-	MOVB CX, ret+0(FP)
++	NOTL R11
++	MOVL R11, ret+32(FP)
+ 	RET
+-
+-// func haveSSE41() bool
+-TEXT ·haveSSE41(SB),NOSPLIT,$0
+-	XORQ AX, AX
+-	INCL AX
+-	CPUID
+-	SHRQ $19, CX
+-	ANDQ $1, CX
+-	MOVB CX, ret+0(FP)
+-	RET
+-
+-// CRC32 polynomial data
+-//
+-// These constants are lifted from the
+-// Linux kernel, since they avoid the costly
+-// PSHUFB 16 byte reversal proposed in the
+-// original Intel paper.
+ DATA r2r1<>+0(SB)/8, $0x154442bd4
+ DATA r2r1<>+8(SB)/8, $0x1c6e41596
+ DATA r4r3<>+0(SB)/8, $0x1751997d0
+@@ -268,3 +477,33 @@ finish:
+ 	MOVL        AX, ret+32(FP)
+ 
+ 	RET
++
++// func haveSSE42() bool
++TEXT ·haveSSE42(SB),NOSPLIT,$0
++	XORQ AX, AX
++	INCL AX
++	CPUID
++	SHRQ $20, CX
++	ANDQ $1, CX
++	MOVB CX, ret+0(FP)
++	RET
++
++// func haveCLMUL() bool
++TEXT ·haveCLMUL(SB),NOSPLIT,$0
++	XORQ AX, AX
++	INCL AX
++	CPUID
++	SHRQ $1, CX
++	ANDQ $1, CX
++	MOVB CX, ret+0(FP)
++	RET
++
++// func haveSSE41() bool
++TEXT ·haveSSE41(SB),NOSPLIT,$0
++	XORQ AX, AX
++	INCL AX
++	CPUID
++	SHRQ $19, CX
++	ANDQ $1, CX
++	MOVB CX, ret+0(FP)
++	RET

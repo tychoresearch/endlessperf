@@ -1,0 +1,225 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..75ee30a 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -559,6 +559,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,73 +569,168 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
+-    var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
+-    var rc = 0L
+-
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
+-    }
+ 
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
+-        }
+-    }
++    val scanner = DelimiterScanner(matchString, limit)
++    val matchSize = matchString.size
+ 
+     while (!isClosedForRead) {
+-        val byte = readByte()
+-
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
++        if (readBuffer.exhausted()) {
++            awaitContent()
++            if (readBuffer.exhausted()) throw EOFException("Not enough data available")
+         }
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
+-            }
+-        } else {
+-            writeChannel.writeByte(byte)
+-            rc++
++        val sink = writeChannel.writeBuffer
++        UnsafeBufferOperations.readFromHead(readBuffer.buffer) { array, start, end ->
++            scanner.scan(sink, array, start, end)
+         }
++        writeChannel.flushIfNeeded()
+ 
+-        if (rc > limit) {
+-            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
+-        }
++        if (scanner.matchIndex == matchSize) return scanner.bytesRead
+     }
+ 
+     if (ignoreMissing) {
+-        appendPartialMatch()
++        scanner.writePartialMatch(writeChannel)
+         writeChannel.flush()
+-        return rc
++        return scanner.bytesRead
+     }
+ 
+     throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
+ }
+ 
+ /**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
++ * Searches the head segment of a channel for a delimiter and writes everything that precedes it to a sink.
++ *
++ * The scanner keeps its state between the calls, so a delimiter that is split between two segments
++ * is still found. Bytes that could be the beginning of a delimiter are held back until it is known
++ * whether they are part of it or not.
+  */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
++private class DelimiterScanner(
++    private val matchString: ByteString,
++    private val limit: Long,
++) {
++    private val match: ByteArray = matchString.toByteArray()
++    private val held: ByteArray = ByteArray(match.size)
++
++    /**
++     * Number of bytes that are held back because they could be the beginning of a delimiter,
++     * or [match].size when the delimiter was found.
++     */
++    var matchIndex: Int = 0
++        private set
++
++    /**
++     * Number of bytes that precede the delimiter (or the end of input).
++     */
++    var bytesRead: Long = 0L
++        private set
++
++    /**
++     * Scans `array` in the range `[start, end)` and writes the bytes that precede the delimiter to [sink].
++     *
++     * @return the number of bytes consumed, the delimiter included if it was found.
++     */
++    fun scan(sink: Sink, array: ByteArray, start: Int, end: Int): Int {
++        val match = match
++        val matchSize = match.size
++        val first = match[0]
++        var state = matchIndex
++        var i = start
++
++        while (i < end) {
++            if (state == 0) {
++                // No partial match is pending: the delimiter can only start at the next occurrence of its first byte
++                var candidate = i
++                while (candidate < end && array[candidate] != first) candidate++
++
++                if (candidate == end) {
++                    emit(sink, array, i, end)
++                    i = end
++                    break
++                }
++
++                emit(sink, array, i, candidate)
++                i = candidate
+ 
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
++                var matched = 1
++                while (matched < matchSize && i + matched < end && array[i + matched] == match[matched]) matched++
++                for (j in 0 until matched) held[j] = array[i + j]
++
++                state = matched
++                i += matched
++                if (matched == matchSize || i == end) break
++            }
++
++            // A partial match is pending: process a single byte
++            val byte = array[i]
++            if (byte == match[state]) {
++                held[state] = byte
++                i++
++                if (++state == matchSize) break
++            } else {
++                // The held bytes are not followed by the rest of the delimiter, so they belong to the output
++                emit(sink, held, 0, state)
++                state = 0
++
++                if (byte == first) {
++                    held[0] = byte
++                    state = 1
++                } else {
++                    emit(sink, byte)
++                }
++                i++
++            }
+         }
+-        if (byteString[i] == byteString[j]) {
+-            j++
++
++        matchIndex = state
++        return i - start
++    }
++
++    /**
++     * Writes the bytes that are held back as a possible beginning of the delimiter.
++     */
++    suspend fun writePartialMatch(writeChannel: ByteWriteChannel) {
++        val size = matchIndex
++        if (size == 0) return
++        writeChannel.writeFully(held, 0, size)
++        bytesRead += size
++        matchIndex = 0
++    }
++
++    private fun emit(sink: Sink, array: ByteArray, start: Int, end: Int) {
++        val count = end - start
++        if (count <= 0) return
++
++        if (count > limit - bytesRead) throw limitExceeded(sink, array, start, count)
++
++        sink.write(array, start, end)
++        bytesRead += count
++    }
++
++    private fun emit(sink: Sink, byte: Byte) {
++        if (bytesRead == limit) throw limitExceeded(sink, byte)
++
++        sink.writeByte(byte)
++        bytesRead++
++    }
++
++    private fun limitExceeded(sink: Sink, array: ByteArray, start: Int, count: Int): IOException {
++        // The original byte-by-byte implementation writes the byte that exceeds the limit before failing
++        val allowed = (limit - bytesRead + 1).toInt().coerceIn(0, count)
++        if (allowed > 0) {
++            sink.write(array, start, start + allowed)
++            bytesRead += allowed
+         }
+-        table[i] = j
++        return limitExceeded()
++    }
++
++    private fun limitExceeded(sink: Sink, byte: Byte): IOException {
++        sink.writeByte(byte)
++        bytesRead++
++        return limitExceeded()
+     }
+ 
+-    return table
++    private fun limitExceeded(): IOException =
++        IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
+ }
+ 
+ // Used in formatting errors

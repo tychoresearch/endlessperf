@@ -1,0 +1,661 @@
+diff --git a/src/uu/ls/src/ls.rs b/src/uu/ls/src/ls.rs
+index 3feee0f..f937a21 100644
+--- a/src/uu/ls/src/ls.rs
++++ b/src/uu/ls/src/ls.rs
+@@ -24,6 +24,7 @@ use quoting_style::{escape_name, QuotingStyle};
+ #[cfg(unix)]
+ use std::collections::HashMap;
+ use std::fs::{self, DirEntry, FileType, Metadata};
++use std::io::{self, BufWriter, Write};
+ #[cfg(any(unix, target_os = "redox"))]
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+ #[cfg(windows)]
+@@ -201,6 +202,17 @@ struct LongFormat {
+ }
+ 
+ impl Config {
++    fn needs_metadata(&self) -> bool {
++        #[cfg(unix)]
++        if self.inode {
++            return true;
++        }
++        self.format == Format::Long
++            || matches!(self.sort, Sort::Size | Sort::Time)
++            || self.color.is_some()
++            || self.indicator_style == IndicatorStyle::Classify
++    }
++
+     fn from(options: clap::ArgMatches) -> Config {
+         let (mut format, opt) = if let Some(format_) = options.value_of(options::FORMAT) {
+             (
+@@ -1017,12 +1029,17 @@ pub fn uumain(args: impl uucore::Args) -> i32 {
+ /// Any data that will be reused several times makes sense to be added to this structure
+ /// Caching data here helps eliminate redundant syscalls to fetch same information
+ struct PathData {
+-    // Result<MetaData> got from symlink_metadata() or metadata() based on config
+-    md: std::io::Result<Metadata>,
+-    // String formed from get_lossy_string() for the path
+-    lossy_string: String,
+-    // Name of the file - will be empty for . or ..
++    // Keep the common name-only entries small. Metadata is only allocated
++    // for options that display or sort by it.
++    md: Option<Box<Metadata>>,
++    // Directory entries usually provide the type without a metadata syscall.
++    // Keep errors here so that they are reported in listing order.
++    file_type: io::Result<FileType>,
++    // Lossy file name used for sorting and directory-entry display.
+     file_name: String,
++    // Ordinary directory entries can be displayed without stripping their
++    // parent path again. Command-line paths must retain their original spelling.
++    is_dir_entry: bool,
+     // PathBuf that all above data corresponds to
+     p_buf: PathBuf,
+ }
+@@ -1030,20 +1047,80 @@ struct PathData {
+ impl PathData {
+     fn new(p_buf: PathBuf, config: &Config, command_line: bool) -> Self {
+         let md = get_metadata(&p_buf, config, command_line);
+-        let lossy_string = p_buf.to_string_lossy().into_owned();
++        Self::with_metadata(p_buf, md, false)
++    }
++
++    fn with_metadata(p_buf: PathBuf, md: io::Result<Metadata>, is_dir_entry: bool) -> Self {
++        let (md, file_type) = match md {
++            Ok(md) => {
++                let file_type = md.file_type();
++                (Some(md), Ok(file_type))
++            }
++            Err(err) => (None, Err(err)),
++        };
++        Self::with_data(p_buf, md, file_type, is_dir_entry)
++    }
++
++    fn from_entry(entry: DirEntry, config: &Config, needs_metadata: bool) -> Self {
++        let path = entry.path();
++        if path_fits_metadata_lookup(&path) {
++            if needs_metadata && !matches!(config.dereference, Dereference::All) {
++                return Self::with_metadata(path, entry.metadata(), true);
++            }
++            let file_type = entry.file_type();
++            // -L may turn a symlink into a directory, even in a name-only listing.
++            let follow = matches!(config.dereference, Dereference::All)
++                && file_type.as_ref().map_or(true, |ft| ft.is_symlink());
++            if !follow {
++                if !needs_metadata {
++                    if let Ok(file_type) = file_type {
++                        return Self::with_data(path, None, Ok(file_type), true);
++                    }
++                }
++                // On Unix this uses the already open directory descriptor,
++                // avoiding another traversal of every parent path component.
++                return Self::with_metadata(path, entry.metadata(), true);
++            }
++        }
++        let md = get_metadata(&path, config, false);
++        Self::with_metadata(path, md, true)
++    }
++
++    fn display_name(&self, strip: Option<&Path>) -> String {
++        if self.is_dir_entry && strip.is_some() {
++            self.file_name.clone()
++        } else {
++            get_file_name(&self.p_buf, strip)
++        }
++    }
++
++    fn with_data(
++        p_buf: PathBuf,
++        md: Option<Metadata>,
++        file_type: io::Result<FileType>,
++        is_dir_entry: bool,
++    ) -> Self {
+         let name = p_buf
+             .file_name()
+             .map_or(String::new(), |s| s.to_string_lossy().into_owned());
+         Self {
+-            md,
+-            lossy_string,
++            md: md.map(Box::new),
++            file_type,
+             file_name: name,
++            is_dir_entry,
+             p_buf,
+         }
+     }
+ }
+ 
+ fn list(locs: Vec<String>, config: Config) -> i32 {
++    // Keep terminal output line buffered, but batch writes to files and pipes.
++    let stdout = io::stdout();
++    let mut output: Box<dyn Write> = if atty::is(atty::Stream::Stdout) {
++        Box::new(stdout.lock())
++    } else {
++        Box::new(BufWriter::with_capacity(64 * 1024, stdout.lock()))
++    };
+     let number_of_locs = locs.len();
+ 
+     let mut files = Vec::<PathData>::new();
+@@ -1062,8 +1139,8 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+ 
+         let path_data = PathData::new(p, &config, true);
+ 
+-        let show_dir_contents = if let Ok(md) = path_data.md.as_ref() {
+-            !config.directory && md.is_dir()
++        let show_dir_contents = if let Ok(file_type) = path_data.file_type.as_ref() {
++            !config.directory && file_type.is_dir()
+         } else {
+             has_failed = true;
+             false
+@@ -1076,15 +1153,16 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+         }
+     }
+     sort_entries(&mut files, &config);
+-    display_items(&files, None, &config);
++    display_items(&files, None, &config, output.as_mut());
+ 
+     sort_entries(&mut dirs, &config);
+     for dir in dirs {
+         if number_of_locs > 1 {
+-            println!("\n{}:", dir.lossy_string);
++            safe_writeln!(output, "\n{}:", dir.p_buf.to_string_lossy());
+         }
+-        enter_directory(&dir, &config);
++        enter_directory(&dir, &config, output.as_mut());
+     }
++    output.flush().expect("failed to flush stdout");
+     if has_failed {
+         1
+     } else {
+@@ -1092,21 +1170,20 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+     }
+ }
+ 
+-fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
++fn sort_entries(entries: &mut [PathData], config: &Config) {
+     match config.sort {
+         Sort::Time => entries.sort_by_key(|k| {
+             Reverse(
+-                k.md.as_ref()
+-                    .ok()
++                k.md.as_deref()
+                     .and_then(|md| get_system_time(&md, config))
+                     .unwrap_or(UNIX_EPOCH),
+             )
+         }),
+         Sort::Size => {
+-            entries.sort_by_key(|k| Reverse(k.md.as_ref().map(|md| md.len()).unwrap_or(0)))
++            entries.sort_by_key(|k| Reverse(k.md.as_deref().map(|md| md.len()).unwrap_or(0)))
+         }
+         // The default sort in GNU ls is case insensitive
+-        Sort::Name => entries.sort_by_key(|k| k.file_name.to_lowercase()),
++        Sort::Name => entries.sort_by_cached_key(|k| k.file_name.to_lowercase()),
+         Sort::Version => entries.sort_by(|k, j| version_cmp::version_cmp(&k.p_buf, &j.p_buf)),
+         Sort::None => {}
+     }
+@@ -1117,64 +1194,117 @@ fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
+ }
+ 
+ #[cfg(windows)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
++fn is_hidden(file_path: &DirEntry, name: &std::ffi::OsStr) -> bool {
+     let metadata = fs::metadata(file_path.path()).unwrap();
+     let attr = metadata.file_attributes();
+-    ((attr & 0x2) > 0) || file_path.file_name().to_string_lossy().starts_with('.')
++    ((attr & 0x2) > 0) || name.to_string_lossy().starts_with('.')
+ }
+ 
+ #[cfg(unix)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
+-    file_path.file_name().to_string_lossy().starts_with('.')
++fn is_hidden(_entry: &DirEntry, name: &std::ffi::OsStr) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++    name.as_bytes().starts_with(b".")
+ }
+ 
+ fn should_display(entry: &DirEntry, config: &Config) -> bool {
+     let ffi_name = entry.file_name();
+ 
+-    if config.files == Files::Normal && is_hidden(entry) {
++    if config.files == Files::Normal && is_hidden(entry, &ffi_name) {
+         return false;
+     }
+ 
+-    if config.ignore_patterns.is_match(&ffi_name) {
++    if !config.ignore_patterns.is_empty() && config.ignore_patterns.is_match(&ffi_name) {
+         return false;
+     }
+     true
+ }
+ 
+-fn enter_directory(dir: &PathData, config: &Config) {
+-    let mut entries: Vec<_> = if config.files == Files::All {
+-        vec![
+-            PathData::new(dir.p_buf.join("."), config, false),
+-            PathData::new(dir.p_buf.join(".."), config, false),
+-        ]
+-    } else {
+-        vec![]
+-    };
+-
+-    let mut temp: Vec<_> = safe_unwrap!(fs::read_dir(&dir.p_buf))
+-        .map(|res| safe_unwrap!(res))
+-        .filter(|e| should_display(e, config))
+-        .map(|e| PathData::new(DirEntry::path(&e), config, false))
+-        .collect();
+-
+-    sort_entries(&mut temp, config);
++fn enter_directory(dir: &PathData, config: &Config, output: &mut dyn Write) {
++    let read_dir = fs::read_dir(&dir.p_buf);
++    if read_dir.is_err() {
++        output.flush().expect("failed to flush stdout");
++    }
++    let read_dir = safe_unwrap!(read_dir);
++    // A readable directory need not be searchable. In that case keep the
++    // metadata lookups, which report the same per-entry errors as before.
++    let needs_metadata = config.needs_metadata() || !directory_is_searchable(&dir.p_buf);
++    let mut entries = Vec::new();
++    if config.files == Files::All {
++        for name in &[".", ".."] {
++            let path = dir.p_buf.join(name);
++            let mut entry = if !needs_metadata && path_fits_metadata_lookup(&path) {
++                // Both synthetic entries are directories. The search check
++                // above is also sufficient for looking up . and .. in dir.
++                PathData::with_data(path, None, Ok(*dir.file_type.as_ref().unwrap()), true)
++            } else {
++                PathData::new(path, config, false)
++            };
++            entry.file_name = (*name).to_owned();
++            entry.is_dir_entry = true;
++            entries.push(entry);
++        }
++    }
++    let first_entry = entries.len();
++    entries.extend(
++        read_dir
++            .map(|res| {
++                if res.is_err() {
++                    output.flush().expect("failed to flush stdout");
++                }
++                safe_unwrap!(res)
++            })
++            .filter(|e| should_display(e, config))
++            .map(|e| PathData::from_entry(e, config, needs_metadata)),
++    );
+ 
+-    entries.append(&mut temp);
++    sort_entries(&mut entries[first_entry..], config);
+ 
+-    display_items(&entries, Some(&dir.p_buf), config);
++    display_items(&entries, Some(&dir.p_buf), config, output);
+ 
+     if config.recursive {
+         for e in entries
+             .iter()
+             .skip(if config.files == Files::All { 2 } else { 0 })
+-            .filter(|p| p.md.as_ref().map(|md| md.is_dir()).unwrap_or(false))
++            .filter(|p| p.file_type.as_ref().map(|ft| ft.is_dir()).unwrap_or(false))
+         {
+-            println!("\n{}:", e.lossy_string);
+-            enter_directory(&e, config);
++            safe_writeln!(output, "\n{}:", e.p_buf.to_string_lossy());
++            enter_directory(&e, config, output);
+         }
+     }
+ }
+ 
++// Skipping stat must not hide errors for paths too long for the original
++// pathname-based metadata lookup, even when readdir supplies a file type.
++#[cfg(unix)]
++fn path_fits_metadata_lookup(path: &Path) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++    path.as_os_str().as_bytes().len() < uucore::libc::PATH_MAX as usize
++}
++
++#[cfg(not(unix))]
++fn path_fits_metadata_lookup(_path: &Path) -> bool {
++    false
++}
++
++#[cfg(unix)]
++fn directory_is_searchable(path: &Path) -> bool {
++    use std::ffi::CString;
++    use std::os::unix::ffi::OsStrExt;
++    use uucore::libc::{faccessat, AT_EACCESS, AT_FDCWD, X_OK};
++
++    match CString::new(path.as_os_str().as_bytes()) {
++        // Use effective credentials, as the metadata lookup does. This also
++        // accounts for ACLs, which cannot be inferred from permission bits.
++        Ok(path) => unsafe { faccessat(AT_FDCWD, path.as_ptr(), X_OK, AT_EACCESS) == 0 },
++        Err(_) => false,
++    }
++}
++
++#[cfg(not(unix))]
++fn directory_is_searchable(_path: &Path) -> bool {
++    false
++}
++
+ fn get_metadata(entry: &Path, config: &Config, command_line: bool) -> std::io::Result<Metadata> {
+     let dereference = match &config.dereference {
+         Dereference::All => true,
+@@ -1200,7 +1330,7 @@ fn get_metadata(entry: &Path, config: &Config, command_line: bool) -> std::io::R
+ }
+ 
+ fn display_dir_entry_size(entry: &PathData, config: &Config) -> (usize, usize) {
+-    if let Ok(md) = entry.md.as_ref() {
++    if let Some(md) = entry.md.as_deref() {
+         (
+             display_symlink_count(&md).len(),
+             display_file_size(&md, config).len(),
+@@ -1214,7 +1344,23 @@ fn pad_left(string: String, count: usize) -> String {
+     format!("{:>width$}", string, width = count)
+ }
+ 
+-fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
++fn display_items(
++    items: &[PathData],
++    strip: Option<&Path>,
++    config: &Config,
++    output: &mut dyn Write,
++) {
++    // On an error, retain stdout's original line buffering, including partial
++    // comma-separated lines, so diagnostics keep their ordering with stdout.
++    let stdout = io::stdout();
++    let mut unbuffered;
++    let output = if items.iter().any(|item| item.file_type.is_err()) {
++        output.flush().expect("failed to flush stdout");
++        unbuffered = stdout.lock();
++        &mut unbuffered as &mut dyn Write
++    } else {
++        output
++    };
+     if config.format == Format::Long {
+         let (mut max_links, mut max_size) = (1, 1);
+         for item in items {
+@@ -1223,71 +1369,70 @@ fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
+             max_size = size.max(max_size);
+         }
+         for item in items {
+-            display_item_long(item, strip, max_links, max_size, config);
++            display_item_long(item, strip, max_links, max_size, config, output);
+         }
+     } else {
+-        let names = items.iter().filter_map(|i| {
+-            let md = i.md.as_ref();
+-            match md {
+-                Err(e) => {
+-                    let filename = get_file_name(&i.p_buf, strip);
+-                    show_error!("'{}': {}", filename, e);
+-                    None
+-                }
+-                Ok(md) => Some(display_file_name(&i.p_buf, strip, &md, config)),
++        let mut names = items.iter().filter_map(|i| match i.file_type.as_ref() {
++            Err(e) => {
++                let filename = i.display_name(strip);
++                show_error!("'{}': {}", filename, e);
++                None
+             }
++            Ok(_) => Some(display_file_name(i, strip, config)),
+         });
+ 
+         match (&config.format, config.width) {
+-            (Format::Columns, Some(width)) => display_grid(names, width, Direction::TopToBottom),
+-            (Format::Across, Some(width)) => display_grid(names, width, Direction::LeftToRight),
++            (Format::Columns, Some(width)) | (Format::Across, Some(width)) => {
++                let mut grid = Grid::new(GridOptions {
++                    filling: Filling::Spaces(2),
++                    direction: if config.format == Format::Columns {
++                        Direction::TopToBottom
++                    } else {
++                        Direction::LeftToRight
++                    },
++                });
++                for name in names {
++                    grid.add(name);
++                }
++                display_grid(grid, width, output);
++            }
+             (Format::Commas, width_opt) => {
+                 let term_width = width_opt.unwrap_or(1);
+                 let mut current_col = 0;
+-                let mut names = names;
+                 if let Some(name) = names.next() {
+-                    print!("{}", name.contents);
++                    safe_write!(output, "{}", name.contents);
+                     current_col = name.width as u16 + 2;
+                 }
+                 for name in names {
+                     let name_width = name.width as u16;
+                     if current_col + name_width + 1 > term_width {
+                         current_col = name_width + 2;
+-                        print!(",\n{}", name.contents);
++                        safe_write!(output, ",\n{}", name.contents);
+                     } else {
+                         current_col += name_width + 2;
+-                        print!(", {}", name.contents);
++                        safe_write!(output, ", {}", name.contents);
+                     }
+                 }
+                 // Current col is never zero again if names have been printed.
+                 // So we print a newline.
+                 if current_col > 0 {
+-                    println!();
++                    safe_writeln!(output, "");
+                 }
+             }
+             _ => {
+                 for name in names {
+-                    println!("{}", name.contents);
++                    safe_writeln!(output, "{}", name.contents);
+                 }
+             }
+         }
+     }
+ }
+ 
+-fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direction) {
+-    let mut grid = Grid::new(GridOptions {
+-        filling: Filling::Spaces(2),
+-        direction,
+-    });
+-
+-    for name in names {
+-        grid.add(name);
+-    }
+-
++fn display_grid(grid: Grid, width: u16, output: &mut dyn Write) {
+     match grid.fit_into_width(width as usize) {
+-        Some(output) => print!("{}", output),
++        Some(display) => safe_write!(output, "{}", display),
+         // Width is too small for the grid, so we fit it in one column
+-        None => print!("{}", grid.fit_into_columns(1)),
++        None => safe_write!(output, "{}", grid.fit_into_columns(1)),
+     }
+ }
+ 
+@@ -1299,24 +1444,26 @@ fn display_item_long(
+     max_links: usize,
+     max_size: usize,
+     config: &Config,
++    output: &mut dyn Write,
+ ) {
+-    let md = match &item.md {
++    let md = match &item.file_type {
+         Err(e) => {
+-            let filename = get_file_name(&item.p_buf, strip);
++            let filename = item.display_name(strip);
+             show_error!("{}: {}", filename, e);
+             return;
+         }
+-        Ok(md) => md,
++        Ok(_) => item.md.as_deref().expect("long format requires metadata"),
+     };
+ 
+     #[cfg(unix)]
+     {
+         if config.inode {
+-            print!("{} ", get_inode(&md));
++            safe_write!(output, "{} ", get_inode(&md));
+         }
+     }
+ 
+-    print!(
++    safe_write!(
++        output,
+         "{}{} {}",
+         display_file_type(md.file_type()),
+         display_permissions(&md),
+@@ -1324,24 +1471,25 @@ fn display_item_long(
+     );
+ 
+     if config.long.owner {
+-        print!(" {}", display_uname(&md, config));
++        safe_write!(output, " {}", display_uname(&md, config));
+     }
+ 
+     if config.long.group {
+-        print!(" {}", display_group(&md, config));
++        safe_write!(output, " {}", display_group(&md, config));
+     }
+ 
+     // Author is only different from owner on GNU/Hurd, so we reuse
+     // the owner, since GNU/Hurd is not currently supported by Rust.
+     if config.long.author {
+-        print!(" {}", display_uname(&md, config));
++        safe_write!(output, " {}", display_uname(&md, config));
+     }
+ 
+-    println!(
++    safe_writeln!(
++        output,
+         " {} {} {}",
+         pad_left(display_file_size(&md, config), max_size),
+         display_date(&md, config),
+-        display_file_name(&item.p_buf, strip, &md, config).contents,
++        display_file_name(item, strip, config).contents,
+     );
+ }
+ 
+@@ -1522,8 +1670,7 @@ fn file_is_executable(md: &Metadata) -> bool {
+ }
+ 
+ #[allow(clippy::clippy::collapsible_else_if)]
+-fn classify_file(md: &Metadata) -> Option<char> {
+-    let file_type = md.file_type();
++fn classify_file(file_type: FileType, md: Option<&Metadata>) -> Option<char> {
+ 
+     if file_type.is_dir() {
+         Some('/')
+@@ -1536,7 +1683,7 @@ fn classify_file(md: &Metadata) -> Option<char> {
+                 Some('=')
+             } else if file_type.is_fifo() {
+                 Some('|')
+-            } else if file_type.is_file() && file_is_executable(&md) {
++            } else if file_type.is_file() && md.map_or(false, file_is_executable) {
+                 Some('*')
+             } else {
+                 None
+@@ -1547,27 +1694,30 @@ fn classify_file(md: &Metadata) -> Option<char> {
+     }
+ }
+ 
+-fn display_file_name(
+-    path: &Path,
+-    strip: Option<&Path>,
+-    metadata: &Metadata,
+-    config: &Config,
+-) -> Cell {
+-    let mut name = escape_name(get_file_name(path, strip), &config.quoting_style);
++fn display_file_name(item: &PathData, strip: Option<&Path>, config: &Config) -> Cell {
++    let path = &item.p_buf;
++    let file_type = item.file_type.as_ref().expect("entry was checked for errors");
++    let metadata = item.md.as_deref();
++    let mut name = escape_name(item.display_name(strip), &config.quoting_style);
+ 
+     #[cfg(unix)]
+     {
+         if config.format != Format::Long && config.inode {
+-            name = get_inode(metadata) + " " + &name;
++            name = get_inode(metadata.expect("inode display requires metadata")) + " " + &name;
+         }
+     }
+ 
+     if let Some(ls_colors) = &config.color {
+-        name = color_name(&ls_colors, path, name, metadata);
++        name = color_name(
++            &ls_colors,
++            path,
++            name,
++            metadata.expect("color requires metadata"),
++        );
+     }
+ 
+     if config.indicator_style != IndicatorStyle::None {
+-        let sym = classify_file(metadata);
++        let sym = classify_file(*file_type, metadata);
+ 
+         let char_opt = match config.indicator_style {
+             IndicatorStyle::Classify => sym,
+@@ -1593,7 +1743,7 @@ fn display_file_name(
+         }
+     }
+ 
+-    if config.format == Format::Long && metadata.file_type().is_symlink() {
++    if config.format == Format::Long && file_type.is_symlink() {
+         if let Ok(target) = path.read_link() {
+             // We don't bother updating width here because it's not used for long
+             name.push_str(" -> ");
+@@ -1601,7 +1751,16 @@ fn display_file_name(
+         }
+     }
+ 
+-    name.into()
++    if config.format == Format::Commas
++        || (matches!(config.format, Format::Columns | Format::Across) && config.width.is_some())
++    {
++        name.into()
++    } else {
++        Cell {
++            contents: name,
++            width: 0,
++        }
++    }
+ }
+ 
+ fn color_name(ls_colors: &LsColors, path: &Path, name: String, md: &Metadata) -> String {
+diff --git a/src/uu/ls/src/quoting_style.rs b/src/uu/ls/src/quoting_style.rs
+index 49456fc..b107642 100644
+--- a/src/uu/ls/src/quoting_style.rs
++++ b/src/uu/ls/src/quoting_style.rs
+@@ -250,6 +250,31 @@ fn shell_with_escape(name: String, quotes: Quotes) -> (String, bool) {
+ }
+ 
+ pub(super) fn escape_name(name: String, style: &QuotingStyle) -> String {
++    // Ordinary printable ASCII names need no escaping in any style. Reuse the
++    // input instead of rebuilding it character by character. Other names still
++    // go through the full Unicode and quoting rules below.
++    if name.bytes().all(|c| {
++        matches!(c, b'!'..=b'~')
++            && !matches!(
++                c,
++                b'~' | b'`' | b'#' | b'$' | b'&' | b'*' | b'(' | b')' | b'|'
++                    | b'[' | b']' | b'{' | b'}' | b';' | b'\\' | b'\'' | b'"'
++                    | b'<' | b'>' | b'?' | b'!'
++            )
++    }) {
++        return match style {
++            QuotingStyle::C {
++                quotes: Quotes::Double,
++            } => format!("\"{}\"", name),
++            QuotingStyle::C {
++                quotes: Quotes::Single,
++            }
++            | QuotingStyle::Shell {
++                always_quote: true, ..
++            } => format!("'{}'", name),
++            _ => name,
++        };
++    }
+     match style {
+         QuotingStyle::Literal { show_control } => {
+             if !show_control {

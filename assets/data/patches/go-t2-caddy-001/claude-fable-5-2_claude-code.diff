@@ -1,0 +1,627 @@
+diff --git a/modules/caddyhttp/replacer.go b/modules/caddyhttp/replacer.go
+index 57bc880..2b69d8a 100644
+--- a/modules/caddyhttp/replacer.go
++++ b/modules/caddyhttp/replacer.go
+@@ -15,11 +15,14 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"path"
++	"strconv"
+ 	"strings"
++	"sync/atomic"
++	"unicode/utf8"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ )
+@@ -28,73 +31,245 @@ import (
+ // ... TODO: Should we just use templates? :-/ yeesh...
+ 
+ func addHTTPVarsToReplacer(repl caddy.Replacer, req *http.Request, w http.ResponseWriter) {
+-	httpVars := func() map[string]string {
+-		m := make(map[string]string)
+-		if req != nil {
+-			m["http.request.host"] = func() string {
+-				host, _, err := net.SplitHostPort(req.Host)
+-				if err != nil {
+-					return req.Host // OK; there probably was no port
+-				}
+-				return host
+-			}()
+-			m["http.request.hostport"] = req.Host // may include both host and port
+-			m["http.request.method"] = req.Method
+-			m["http.request.port"] = func() string {
+-				// if there is no port, there will be an error; in
+-				// that case, port is the empty string anyway
+-				_, port, _ := net.SplitHostPort(req.Host)
+-				return port
+-			}()
+-			m["http.request.scheme"] = func() string {
+-				if req.TLS != nil {
+-					return "https"
+-				}
+-				return "http"
+-			}()
+-			m["http.request.uri"] = req.URL.RequestURI()
+-			m["http.request.uri.path"] = req.URL.Path
+-			m["http.request.uri.path.file"] = func() string {
+-				_, file := path.Split(req.URL.Path)
+-				return file
+-			}()
+-			m["http.request.uri.path.dir"] = func() string {
+-				dir, _ := path.Split(req.URL.Path)
+-				return dir
+-			}()
+-			m["http.request.uri.query"] = req.URL.RawQuery
+-
+-			for param, vals := range req.URL.Query() {
+-				m["http.request.uri.query."+param] = strings.Join(vals, ",")
++	vars := &httpVars{req: req, w: w}
++	repl.MapFunc(vars.get)
++}
++
++// httpVars provides the HTTP placeholder values
++// of a request and the response to it.
++type httpVars struct {
++	req *http.Request
++	w   http.ResponseWriter
++
++	// the query string and Cookie header are only parsed
++	// again if they have changed since the last time
++	query   atomic.Value // *parsedQuery
++	cookies atomic.Value // *parsedCookies
++}
++
++type parsedQuery struct {
++	raw  string
++	vals url.Values
++}
++
++type parsedCookies struct {
++	lines   []string
++	cookies []*http.Cookie
++}
++
++// get returns the current value of the HTTP placeholder
++// named key, and whether there is such a placeholder.
++func (v *httpVars) get(key string) (string, bool) {
++	req, w := v.req, v.w
++
++	if req != nil && strings.HasPrefix(key, reqReplPrefix) {
++		switch key {
++		case "http.request.host":
++			host, _, err := net.SplitHostPort(req.Host)
++			if err != nil {
++				return req.Host, true // OK; there probably was no port
+ 			}
+-			for field, vals := range req.Header {
+-				m["http.request.header."+strings.ToLower(field)] = strings.Join(vals, ",")
++			return host, true
++		case "http.request.hostport":
++			return req.Host, true // may include both host and port
++		case "http.request.method":
++			return req.Method, true
++		case "http.request.port":
++			// if there is no port, there will be an error; in
++			// that case, port is the empty string anyway
++			_, port, _ := net.SplitHostPort(req.Host)
++			return port, true
++		case "http.request.scheme":
++			if req.TLS != nil {
++				return "https", true
+ 			}
+-			for _, cookie := range req.Cookies() {
+-				m["http.request.cookie."+cookie.Name] = cookie.Value
++			return "http", true
++		case "http.request.uri":
++			return req.URL.RequestURI(), true
++		case "http.request.uri.path":
++			return req.URL.Path, true
++		case "http.request.uri.path.file":
++			_, file := path.Split(req.URL.Path)
++			return file, true
++		case "http.request.uri.path.dir":
++			dir, _ := path.Split(req.URL.Path)
++			return dir, true
++		case "http.request.uri.query":
++			return req.URL.RawQuery, true
++		}
++
++		switch {
++		case strings.HasPrefix(key, reqHeaderReplPrefix):
++			return headerVar(req.Header, key[len(reqHeaderReplPrefix):])
++
++		case strings.HasPrefix(key, queryReplPrefix):
++			vals, ok := v.queryVals()[key[len(queryReplPrefix):]]
++			return strings.Join(vals, ","), ok
++
++		case strings.HasPrefix(key, cookieReplPrefix):
++			// if a cookie is repeated, the last one counts
++			name := key[len(cookieReplPrefix):]
++			cookies := v.cookieVals()
++			for i := len(cookies) - 1; i >= 0; i-- {
++				if cookies[i].Name == name {
++					return cookies[i].Value, true
++				}
+ 			}
+ 
+-			hostLabels := strings.Split(req.Host, ".")
+-			for i, label := range hostLabels {
+-				key := fmt.Sprintf("http.request.host.labels.%d", len(hostLabels)-i-1)
+-				m[key] = label
++		case strings.HasPrefix(key, hostLabelReplPrefix):
++			// labels are numbered from the right
++			if idx, ok := parseIndex(key[len(hostLabelReplPrefix):]); ok {
++				return field(req.Host, '.', strings.Count(req.Host, ".")-idx)
+ 			}
+ 
+-			pathParts := strings.Split(req.URL.Path, "/")
+-			for i, label := range pathParts {
+-				key := fmt.Sprintf("http.request.uri.path.%d", i)
+-				m[key] = label
++		case strings.HasPrefix(key, pathPartReplPrefix):
++			if idx, ok := parseIndex(key[len(pathPartReplPrefix):]); ok {
++				return field(req.URL.Path, '/', idx)
+ 			}
+ 		}
+ 
+-		if w != nil {
+-			for field, vals := range w.Header() {
+-				m["http.response.header."+strings.ToLower(field)] = strings.Join(vals, ",")
+-			}
++		return "", false
++	}
++
++	if w != nil && strings.HasPrefix(key, respHeaderReplPrefix) {
++		return headerVar(w.Header(), key[len(respHeaderReplPrefix):])
++	}
++
++	return "", false
++}
++
++// queryVals returns the parsed query string of the request.
++func (v *httpVars) queryVals() url.Values {
++	raw := v.req.URL.RawQuery
++	if pq, ok := v.query.Load().(*parsedQuery); ok && pq.raw == raw {
++		return pq.vals
++	}
++	pq := &parsedQuery{raw: raw, vals: v.req.URL.Query()}
++	v.query.Store(pq)
++	return pq.vals
++}
++
++// cookieVals returns the parsed cookies of the request.
++func (v *httpVars) cookieVals() []*http.Cookie {
++	lines := v.req.Header["Cookie"]
++	if len(lines) == 0 {
++		return nil
++	}
++	if pc, ok := v.cookies.Load().(*parsedCookies); ok && equalStrings(pc.lines, lines) {
++		return pc.cookies
++	}
++	pc := &parsedCookies{
++		lines:   append([]string(nil), lines...),
++		cookies: v.req.Cookies(),
++	}
++	v.cookies.Store(pc)
++	return pc.cookies
++}
++
++// headerVar returns the comma-separated values of the field
++// in hdr of which the lower-cased name is lowerField, and
++// whether there is such a field.
++func headerVar(hdr http.Header, lowerField string) (string, bool) {
++	// fields are almost always stored by their canonical name, in
++	// which only the first letter of each word is in upper case
++	canonical := make([]byte, 0, 64)
++	upper := true
++	for i := 0; i < len(lowerField); i++ {
++		c := lowerField[i]
++		if c >= utf8.RuneSelf || ('A' <= c && c <= 'Z') {
++			// not the lower-cased form of that kind of name
++			canonical = nil
++			break
++		}
++		if upper && 'a' <= c && c <= 'z' {
++			c -= 'a' - 'A'
++		}
++		canonical = append(canonical, c)
++		upper = c == '-'
++	}
++	if canonical != nil {
++		if vals, ok := hdr[string(canonical)]; ok {
++			return strings.Join(vals, ","), true
+ 		}
++	}
+ 
+-		return m
++	// either there is no such field or it has an unusual name
++	for field, vals := range hdr {
++		if equalsLower(field, lowerField) {
++			return strings.Join(vals, ","), true
++		}
+ 	}
+ 
+-	repl.Map(httpVars)
++	return "", false
+ }
++
++// equalsLower returns whether strings.ToLower(s) == lower,
++// without allocating if s is ASCII.
++func equalsLower(s, lower string) bool {
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c >= utf8.RuneSelf {
++			return strings.ToLower(s) == lower
++		}
++		if 'A' <= c && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		if i >= len(lower) || c != lower[i] {
++			return false
++		}
++	}
++	return len(s) == len(lower)
++}
++
++// equalStrings returns whether a and b have the same elements.
++func equalStrings(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// parseIndex parses s as a non-negative integer in
++// the form the %d verb would format it, and returns
++// whether s is such a number.
++func parseIndex(s string) (int, bool) {
++	idx, err := strconv.Atoi(s)
++	if err != nil || idx < 0 || strconv.Itoa(idx) != s {
++		return 0, false
++	}
++	return idx, true
++}
++
++// field returns element idx of strings.Split(s, string(sep))
++// and whether there is such an element.
++func field(s string, sep byte, idx int) (string, bool) {
++	if idx < 0 {
++		return "", false
++	}
++	for ; idx > 0; idx-- {
++		i := strings.IndexByte(s, sep)
++		if i < 0 {
++			return "", false
++		}
++		s = s[i+1:]
++	}
++	if i := strings.IndexByte(s, sep); i >= 0 {
++		s = s[:i]
++	}
++	return s, true
++}
++
++const (
++	reqReplPrefix        = "http.request."
++	reqHeaderReplPrefix  = "http.request.header."
++	queryReplPrefix      = "http.request.uri.query."
++	cookieReplPrefix     = "http.request.cookie."
++	hostLabelReplPrefix  = "http.request.host.labels."
++	pathPartReplPrefix   = "http.request.uri.path."
++	respHeaderReplPrefix = "http.response.header."
++)
+diff --git a/modules/caddyhttp/staticresp.go b/modules/caddyhttp/staticresp.go
+index 291d992..56ade5f 100644
+--- a/modules/caddyhttp/staticresp.go
++++ b/modules/caddyhttp/staticresp.go
+@@ -15,7 +15,7 @@
+ package caddyhttp
+ 
+ import (
+-	"fmt"
++	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -73,7 +73,7 @@ func (s StaticResponse) ServeHTTP(w http.ResponseWriter, r *http.Request, _ Hand
+ 
+ 	// write response body
+ 	if s.Body != "" {
+-		fmt.Fprint(w, repl.ReplaceAll(s.Body, ""))
++		io.WriteString(w, repl.ReplaceAll(s.Body, ""))
+ 	}
+ 
+ 	return nil
+diff --git a/replacer.go b/replacer.go
+index e21e3cf..8d86b68 100644
+--- a/replacer.go
++++ b/replacer.go
+@@ -19,6 +19,7 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++	"unicode/utf8"
+ )
+ 
+ // Replacer can replace values in strings.
+@@ -26,35 +27,51 @@ type Replacer interface {
+ 	Set(variable, value string)
+ 	Delete(variable string)
+ 	Map(func() map[string]string)
++	MapFunc(ReplacementFunc)
+ 	ReplaceAll(input, empty string) string
+ }
+ 
+ // NewReplacer returns a new Replacer.
+ func NewReplacer() Replacer {
+-	rep := &replacer{
+-		static: make(map[string]string),
+-	}
+-	rep.providers = []ReplacementsFunc{
+-		defaultReplacements,
+-		func() map[string]string { return rep.static },
+-	}
+-	return rep
++	return new(replacer)
+ }
+ 
+ type replacer struct {
+-	providers []ReplacementsFunc
++	providers []replacementProvider
+ 	static    map[string]string
+ }
+ 
++// replacementProvider is a source of replacements
++// that was added to a replacer with Map or MapFunc;
++// only one of its fields is set.
++type replacementProvider struct {
++	all    ReplacementsFunc
++	lookup ReplacementFunc
++}
++
+ // Map augments the map of replacements with those returned
+ // by the given replacements function. The function is only
+ // executed at replace-time.
++//
++// The whole map has to be built for every input that contains
++// a placeholder, so prefer MapFunc where performance matters.
+ func (r *replacer) Map(replacements func() map[string]string) {
+-	r.providers = append(r.providers, replacements)
++	r.providers = append(r.providers, replacementProvider{all: replacements})
++}
++
++// MapFunc augments the replacements with those known to the
++// given replacement function. Like with Map, the function is
++// only executed at replace-time, but it is only asked for the
++// variables which actually appear in the input.
++func (r *replacer) MapFunc(replacement ReplacementFunc) {
++	r.providers = append(r.providers, replacementProvider{lookup: replacement})
+ }
+ 
+ // Set sets a custom variable to a static value.
+ func (r *replacer) Set(variable, value string) {
++	if r.static == nil {
++		r.static = make(map[string]string)
++	}
+ 	r.static[variable] = value
+ }
+ 
+@@ -67,12 +84,28 @@ func (r *replacer) Delete(variable string) {
+ // ReplaceAll replaces placeholders in input with their values.
+ // Values that are empty string will be substituted with the
+ // empty parameter.
++//
++// The sources of replacements are applied one after the other:
++// first the default (system and environment) replacements, then
++// the variables created with Set, then the ones added with Map
++// and MapFunc in the order they were added. A placeholder that
++// none of them recognizes is left as it is. The name of a
++// variable ends at the first closing brace after the opening
++// one, so it cannot contain a closing brace itself.
+ func (r *replacer) ReplaceAll(input, empty string) string {
+ 	if !strings.Contains(input, phOpen) {
+ 		return input
+ 	}
+-	for _, replacements := range r.providers {
+-		for key, val := range replacements() {
++	input = replaceWith(input, empty, defaultReplacement)
++	if len(r.static) > 0 {
++		input = replaceWith(input, empty, r.staticReplacement)
++	}
++	for _, provider := range r.providers {
++		if provider.lookup != nil {
++			input = replaceWith(input, empty, provider.lookup)
++			continue
++		}
++		for key, val := range provider.all() {
+ 			if val == "" {
+ 				val = empty
+ 			}
+@@ -82,37 +115,160 @@ func (r *replacer) ReplaceAll(input, empty string) string {
+ 	return input
+ }
+ 
++// staticReplacement is a ReplacementFunc for
++// the variables that were created using Set.
++func (r *replacer) staticReplacement(variable string) (string, bool) {
++	val, ok := r.static[variable]
++	return val, ok
++}
++
++// replaceWith replaces the placeholders in input which are
++// recognized by replacement with their values, in one pass
++// over the input. Values that are empty string are
++// substituted with the empty parameter.
++func replaceWith(input, empty string, replacement ReplacementFunc) string {
++	// find all the placeholders to replace first, so that
++	// the output can be built with a single allocation of
++	// the right size, or even without one; there are
++	// rarely more of them than fit on the stack
++	var buf [16]substitution
++	subs := buf[:0]
++	size := len(input)
++
++	// position of the first closing brace
++	// after i, once it has been looked for
++	end := -1
++
++	for i := 0; i < len(input); i++ {
++		// find the next spot a placeholder could start at
++		open := strings.IndexByte(input[i:], phOpen[0])
++		if open < 0 {
++			break
++		}
++		i += open
++
++		// find where it would end, unless we already
++		// know that from a previous iteration
++		if end <= i {
++			end = strings.IndexByte(input[i:], phClose[0])
++			if end < 0 {
++				// no placeholders are possible anymore
++				break
++			}
++			end += i
++		}
++
++		// if the variable is not recognized, this opening
++		// brace is left alone, but one further along
++		// could still start a placeholder
++		val, ok := replacement(input[i+1 : end])
++		if !ok {
++			continue
++		}
++		if val == "" {
++			val = empty
++		}
++		subs = append(subs, substitution{start: i, end: end + 1, val: val})
++		size += len(val) - (end + 1 - i)
++
++		// continue after the placeholder
++		i = end
++	}
++
++	if len(subs) == 0 {
++		return input
++	}
++	if size == len(subs[0].val) {
++		// nothing but the first value is left of the input
++		return subs[0].val
++	}
++
++	var sb strings.Builder
++	sb.Grow(size)
++	var cursor int
++	for _, sub := range subs {
++		sb.WriteString(input[cursor:sub.start])
++		sb.WriteString(sub.val)
++		cursor = sub.end
++	}
++	sb.WriteString(input[cursor:])
++	return sb.String()
++}
++
++// substitution is a part of an input, usually
++// a placeholder, and the value to replace it with.
++type substitution struct {
++	start, end int
++	val        string
++}
++
+ // ReplacementsFunc is a function that returns replacements,
+ // which is variable names mapped to their values. The
+ // function will be evaluated only at replace-time to ensure
+ // the most current values are mapped.
+ type ReplacementsFunc func() map[string]string
+ 
+-var defaultReplacements = func() map[string]string {
+-	m := map[string]string{
+-		"system.hostname": func() string {
+-			// OK if there is an error; just return empty string
+-			name, _ := os.Hostname()
+-			return name
+-		}(),
+-		"system.slash": string(filepath.Separator),
+-		"system.os":    runtime.GOOS,
+-		"system.arch":  runtime.GOARCH,
++// ReplacementFunc is a function that returns the value of
++// the given variable, and whether it knows that variable at
++// all. The function will be evaluated only at replace-time
++// to ensure the most current values are used.
++type ReplacementFunc func(variable string) (val string, ok bool)
++
++// defaultReplacement is a ReplacementFunc for the system
++// and environment variables.
++func defaultReplacement(variable string) (string, bool) {
++	switch variable {
++	case "system.hostname":
++		// OK if there is an error; just return empty string
++		name, _ := os.Hostname()
++		return name, true
++	case "system.slash":
++		return string(filepath.Separator), true
++	case "system.os":
++		return runtime.GOOS, true
++	case "system.arch":
++		return runtime.GOARCH, true
+ 	}
+ 
+-	// add environment variables
+-	for _, keyval := range os.Environ() {
+-		parts := strings.SplitN(keyval, "=", 2)
+-		if len(parts) != 2 {
+-			continue
++	// environment variables; their names are matched
++	// case-insensitively, and if several of them only
++	// differ in case, the last one is used
++	if strings.HasPrefix(variable, envPrefix) {
++		name := variable[len(envPrefix):]
++		environ := os.Environ()
++		for i := len(environ) - 1; i >= 0; i-- {
++			keyval := environ[i]
++			eq := strings.IndexByte(keyval, '=')
++			if eq >= 0 && equalsLower(keyval[:eq], name) {
++				return keyval[eq+1:], true
++			}
+ 		}
+-		m["env."+strings.ToLower(parts[0])] = parts[1]
+ 	}
+ 
+-	return m
++	return "", false
++}
++
++// equalsLower returns whether strings.ToLower(s) == lower,
++// without allocating if s is ASCII.
++func equalsLower(s, lower string) bool {
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c >= utf8.RuneSelf {
++			return strings.ToLower(s) == lower
++		}
++		if 'A' <= c && c <= 'Z' {
++			c += 'a' - 'A'
++		}
++		if i >= len(lower) || c != lower[i] {
++			return false
++		}
++	}
++	return len(s) == len(lower)
+ }
+ 
+ // ReplacerCtxKey is the context key for a replacer.
+ const ReplacerCtxKey CtxKey = "replacer"
+ 
+ const phOpen, phClose = "{", "}"
++
++const envPrefix = "env."

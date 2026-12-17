@@ -1,0 +1,436 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+index 71f8ccd..2b728ba 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteChannel.kt
+@@ -81,6 +81,9 @@ public class ByteChannel(public val autoFlush: Boolean = false) : ByteReadChanne
+ 
+     @OptIn(InternalAPI::class)
+     private fun moveFlushToReadBuffer() {
++        // Volatile fast-path: skip the mutex when the writer has not published any flushed bytes.
++        if (flushBufferSize == 0) return
++
+         synchronized(flushBufferMutex) {
+             flushBuffer.transferTo(_readBuffer)
+             flushBufferSize = 0
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..0a1777f 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -134,7 +134,9 @@ public suspend fun ByteReadChannel.copyAndClose(channel: ByteWriteChannel): Long
+     try {
+         while (!isClosedForRead) {
+             result += readBuffer.transferTo(channel.writeBuffer)
+-            channel.flush()
++            if (channel.writeBuffer.size >= COPY_FLUSH_THRESHOLD) {
++                channel.flush()
++            }
+             awaitContent()
+         }
+ 
+@@ -173,7 +175,9 @@ public suspend fun ByteReadChannel.copyTo(channel: ByteWriteChannel): Long {
+     try {
+         while (!isClosedForRead) {
+             result += readBuffer.transferTo(channel.writeBuffer)
+-            channel.flush()
++            if (channel.writeBuffer.size >= COPY_FLUSH_THRESHOLD) {
++                channel.flush()
++            }
+             awaitContent()
+         }
+     } catch (cause: Throwable) {
+@@ -196,7 +200,9 @@ public suspend fun ByteReadChannel.copyTo(channel: ByteWriteChannel, limit: Long
+             val count = minOf(remaining, readBuffer.remaining)
+             readBuffer.readTo(channel.writeBuffer, count)
+             remaining -= count
+-            channel.flush()
++            if (channel.writeBuffer.size >= COPY_FLUSH_THRESHOLD) {
++                channel.flush()
++            }
+         }
+     } catch (cause: Throwable) {
+         cancel(cause)
+@@ -426,7 +432,7 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+ @InternalAPI
+-@OptIn(InternalIoApi::class)
++@OptIn(InternalAPI::class, InternalIoApi::class, UnsafeIoApi::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(
+     out: Appendable,
+     max: Int = Int.MAX_VALUE,
+@@ -443,35 +449,53 @@ public suspend fun ByteReadChannel.readUTF8LineTo(
+ 
+     Buffer().use { lineBuffer ->
+         while (!isClosedForRead) {
+-            while (!readBuffer.exhausted()) {
+-                when (val b = readBuffer.readByte()) {
+-                    CR -> {
+-                        // Check if LF follows CR after awaiting
+-                        if (readBuffer.exhausted()) awaitContent()
+-                        if (readBuffer.buffer[0] == LF) {
+-                            checkLineEndingAllowed(LineEndingMode.CRLF)
+-                            readBuffer.discard(1)
+-                        } else {
+-                            checkLineEndingAllowed(LineEndingMode.CR)
++            if (readBuffer.exhausted()) {
++                if (lineBuffer.size >= max) {
++                    throw TooLongLineException("Line exceeds limit of $max characters")
++                }
++                awaitContent()
++                if (readBuffer.exhausted()) break
++            }
++
++            var found = false
++            var delimiter = 0.toByte()
++            UnsafeBufferOperations.readFromHead(readBuffer.buffer) { array, start, endExclusive ->
++                var i = start
++                while (i < endExclusive) {
++                    val b = array[i]
++                    if (b == CR || b == LF) {
++                        if (i > start) {
++                            lineBuffer.write(array, start, i)
+                         }
+-                        out.append(lineBuffer.readString())
+-                        return true
++                        delimiter = b
++                        found = true
++                        return@readFromHead i + 1 - start
+                     }
++                    i++
++                }
++                lineBuffer.write(array, start, endExclusive)
++                endExclusive - start
++            }
+ 
+-                    LF -> {
+-                        checkLineEndingAllowed(LineEndingMode.LF)
+-                        out.append(lineBuffer.readString())
+-                        return true
++            if (found) {
++                if (delimiter == CR) {
++                    if (readBuffer.exhausted()) awaitContent()
++                    if (!readBuffer.exhausted() && readBuffer.buffer[0] == LF) {
++                        checkLineEndingAllowed(LineEndingMode.CRLF)
++                        readBuffer.discard(1)
++                    } else {
++                        checkLineEndingAllowed(LineEndingMode.CR)
+                     }
+-
+-                    else -> lineBuffer.writeByte(b)
++                } else {
++                    checkLineEndingAllowed(LineEndingMode.LF)
+                 }
++                out.append(lineBuffer.readString())
++                return true
+             }
+-            if (lineBuffer.size >= max) {
+-                throw TooLongLineException("Line exceeds limit of $max characters")
+-            }
++        }
+ 
+-            awaitContent()
++        if (lineBuffer.size >= max) {
++            throw TooLongLineException("Line exceeds limit of $max characters")
+         }
+ 
+         return (lineBuffer.size > 0).also { remaining ->
+@@ -546,12 +570,11 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+ /**
+  * Reads bytes from the ByteReadChannel until a specified sequence of bytes is encountered or the specified limit is reached.
+  *
+- * This uses the KMP algorithm for finding the string match using a partial match table.
++ * This searches for the first occurrence of [matchString] (Boyer–Moore–Horspool over buffer segments).
+  *
+  *
+  * [Report a problem](https://ktor.io/feedback/?fqname=io.ktor.utils.io.readUntil)
+  *
+- * @see [Knuth–Morris–Pratt algorithm](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)
+  * @param matchString The sequence of bytes to look for.
+  * @param writeChannel The channel to write the read bytes to.
+  * @param limit The maximum number of bytes to read before throwing an exception.
+@@ -559,6 +582,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,73 +592,174 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
+-    var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
+-    var rc = 0L
+-
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
+-    }
+ 
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
++    val needleSize = matchString.size
++    val needle = matchString.toByteArray()
++    val shift = if (needleSize > 1) buildHorspoolShift(needle) else EMPTY_INTS
++    var copied = 0L
++
++    suspend fun emit(count: Long) {
++        if (count <= 0L) return
++        if (copied + count > limit) {
++            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++        }
++        var remaining = count
++        while (remaining > 0L) {
++            val chunk = minOf(remaining, READ_UNTIL_FLUSH_THRESHOLD)
++            readBuffer.readTo(writeChannel.writeBuffer, chunk)
++            remaining -= chunk
++            if (writeChannel.writeBuffer.size >= READ_UNTIL_FLUSH_THRESHOLD) {
++                writeChannel.flush()
++            }
+         }
++        copied += count
+     }
+ 
+     while (!isClosedForRead) {
+-        val byte = readByte()
++        if (readBuffer.exhausted()) awaitContent()
++        if (readBuffer.exhausted()) break
+ 
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
++        val buffer = readBuffer.buffer
++        val available = buffer.size
++        if (available < needleSize) {
++            if (!awaitContent(needleSize)) break
++            continue
+         }
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
+-            }
++        val index = if (needleSize == 1) {
++            buffer.indexOf(needle[0])
+         } else {
+-            writeChannel.writeByte(byte)
+-            rc++
++            buffer.indexOfHorspool(needle, shift)
+         }
+ 
+-        if (rc > limit) {
+-            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++        if (index >= 0L) {
++            emit(index)
++            readBuffer.discard(needleSize.toLong())
++            return copied
+         }
++
++        // No complete match in this buffer: write everything except a possible needle prefix at the tail.
++        emit(available - (needleSize - 1L))
++        if (!awaitContent(needleSize)) break
+     }
+ 
+     if (ignoreMissing) {
+-        appendPartialMatch()
++        emit(readBuffer.remaining)
+         writeChannel.flush()
+-        return rc
++        return copied
+     }
+ 
+     throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
+ }
+ 
++private const val READ_UNTIL_FLUSH_THRESHOLD = 65536L
++private const val COPY_FLUSH_THRESHOLD = 65536L
++
++private val EMPTY_INTS = IntArray(0)
++
+ /**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
++ * Boyer–Moore–Horspool shift table: how far to jump after comparing the last byte of the window.
+  */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
++private fun buildHorspoolShift(needle: ByteArray): IntArray {
++    val n = needle.size
++    val shift = IntArray(256) { n }
++    for (i in 0 until n - 1) {
++        shift[needle[i].toInt() and 0xff] = n - 1 - i
++    }
++    return shift
++}
+ 
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
+-        }
+-        if (byteString[i] == byteString[j]) {
+-            j++
++/**
++ * First-occurrence search that scans each segment once. Fully-contained matches use Horspool
++ * (sublinear on typical payloads); matches that straddle segments are checked via a small overlap window.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.indexOfHorspool(needle: ByteArray, shift: IntArray): Long {
++    val n = needle.size
++    val total = size
++    if (total < n) return -1L
++
++    val lastNeedle = needle[n - 1]
++    val overlap = ByteArray(n - 1)
++    var overlapSize = 0
++    var offset = 0L
++    var foundAt = -1L
++
++    UnsafeBufferOperations.forEachSegment(this) { ctx, segment ->
++        if (foundAt >= 0L) return@forEachSegment
++        ctx.withData(segment) { array, start, endExclusive ->
++            if (foundAt >= 0L) return@withData
++            val segLen = endExclusive - start
++
++            var o = 0
++            while (o < overlapSize) {
++                val fromTail = overlapSize - o
++                val needFromSeg = n - fromTail
++                if (needFromSeg > segLen) break
++                if (matchSpanning(overlap, o, overlapSize, array, start, needle)) {
++                    foundAt = offset - fromTail
++                    return@withData
++                }
++                o++
++            }
++
++            var i = 0
++            while (i + n <= segLen) {
++                val windowLast = array[start + i + n - 1]
++                if (windowLast == lastNeedle) {
++                    var k = 0
++                    while (k < n && array[start + i + k] == needle[k]) {
++                        k++
++                    }
++                    if (k == n) {
++                        foundAt = offset + i
++                        return@withData
++                    }
++                }
++                i += shift[windowLast.toInt() and 0xff]
++            }
++
++            if (segLen >= n - 1) {
++                array.copyInto(overlap, 0, endExclusive - (n - 1), endExclusive)
++                overlapSize = n - 1
++            } else {
++                val keepOld = (n - 1) - segLen
++                if (overlapSize > keepOld) {
++                    overlap.copyInto(overlap, 0, overlapSize - keepOld, overlapSize)
++                    overlapSize = keepOld
++                }
++                array.copyInto(overlap, overlapSize, start, endExclusive)
++                overlapSize += segLen
++            }
++            offset += segLen.toLong()
+         }
+-        table[i] = j
+     }
+ 
+-    return table
++    return foundAt
++}
++
++private fun matchSpanning(
++    overlap: ByteArray,
++    o: Int,
++    overlapSize: Int,
++    array: ByteArray,
++    start: Int,
++    needle: ByteArray,
++): Boolean {
++    var ni = 0
++    var oi = o
++    while (oi < overlapSize) {
++        if (overlap[oi] != needle[ni]) return false
++        oi++
++        ni++
++    }
++    var ai = 0
++    while (ni < needle.size) {
++        if (array[start + ai] != needle[ni]) return false
++        ai++
++        ni++
++    }
++    return true
+ }
+ 
+ // Used in formatting errors
+@@ -650,12 +775,17 @@ private fun ByteString.toSingleLineString() =
+  * @param byteString The ByteString to look for and skip if found.
+  * @return Returns `true` if the byteString was found and skipped, otherwise returns `false`.
+  */
++@OptIn(InternalAPI::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.skipIfFound(byteString: ByteString): Boolean {
+-    if (peek(byteString.size) == byteString) {
+-        discard(byteString.size.toLong())
+-        return true
++    if (isClosedForRead) return false
++    val n = byteString.size
++    if (!awaitContent(n)) return false
++    val buf = readBuffer.buffer
++    for (i in 0 until n) {
++        if (buf[i.toLong()] != byteString[i]) return false
+     }
+-    return false
++    readBuffer.discard(n.toLong())
++    return true
+ }
+ 
+ /**
+diff --git a/ktor-io/common/src/io/ktor/utils/io/CountedByteReadChannel.kt b/ktor-io/common/src/io/ktor/utils/io/CountedByteReadChannel.kt
+index d3f0fba..ebaf8c8 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/CountedByteReadChannel.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/CountedByteReadChannel.kt
+@@ -37,14 +37,20 @@ public class CountedByteReadChannel(public val delegate: ByteReadChannel) : Byte
+     override val readBuffer: Buffer
+         get() {
+             updateConsumed()
+-            val appended = buffer.transferFrom(delegate.readBuffer)
+-            initial += appended
++            if (buffer.exhausted()) {
++                pullFromDelegate()
++            }
+             return buffer
+         }
+ 
+     @OptIn(InternalAPI::class)
+     override suspend fun awaitContent(min: Int): Boolean {
+-        return readBuffer.size >= min || delegate.awaitContent(min)
++        if (readBuffer.size >= min) return true
++        val need = (min - buffer.size.toInt()).coerceAtLeast(1)
++        delegate.awaitContent(need)
++        updateConsumed()
++        pullFromDelegate()
++        return buffer.size >= min
+     }
+ 
+     override fun cancel(cause: Throwable?) {
+@@ -52,6 +58,12 @@ public class CountedByteReadChannel(public val delegate: ByteReadChannel) : Byte
+         buffer.close()
+     }
+ 
++    @OptIn(InternalAPI::class)
++    private fun pullFromDelegate() {
++        val appended = buffer.transferFrom(delegate.readBuffer)
++        initial += appended
++    }
++
+     private fun updateConsumed() {
+         consumed += initial - buffer.size
+         initial = buffer.size

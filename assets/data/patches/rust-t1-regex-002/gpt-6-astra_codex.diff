@@ -1,0 +1,350 @@
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..2e62dfa 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -53,6 +53,54 @@ pub struct IntervalSet<I> {
+     folded: bool,
+ }
+ 
++/// Accumulates a union without maintaining canonical order after each item.
++///
++/// In particular, building a character class by repeatedly inserting ranges
++/// into an `IntervalSet` takes quadratic time. This builder collects ranges
++/// and canonicalizes them only when the completed set is needed. Keeping this
++/// separate from `IntervalSet` ensures that its callers can continue to rely
++/// on canonical ordering.
++#[derive(Clone, Debug)]
++pub(super) struct IntervalSetUnion<I> {
++    ranges: Vec<I>,
++    // Preserve the case-folding state of the sets contributing to this union.
++    folded: bool,
++}
++
++impl<I: Interval> IntervalSetUnion<I> {
++    pub(super) fn new() -> IntervalSetUnion<I> {
++        IntervalSetUnion { ranges: Vec::new(), folded: true }
++    }
++
++    pub(super) fn push(&mut self, interval: I) {
++        self.folded = false;
++        // Coalesce with the last range when possible. This keeps repeated or
++        // adjacent literals compact without searching or sorting the union.
++        if let Some(last) = self.ranges.last_mut() {
++            if let Some(union) = last.union(&interval) {
++                *last = union;
++                return;
++            }
++        }
++        self.ranges.push(interval);
++    }
++
++    pub(super) fn union(&mut self, other: &IntervalSet<I>) {
++        if other.ranges.is_empty() || self.ranges == other.ranges {
++            return;
++        }
++        self.ranges.extend_from_slice(&other.ranges);
++        self.folded = self.folded && other.folded;
++    }
++
++    pub(super) fn into_set(self) -> IntervalSet<I> {
++        let mut set =
++            IntervalSet { ranges: self.ranges, folded: self.folded };
++        set.canonicalize();
++        set
++    }
++}
++
+ impl<I: Interval> Eq for IntervalSet<I> {}
+ 
+ // We implement PartialEq manually so that we don't consider the set's internal
+@@ -344,27 +392,22 @@ impl<I: Interval> IntervalSet<I> {
+         if self.is_canonical() {
+             return;
+         }
+-        self.ranges.sort();
++        self.ranges.sort_unstable();
+         assert!(!self.ranges.is_empty());
+ 
+-        // Is there a way to do this in-place with constant memory? I couldn't
+-        // figure out a way to do it. So just append the canonicalization to
+-        // the end of this range, and then drain it before we're done.
+-        let drain_end = self.ranges.len();
+-        for oldi in 0..drain_end {
+-            // If we've added at least one new range, then check if we can
+-            // merge this range in the previously added range.
+-            if self.ranges.len() > drain_end {
+-                let (last, rest) = self.ranges.split_last_mut().unwrap();
+-                if let Some(union) = last.union(&rest[oldi]) {
+-                    *last = union;
+-                    continue;
+-                }
++        // Compact the sorted ranges in place. The output never has more
++        // ranges than the input, so writing it cannot overwrite unread ranges.
++        let mut len = 1;
++        for i in 1..self.ranges.len() {
++            let range = self.ranges[i];
++            if let Some(union) = self.ranges[len - 1].union(&range) {
++                self.ranges[len - 1] = union;
++            } else {
++                self.ranges[len] = range;
++                len += 1;
+             }
+-            let range = self.ranges[oldi];
+-            self.ranges.push(range);
+         }
+-        self.ranges.drain(..drain_end);
++        self.ranges.truncate(len);
+     }
+ 
+     /// Returns true if and only if this class is in a canonical ordering.
+diff --git a/regex-syntax/src/hir/translate.rs b/regex-syntax/src/hir/translate.rs
+index 91a5e17..45c006d 100644
+--- a/regex-syntax/src/hir/translate.rs
++++ b/regex-syntax/src/hir/translate.rs
+@@ -9,7 +9,7 @@ use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+ use crate::{
+     ast::{self, Ast, Span, Visitor},
+     either::Either,
+-    hir::{self, Error, ErrorKind, Hir, HirKind},
++    hir::{self, interval::IntervalSetUnion, Error, ErrorKind, Hir, HirKind},
+     unicode::{self, ClassQuery},
+ };
+ 
+@@ -195,8 +195,9 @@ enum HirFrame {
+     Literal(Vec<u8>),
+     /// A Unicode character class. This frame is mutated as we descend into
+     /// the Ast of a character class (which is itself its own mini recursive
+-    /// structure).
+-    ClassUnicode(hir::ClassUnicode),
++    /// structure). Ranges are accumulated without canonicalizing until a
++    /// completed class is needed for a set operation or for the final HIR.
++    ClassUnicode(IntervalSetUnion<hir::ClassUnicodeRange>),
+     /// A byte-oriented character class. This frame is mutated as we descend
+     /// into the Ast of a character class (which is itself its own mini
+     /// recursive structure).
+@@ -204,7 +205,7 @@ enum HirFrame {
+     /// Byte character classes are created when Unicode mode (`u`) is disabled.
+     /// If `utf8` is enabled (the default), then a byte character is only
+     /// permitted to match ASCII text.
+-    ClassBytes(hir::ClassBytes),
++    ClassBytes(IntervalSetUnion<hir::ClassBytesRange>),
+     /// This is pushed whenever a repetition is observed. After visiting every
+     /// sub-expression in the repetition, the translator's stack is expected to
+     /// have this sentinel at the top.
+@@ -261,6 +262,13 @@ impl HirFrame {
+     /// Assert that the current stack frame is a Unicode class expression and
+     /// return it.
+     fn unwrap_class_unicode(self) -> hir::ClassUnicode {
++        hir::ClassUnicode { set: self.unwrap_class_unicode_union().into_set() }
++    }
++
++    /// Return the ranges being accumulated for a Unicode class.
++    fn unwrap_class_unicode_union(
++        self,
++    ) -> IntervalSetUnion<hir::ClassUnicodeRange> {
+         match self {
+             HirFrame::ClassUnicode(cls) => cls,
+             _ => panic!(
+@@ -274,6 +282,13 @@ impl HirFrame {
+     /// Assert that the current stack frame is a byte class expression and
+     /// return it.
+     fn unwrap_class_bytes(self) -> hir::ClassBytes {
++        hir::ClassBytes { set: self.unwrap_class_bytes_union().into_set() }
++    }
++
++    /// Return the ranges being accumulated for a byte class.
++    fn unwrap_class_bytes_union(
++        self,
++    ) -> IntervalSetUnion<hir::ClassBytesRange> {
+         match self {
+             HirFrame::ClassBytes(cls) => cls,
+             _ => panic!(
+@@ -335,10 +350,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             Ast::ClassBracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = IntervalSetUnion::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = IntervalSetUnion::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -477,10 +492,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             ast::ClassSetItem::Bracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
++                    let cls = IntervalSetUnion::new();
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
++                    let cls = IntervalSetUnion::new();
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -499,11 +514,13 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             ast::ClassSetItem::Empty(_) => {}
+             ast::ClassSetItem::Literal(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode_union();
+                     cls.push(hir::ClassUnicodeRange::new(x.c, x.c));
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes_union();
+                     let byte = self.class_literal_byte(x)?;
+                     cls.push(hir::ClassBytesRange::new(byte, byte));
+                     self.push(HirFrame::ClassBytes(cls));
+@@ -511,11 +528,13 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             }
+             ast::ClassSetItem::Range(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode_union();
+                     cls.push(hir::ClassUnicodeRange::new(x.start.c, x.end.c));
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes_union();
+                     let start = self.class_literal_byte(&x.start)?;
+                     let end = self.class_literal_byte(&x.end)?;
+                     cls.push(hir::ClassBytesRange::new(start, end));
+@@ -525,32 +544,37 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             ast::ClassSetItem::Ascii(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_ascii_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode_union();
++                    cls.union(&xcls.set);
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+                     let xcls = self.hir_ascii_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes_union();
++                    cls.union(&xcls.set);
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+             ast::ClassSetItem::Unicode(ref x) => {
+                 let xcls = self.hir_unicode_class(x)?;
+-                let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                cls.union(&xcls);
++                let mut cls =
++                    self.pop().unwrap().unwrap_class_unicode_union();
++                cls.union(&xcls.set);
+                 self.push(HirFrame::ClassUnicode(cls));
+             }
+             ast::ClassSetItem::Perl(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_perl_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_unicode_union();
++                    cls.union(&xcls.set);
+                     self.push(HirFrame::ClassUnicode(cls));
+                 } else {
+                     let xcls = self.hir_perl_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
++                    let mut cls =
++                        self.pop().unwrap().unwrap_class_bytes_union();
++                    cls.union(&xcls.set);
+                     self.push(HirFrame::ClassBytes(cls));
+                 }
+             }
+@@ -563,8 +587,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                         &mut cls1,
+                     )?;
+ 
+-                    let mut cls2 = self.pop().unwrap().unwrap_class_unicode();
+-                    cls2.union(&cls1);
++                    let mut cls2 =
++                        self.pop().unwrap().unwrap_class_unicode_union();
++                    cls2.union(&cls1.set);
+                     self.push(HirFrame::ClassUnicode(cls2));
+                 } else {
+                     let mut cls1 = self.pop().unwrap().unwrap_class_bytes();
+@@ -574,8 +599,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                         &mut cls1,
+                     )?;
+ 
+-                    let mut cls2 = self.pop().unwrap().unwrap_class_bytes();
+-                    cls2.union(&cls1);
++                    let mut cls2 =
++                        self.pop().unwrap().unwrap_class_bytes_union();
++                    cls2.union(&cls1.set);
+                     self.push(HirFrame::ClassBytes(cls2));
+                 }
+             }
+@@ -590,10 +616,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = IntervalSetUnion::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = IntervalSetUnion::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -604,10 +630,10 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
++            let cls = IntervalSetUnion::new();
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+-            let cls = hir::ClassBytes::empty();
++            let cls = IntervalSetUnion::new();
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())
+@@ -622,7 +648,7 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         if self.flags().unicode() {
+             let mut rhs = self.pop().unwrap().unwrap_class_unicode();
+             let mut lhs = self.pop().unwrap().unwrap_class_unicode();
+-            let mut cls = self.pop().unwrap().unwrap_class_unicode();
++            let mut cls = self.pop().unwrap().unwrap_class_unicode_union();
+             if self.flags().case_insensitive() {
+                 rhs.try_case_fold_simple().map_err(|_| {
+                     self.error(
+@@ -642,12 +668,12 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                 Difference => lhs.difference(&rhs),
+                 SymmetricDifference => lhs.symmetric_difference(&rhs),
+             }
+-            cls.union(&lhs);
++            cls.union(&lhs.set);
+             self.push(HirFrame::ClassUnicode(cls));
+         } else {
+             let mut rhs = self.pop().unwrap().unwrap_class_bytes();
+             let mut lhs = self.pop().unwrap().unwrap_class_bytes();
+-            let mut cls = self.pop().unwrap().unwrap_class_bytes();
++            let mut cls = self.pop().unwrap().unwrap_class_bytes_union();
+             if self.flags().case_insensitive() {
+                 rhs.case_fold_simple();
+                 lhs.case_fold_simple();
+@@ -657,7 +683,7 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                 Difference => lhs.difference(&rhs),
+                 SymmetricDifference => lhs.symmetric_difference(&rhs),
+             }
+-            cls.union(&lhs);
++            cls.union(&lhs.set);
+             self.push(HirFrame::ClassBytes(cls));
+         }
+         Ok(())

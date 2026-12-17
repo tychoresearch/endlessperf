@@ -1,0 +1,943 @@
+diff --git a/unicode/bidi/bidi.go b/unicode/bidi/bidi.go
+index fd05760..48683f4 100644
+--- a/unicode/bidi/bidi.go
++++ b/unicode/bidi/bidi.go
+@@ -18,8 +18,16 @@ package bidi // import "golang.org/x/text/unicode/bidi"
+ 
+ import (
+ 	"bytes"
++	"unicode/utf8"
++	"unsafe"
+ )
+ 
++// unsafeString returns b as a string without copying. The byte slice must
++// not be mutated while the result is in use.
++func unsafeString(b []byte) string {
++	return unsafe.String(unsafe.SliceData(b), len(b))
++}
++
+ // This API tries to avoid dealing with embedding levels for now. Under the hood
+ // these will be computed, but the question is to which extent the user should
+ // know they exist. We should at some point allow the user to specify an
+@@ -75,6 +83,7 @@ func DefaultDirection(d Direction) Option {
+ // A Paragraph holds a single Paragraph for Bidi processing.
+ type Paragraph struct {
+ 	p          []byte
++	str        string // set by SetString; p is set by SetBytes. At most one is non-nil.
+ 	o          Ordering
+ 	opts       []Option
+ 	types      []Class
+@@ -82,6 +91,7 @@ type Paragraph struct {
+ 	pairValues []rune
+ 	runes      []rune
+ 	options    options
++	scratch    *scratchBufs
+ }
+ 
+ // Initialize the p.pairTypes, p.pairValues and p.types from the input previously
+@@ -94,19 +104,51 @@ type Paragraph struct {
+ //
+ // The function has the same return values as SetBytes() / SetString()
+ func (p *Paragraph) prepareInput() (n int, err error) {
+-	p.runes = bytes.Runes(p.p)
+ 	bytecount := 0
+-	// clear slices from previous SetString or SetBytes
+-	p.pairTypes = nil
+-	p.pairValues = nil
+-	p.types = nil
+-
+-	for _, r := range p.runes {
+-		props, i := LookupRune(r)
+-		bytecount += i
++	// clear slices from previous SetString or SetBytes (reusing their
++	// capacity; none of these slices is referenced by a previous Ordering).
++	p.pairTypes = p.pairTypes[:0]
++	p.pairValues = p.pairValues[:0]
++	p.types = p.types[:0]
++
++	s := p.str
++	if len(s) == 0 && len(p.p) > 0 {
++		s = unsafeString(p.p)
++	}
++	p.runes = make([]rune, 0, utf8.RuneCountInString(s))
++	stopped := false
++	for i := 0; i < len(s); {
++		var r rune
++		var sz int
++		var props Properties
++		if c := s[i]; c < utf8.RuneSelf {
++			// ASCII fast path
++			r, sz, props = rune(c), 1, Properties{entry: bidiValues[c]}
++		} else if r, sz = utf8.DecodeRuneInString(s[i:]); r == utf8.RuneError && sz == 1 {
++			// Invalid UTF-8 byte. bytes.Runes (previously used here)
++			// converts it to U+FFFD, whose properties are not those of a
++			// single-byte lookup, so get them the same way.
++			props, _ = LookupRune(utf8.RuneError)
++		} else {
++			props, _ = LookupString(s[i : i+sz])
++		}
++		p.runes = append(p.runes, r)
++
++		if stopped {
++			// A paragraph separator was seen; the rest of the input only
++			// contributes to p.runes (see calculateOrdering).
++			i += sz
++			continue
++		}
++		// bytecount advances by the encoded length of the (possibly
++		// replaced) rune, matching LookupRune's size for it.
++		bytecount += utf8.RuneLen(r)
+ 		cls := props.Class()
+ 		if cls == B {
+-			return bytecount, nil
++			stopped = true
++			n = bytecount
++			i += sz
++			continue
+ 		}
+ 		p.types = append(p.types, cls)
+ 		if props.IsOpeningBracket() {
+@@ -121,8 +163,12 @@ func (p *Paragraph) prepareInput() (n int, err error) {
+ 			p.pairTypes = append(p.pairTypes, bpNone)
+ 			p.pairValues = append(p.pairValues, 0)
+ 		}
++		i += sz
+ 	}
+-	return bytecount, nil
++	if !stopped {
++		n = bytecount
++	}
++	return n, nil
+ }
+ 
+ // SetBytes configures p for the given paragraph text. It replaces text
+@@ -132,6 +178,7 @@ func (p *Paragraph) prepareInput() (n int, err error) {
+ // given.
+ func (p *Paragraph) SetBytes(b []byte, opts ...Option) (n int, err error) {
+ 	p.p = b
++	p.str = ""
+ 	p.opts = opts
+ 	return p.prepareInput()
+ }
+@@ -142,7 +189,8 @@ func (p *Paragraph) SetBytes(b []byte, opts ...Option) (n int, err error) {
+ // consumed from s including this separator. Error may be non-nil if options are
+ // given.
+ func (p *Paragraph) SetString(s string, opts ...Option) (n int, err error) {
+-	p.p = []byte(s)
++	p.str = s
++	p.p = nil
+ 	p.opts = opts
+ 	return p.prepareInput()
+ }
+@@ -184,7 +232,21 @@ func calculateOrdering(levels []level, runes []rune) Ordering {
+ 	prevDir := Neutral
+ 	prevI := 0
+ 
+-	o := Ordering{}
++	// The number of runs is bounded by len(levels); counting them first
++	// lets us allocate the run metadata exactly once instead of growing
++	// three slices separately.
++	numRuns := 1
++	for i := 1; i < len(levels); i++ {
++		if levels[i]&1 != levels[i-1]&1 {
++			numRuns++
++		}
++	}
++
++	o := Ordering{
++		runes:      make([][]rune, 0, numRuns),
++		directions: make([]Direction, 0, numRuns),
++		startpos:   make([]int, 0, numRuns),
++	}
+ 	// lvl = 0,2,4,...: left to right
+ 	// lvl = 1,3,5,...: right to left
+ 	for i, lvl := range levels {
+@@ -222,7 +284,10 @@ func (p *Paragraph) Order() (Ordering, error) {
+ 	if p.options.defaultDirection == RightToLeft {
+ 		lvl = 1
+ 	}
+-	para, err := newParagraph(p.types, p.pairTypes, p.pairValues, lvl)
++	if p.scratch == nil {
++		p.scratch = &scratchBufs{}
++	}
++	para, err := newParagraphScratch(p.types, p.pairTypes, p.pairValues, lvl, p.scratch)
+ 	if err != nil {
+ 		return Ordering{}, err
+ 	}
+@@ -237,7 +302,10 @@ func (p *Paragraph) Order() (Ordering, error) {
+ // ending at the given positions in the original text.
+ func (p *Paragraph) Line(start, end int) (Ordering, error) {
+ 	lineTypes := p.types[start:end]
+-	para, err := newParagraph(lineTypes, p.pairTypes[start:end], p.pairValues[start:end], -1)
++	if p.scratch == nil {
++		p.scratch = &scratchBufs{}
++	}
++	para, err := newParagraphScratch(lineTypes, p.pairTypes[start:end], p.pairValues[start:end], -1, p.scratch)
+ 	if err != nil {
+ 		return Ordering{}, err
+ 	}
+diff --git a/unicode/bidi/bracket.go b/unicode/bidi/bracket.go
+index 1853939..56e0adf 100644
+--- a/unicode/bidi/bracket.go
++++ b/unicode/bidi/bracket.go
+@@ -73,6 +73,20 @@ func (b bracketPairs) Less(i, j int) bool { return b[i].opener < b[j].opener }
+ // The identifiers for bracket types are the rune of the canonicalized opening
+ // bracket for brackets (open or close) or 0 for runes that are not brackets.
+ func resolvePairedBrackets(s *isolatingRunSequence) {
++	// Quick rejection: if no character of this sequence is a bracket that is
++	// currently ON, the pair algorithm has nothing to do. Most sequences in
++	// typical text contain no brackets at all, and skipping the setup (which
++	// includes allocating the openers list) is a significant win.
++	hasBrackets := false
++	for i, x := range s.indexes {
++		if s.p.pairTypes[x] != bpNone && s.types[i] == ON {
++			hasBrackets = true
++			break
++		}
++	}
++	if !hasBrackets {
++		return
++	}
+ 	p := bracketPairer{
+ 		sos:              s.sos,
+ 		openers:          list.New(),
+diff --git a/unicode/bidi/core.go b/unicode/bidi/core.go
+index e28ac8c..927aebd 100644
+--- a/unicode/bidi/core.go
++++ b/unicode/bidi/core.go
+@@ -66,6 +66,23 @@ func (c Class) in(set ...Class) bool {
+ 	return false
+ }
+ 
++// All class values are < 32 (see the Class declaration), so sets of classes
++// can be tested with 32-bit masks, which is considerably cheaper than the
++// variadic in() above.
++const (
++	maskIsolateInitiator = (1 << LRI) | (1 << RLI) | (1 << FSI)
++	maskRemovedByX9      = (1 << LRE) | (1 << RLE) | (1 << LRO) | (1 << RLO) |
++		(1 << PDF) | (1 << BN)
++	maskStrong      = (1 << L) | (1 << AL) | (1 << R)
++	maskWeakSep     = (1 << ES) | (1 << ET) | (1 << CS)
++	maskNumber      = (1 << AN) | (1 << EN)
++	maskParagraphBr = (1 << B) | (1 << S)
++)
++
++func (c Class) inMask(m uint32) bool {
++	return m&(1<<c) != 0
++}
++
+ // A paragraph contains the state of a paragraph.
+ type paragraph struct {
+ 	initialTypes []Class
+@@ -90,6 +107,33 @@ type paragraph struct {
+ 	// characters, and for PDIs with no matching isolate initiator, the value of
+ 	// matchingIsolateInitiator will be set to -1.
+ 	matchingIsolateInitiator []int
++
++	// Scratch buffers reused between the phases of a single run() call to
++	// avoid per-paragraph allocations. They are only valid within run().
++	// The initial capacity comes from scratch, which is owned by the
++	// Paragraph and reused across Order/Line calls.
++	scratch                 *scratchBufs
++	runScratch              []int
++	typesScratch            []Class
++	runStartScratch         []int
++	runForCharScratch       []int
++	seqScratch              []int
++	scratchPDI              []int
++	scratchIsolateInitiator []int
++	scratchIsolateStack     []int
++}
++
++// scratchBufs holds reusable buffers shared by all newParagraph calls made
++// from one Paragraph (its Order and Line methods).
++type scratchBufs struct {
++	run              []int
++	runStarts        []int
++	runForChar       []int
++	seq              []int
++	pdi              []int
++	isolateInitiator []int
++	isolateStack     []int
++	types            []Class
+ }
+ 
+ // newParagraph initializes a paragraph. The user needs to supply a few arrays
+@@ -100,6 +144,10 @@ type paragraph struct {
+ // close brackets, after normalization). The embedding levels are optional, but
+ // may be supplied to encode embedding levels of styled text.
+ func newParagraph(types []Class, pairTypes []bracketType, pairValues []rune, levels level) (*paragraph, error) {
++	return newParagraphScratch(types, pairTypes, pairValues, levels, nil)
++}
++
++func newParagraphScratch(types []Class, pairTypes []bracketType, pairValues []rune, levels level, scratch *scratchBufs) (*paragraph, error) {
+ 	var err error
+ 	if err = validateTypes(types); err != nil {
+ 		return nil, err
+@@ -114,16 +162,43 @@ func newParagraph(types []Class, pairTypes []bracketType, pairValues []rune, lev
+ 		return nil, err
+ 	}
+ 
++	// initialTypes is never written to by the algorithm (all uses are
++	// reads), so it can alias the caller's slice. resultTypes needs its own
++	// copy: rules W1-I2 mutate it, and the caller may reuse its slice (e.g.
++	// passing the same types to newParagraph several times, as the
++	// conformance tests do).
+ 	p := &paragraph{
+-		initialTypes:   append([]Class(nil), types...),
++		initialTypes:   types,
+ 		embeddingLevel: levels,
+ 
+ 		pairTypes:  pairTypes,
+ 		pairValues: pairValues,
+ 
+ 		resultTypes: append([]Class(nil), types...),
++		scratch:     scratch,
++	}
++	if scratch != nil {
++		p.runScratch = scratch.run
++		p.runStartScratch = scratch.runStarts
++		p.runForCharScratch = scratch.runForChar
++		p.seqScratch = scratch.seq
++		p.scratchPDI = scratch.pdi
++		p.scratchIsolateInitiator = scratch.isolateInitiator
++		p.scratchIsolateStack = scratch.isolateStack
++		p.typesScratch = scratch.types
+ 	}
+ 	p.run()
++	if scratch != nil {
++		// keep the grown buffers for the next call
++		scratch.run = p.runScratch
++		scratch.runStarts = p.runStartScratch
++		scratch.runForChar = p.runForCharScratch
++		scratch.seq = p.seqScratch
++		scratch.pdi = p.scratchPDI
++		scratch.isolateInitiator = p.scratchIsolateInitiator
++		scratch.isolateStack = p.scratchIsolateStack
++		scratch.types = p.typesScratch
++	}
+ 	return p, nil
+ }
+ 
+@@ -201,34 +276,42 @@ func (p *paragraph) run() {
+ //     If there is no matching isolate initiator, or the character is not a PDI,
+ //     it is set to -1.
+ func (p *paragraph) determineMatchingIsolates() {
+-	p.matchingPDI = make([]int, p.Len())
+-	p.matchingIsolateInitiator = make([]int, p.Len())
+-
++	n := p.Len()
++	if cap(p.scratchPDI) < n {
++		p.scratchPDI = make([]int, n)
++	}
++	if cap(p.scratchIsolateInitiator) < n {
++		p.scratchIsolateInitiator = make([]int, n)
++	}
++	p.matchingPDI = p.scratchPDI[:n]
++	p.matchingIsolateInitiator = p.scratchIsolateInitiator[:n]
+ 	for i := range p.matchingIsolateInitiator {
+ 		p.matchingIsolateInitiator[i] = -1
+-	}
+-
+-	for i := range p.matchingPDI {
+ 		p.matchingPDI[i] = -1
++	}
+ 
+-		if t := p.resultTypes[i]; t.in(LRI, RLI, FSI) {
+-			depthCounter := 1
+-			for j := i + 1; j < p.Len(); j++ {
+-				if u := p.resultTypes[j]; u.in(LRI, RLI, FSI) {
+-					depthCounter++
+-				} else if u == PDI {
+-					if depthCounter--; depthCounter == 0 {
+-						p.matchingPDI[i] = j
+-						p.matchingIsolateInitiator[j] = i
+-						break
+-					}
+-				}
+-			}
+-			if p.matchingPDI[i] == -1 {
+-				p.matchingPDI[i] = p.Len()
++	// BD9. A single forward pass with a stack of open isolate initiators
++	// computes the same matching as rescanning the text from each initiator
++	// (which is quadratic for inputs with many unmatched isolates).
++	stack := p.scratchIsolateStack[:0]
++	for i, t := range p.resultTypes {
++		switch t {
++		case LRI, RLI, FSI:
++			stack = append(stack, i)
++		case PDI:
++			if len(stack) > 0 {
++				initiator := stack[len(stack)-1]
++				stack = stack[:len(stack)-1]
++				p.matchingPDI[initiator] = i
++				p.matchingIsolateInitiator[i] = initiator
+ 			}
+ 		}
+ 	}
++	// Isolate initiators without a matching PDI point past the end of the text.
++	for _, initiator := range stack {
++		p.matchingPDI[initiator] = n
++	}
++	p.scratchIsolateStack = stack
+ }
+ 
+ // determineParagraphEmbeddingLevel reports the resolved paragraph direction of
+@@ -241,10 +324,10 @@ func (p *paragraph) determineParagraphEmbeddingLevel(start, end int) level {
+ 
+ 	// Rule P2.
+ 	for i := start; i < end; i++ {
+-		if t := p.resultTypes[i]; t.in(L, AL, R) {
++		if t := p.resultTypes[i]; t.inMask(maskStrong) {
+ 			strongType = t
+ 			break
+-		} else if t.in(FSI, LRI, RLI) {
++		} else if t.inMask(maskIsolateInitiator) {
+ 			i = p.matchingPDI[i] // skip over to the matching PDI
+ 			if i > end {
+ 				panic("assert (i <= end)")
+@@ -309,8 +392,8 @@ func (p *paragraph) determineExplicitEmbeddingLevels() {
+ 		// Rules X2, X3, X4, X5, X5a, X5b, X5c
+ 		switch t {
+ 		case RLE, LRE, RLO, LRO, RLI, LRI, FSI:
+-			isIsolate := t.in(RLI, LRI, FSI)
+-			isRTL := t.in(RLE, RLO, RLI)
++			isIsolate := t.inMask(maskIsolateInitiator)
++			isRTL := (t == RLE || t == RLO || t == RLI)
+ 
+ 			// override if this is an FSI that resolves to RLI
+ 			if t == FSI {
+@@ -419,7 +502,6 @@ type isolatingRunSequence struct {
+ 	indexes []int // indexes to the original string
+ 
+ 	types          []Class // type of each character using the index
+-	resolvedLevels []level // resolved levels after application of rules
+ 	level          level
+ 	sos, eos       Class
+ }
+@@ -430,10 +512,18 @@ func (i *isolatingRunSequence) Len() int { return len(i.indexes) }
+ // either L or R, for each isolating run sequence.
+ func (p *paragraph) isolatingRunSequence(indexes []int) *isolatingRunSequence {
+ 	length := len(indexes)
+-	types := make([]Class, length)
++	// All sequences together hold len(indexes) <= p.Len() types, so carve
++	// them from one shared buffer (they are all alive simultaneously).
++	types := p.typesScratch[len(p.typesScratch):cap(p.typesScratch)]
++	if cap(types) < length {
++		types = make([]Class, 0, p.Len())
++		p.typesScratch = types
++		types = types[:cap(types)]
++	}
+ 	for i, x := range indexes {
+ 		types[i] = p.resultTypes[x]
+ 	}
++	types = types[:length]
+ 
+ 	// assign level, sos and eos
+ 	prevChar := indexes[0] - 1
+@@ -447,7 +537,7 @@ func (p *paragraph) isolatingRunSequence(indexes []int) *isolatingRunSequence {
+ 
+ 	var succLevel level
+ 	lastType := types[length-1]
+-	if lastType.in(LRI, RLI, FSI) {
++	if lastType.inMask(maskIsolateInitiator) {
+ 		succLevel = p.embeddingLevel
+ 	} else {
+ 		// the first character after the end of run sequence
+@@ -496,23 +586,29 @@ func (s *isolatingRunSequence) resolveWeakTypes() {
+ 
+ 	// Rule W2.
+ 	// EN does not change at the start of the run, because sos != AL.
++	//
++	// The reference implementation scans backwards from each EN until it
++	// finds a strong type (L, R or AL), which is quadratic for paragraphs
++	// with long runs of numbers. The scan from position i only ever sees
++	// positions before i, and the only modification this rule makes
++	// (EN -> AN) is never matched by that scan, so its result is exactly
++	// the last strong type preceding i, which can be tracked in a single
++	// forward pass.
++	lastStrong := unknownClass
+ 	for i, t := range s.types {
+ 		if t == EN {
+-			for j := i - 1; j >= 0; j-- {
+-				if t := s.types[j]; t.in(L, R, AL) {
+-					if t == AL {
+-						s.types[i] = AN
+-					}
+-					break
+-				}
++			if lastStrong == AL {
++				s.types[i] = AN
+ 			}
+-		}
+-	}
+-
+-	// Rule W3.
+-	for i, t := range s.types {
+-		if t == AL {
++		} else if t == L || t == R {
++			lastStrong = t
++		} else if t == AL {
++			// Rule W3 (fused into this pass): AL becomes R. The scan above
++			// for the preceding strong type treats AL and R identically
++			// (both make EN before them into AN), so recording R here is
++			// equivalent.
+ 			s.types[i] = R
++			lastStrong = t
+ 		}
+ 	}
+ 
+@@ -543,53 +639,71 @@ func (s *isolatingRunSequence) resolveWeakTypes() {
+ 	}
+ 
+ 	// Rule W5.
+-	for i, t := range s.types {
+-		if t == ET {
++	//
++	// Scan the sequence of ET runs. For each maximal run of ETs, the type is
++	// changed to EN iff the character before the run is EN (or, at the start
++	// of the sequence, sos is EN) or the character after the run is EN. The
++	// original implementation scanned forward and, when it saw an ET, looked
++	// only *backwards* for the EN (having the forward check only via eos at
++	// end of sequence), because the index-skip at the end of its loop body
++	// had no effect and the trailing EN check only triggered for the first
++	// run of a consecutive group of ET runs. We replicate that behavior
++	// exactly.
++	{
++		sos := s.sos
++		types := s.types
++		n := len(types)
++		i := 0
++		for i < n {
++			if types[i] != ET {
++				i++
++				continue
++			}
+ 			// locate end of sequence
+ 			runStart := i
+-			runEnd := s.findRunLimit(runStart, ET)
++			for i < n && types[i] == ET {
++				i++
++			}
++			runEnd := i
+ 
+ 			// check values at ends of sequence
+-			t := s.sos
++			t := sos
+ 			if runStart > 0 {
+-				t = s.types[runStart-1]
++				t = types[runStart-1]
+ 			}
+ 			if t != EN {
+ 				t = s.eos
+-				if runEnd < len(s.types) {
+-					t = s.types[runEnd]
++				if runEnd < n {
++					t = types[runEnd]
+ 				}
+ 			}
+ 			if t == EN {
+-				setTypes(s.types[runStart:runEnd], EN)
++				setTypes(types[runStart:runEnd], EN)
+ 			}
+-			// continue at end of sequence
+-			i = runEnd
+-		}
+-	}
+-
+-	// Rule W6.
+-	for i, t := range s.types {
+-		if t.in(ES, ET, CS) {
+-			s.types[i] = ON
+ 		}
+ 	}
+ 
++	// Rule W6 (fused into the W7 loop; it neither creates nor destroys
++	// EN, L or R, so it does not interact with W7's preceding-strong-type
++	// scan).
++	//
+ 	// Rule W7.
++	//
++	// Like rule W2, the backward scan for the preceding strong type can be
++	// replaced by a forward pass. Changing an EN to L here cannot affect the
++	// outcome for later ENs: the scan stops at the first L or R, so when this
++	// rule applies the scan for subsequent positions terminates at the same
++	// L it would have terminated at anyway.
++	prevStrongType := s.sos
+ 	for i, t := range s.types {
+-		if t == EN {
+-			// set default if we reach start of run
+-			prevStrongType := s.sos
+-			for j := i - 1; j >= 0; j-- {
+-				t = s.types[j]
+-				if t == L || t == R { // AL's have been changed to R
+-					prevStrongType = t
+-					break
+-				}
+-			}
++		if t.inMask(maskWeakSep) {
++			s.types[i] = ON
++		} else if t == EN {
+ 			if prevStrongType == L {
+ 				s.types[i] = L
+ 			}
++		} else if t == L || t == R { // AL's have been changed to R
++			prevStrongType = t
+ 		}
+ 	}
+ }
+@@ -600,51 +714,60 @@ func (s *isolatingRunSequence) resolveNeutralTypes() {
+ 	// on entry, only these types can be in resultTypes
+ 	s.assertOnly(L, R, EN, AN, B, S, WS, ON, RLI, LRI, FSI, PDI)
+ 
+-	for i, t := range s.types {
+-		switch t {
+-		case WS, ON, B, S, RLI, LRI, FSI, PDI:
+-			// find bounds of run of neutrals
+-			runStart := i
+-			runEnd := s.findRunLimit(runStart, B, S, WS, ON, RLI, LRI, FSI, PDI)
++	// L..PDI all have values < 32, so a bitmask works for membership tests.
++	const neutralMask uint32 = (1 << WS) | (1 << ON) | (1 << B) | (1 << S) |
++		(1 << RLI) | (1 << LRI) | (1 << FSI) | (1 << PDI)
++
++	// find bounds of each maximal run of neutrals and resolve them; a single
++	// forward pass suffices (the "skip over run" assignments in the original
++	// loop had no effect, since they modify the range variable).
++	types := s.types
++	n := len(types)
++	for i := 0; i < n; {
++		if neutralMask&(1<<types[i]) == 0 {
++			i++
++			continue
++		}
++		runStart := i
++		for i < n && neutralMask&(1<<types[i]) != 0 {
++			i++
++		}
++		runEnd := i
+ 
+-			// determine effective types at ends of run
+-			var leadType, trailType Class
++		// determine effective types at ends of run
++		var leadType, trailType Class
+ 
+-			// Note that the character found can only be L, R, AN, or
+-			// EN.
+-			if runStart == 0 {
+-				leadType = s.sos
+-			} else {
+-				leadType = s.types[runStart-1]
+-				if leadType.in(AN, EN) {
+-					leadType = R
+-				}
+-			}
+-			if runEnd == len(s.types) {
+-				trailType = s.eos
+-			} else {
+-				trailType = s.types[runEnd]
+-				if trailType.in(AN, EN) {
+-					trailType = R
+-				}
++		// Note that the character found can only be L, R, AN, or
++		// EN.
++		if runStart == 0 {
++			leadType = s.sos
++		} else {
++			leadType = types[runStart-1]
++			if leadType.inMask(maskNumber) {
++				leadType = R
+ 			}
+-
+-			var resolvedType Class
+-			if leadType == trailType {
+-				// Rule N1.
+-				resolvedType = leadType
+-			} else {
+-				// Rule N2.
+-				// Notice the embedding level of the run is used, not
+-				// the paragraph embedding level.
+-				resolvedType = typeForLevel(s.level)
++		}
++		if runEnd == n {
++			trailType = s.eos
++		} else {
++			trailType = types[runEnd]
++			if trailType.inMask(maskNumber) {
++				trailType = R
+ 			}
++		}
+ 
+-			setTypes(s.types[runStart:runEnd], resolvedType)
+-
+-			// skip over run of (former) neutrals
+-			i = runEnd
++		var resolvedType Class
++		if leadType == trailType {
++			// Rule N1.
++			resolvedType = leadType
++		} else {
++			// Rule N2.
++			// Notice the embedding level of the run is used, not
++			// the paragraph embedding level.
++			resolvedType = typeForLevel(s.level)
+ 		}
++
++		setTypes(types[runStart:runEnd], resolvedType)
+ 	}
+ }
+ 
+@@ -666,38 +789,45 @@ func (s *isolatingRunSequence) resolveImplicitLevels() {
+ 	// on entry, only these types can be in resultTypes
+ 	s.assertOnly(L, R, EN, AN)
+ 
+-	s.resolvedLevels = make([]level, len(s.types))
+-	setLevels(s.resolvedLevels, s.level)
+-
++	// The resolved levels are written straight into p.resultLevels. The
++	// original implementation filled a per-sequence resolvedLevels array
++	// with s.level and copied it back in applyLevelsAndTypes; no other
++	// sequence reads resultLevels in between (all sequences are constructed
++	// before any of them is processed), so the intermediate array is not
++	// needed.
++	base := s.level
+ 	if (s.level & 1) == 0 { // even level
+-		for i, t := range s.types {
++		for i, x := range s.indexes {
+ 			// Rule I1.
+-			if t == L {
++			switch t := s.types[i]; t {
++			case L:
+ 				// no change
+-			} else if t == R {
+-				s.resolvedLevels[i] += 1
+-			} else { // t == AN || t == EN
+-				s.resolvedLevels[i] += 2
++				s.p.resultLevels[x] = base
++			case R:
++				s.p.resultLevels[x] = base + 1
++			default: // t == AN || t == EN
++				s.p.resultLevels[x] = base + 2
+ 			}
+ 		}
+ 	} else { // odd level
+-		for i, t := range s.types {
++		for i, x := range s.indexes {
+ 			// Rule I2.
+-			if t == R {
++			if s.types[i] == R {
+ 				// no change
++				s.p.resultLevels[x] = base
+ 			} else { // t == L || t == AN || t == EN
+-				s.resolvedLevels[i] += 1
++				s.p.resultLevels[x] = base + 1
+ 			}
+ 		}
+ 	}
+ }
+ 
+-// Applies the levels and types resolved in rules W1-I2 to the
+-// resultLevels array.
++// Applies the types resolved in rules W1-I2 to the resultTypes array. The
++// resolved levels have already been written to resultLevels by
++// resolveImplicitLevels.
+ func (s *isolatingRunSequence) applyLevelsAndTypes() {
+ 	for i, x := range s.indexes {
+ 		s.p.resultTypes[x] = s.types[i]
+-		s.p.resultLevels[x] = s.resolvedLevels[i]
+ 	}
+ }
+ 
+@@ -721,85 +851,117 @@ loop:
+ // Algorithm validation. Assert that all values in types are in the
+ // provided set.
+ func (s *isolatingRunSequence) assertOnly(codes ...Class) {
+-loop:
++	var allowed uint32
++	for _, c := range codes {
++		allowed |= 1 << c
++	}
+ 	for i, t := range s.types {
+-		for _, c := range codes {
+-			if t == c {
+-				continue loop
+-			}
++		if allowed&(1<<t) == 0 {
++			panic(fmt.Errorf("invalid bidi code %v present in assertOnly at position %d", t, s.indexes[i]))
+ 		}
+-		panic(fmt.Errorf("invalid bidi code %v present in assertOnly at position %d", t, s.indexes[i]))
+ 	}
+ }
+ 
+-// determineLevelRuns returns an array of level runs. Each level run is
+-// described as an array of indexes into the input string.
+-//
+-// Determines the level runs. Rule X9 will be applied in determining the
+-// runs, in the way that makes sure the characters that are supposed to be
+-// removed are not included in the runs.
+-func (p *paragraph) determineLevelRuns() [][]int {
+-	run := []int{}
+-	allRuns := [][]int{}
++// determineLevelRuns computes the level runs (rule X9: characters removed by
++// X9 are skipped). The runs are concatenated into a single flat index slice
++// (runIndexes); run i covers runIndexes[runStarts[i]:runStarts[i+1]].
++func (p *paragraph) determineLevelRuns(runIndexes []int, runStarts []int) ([]int, []int) {
++	// Every non-X9-removed character is in exactly one run, so the flat
++	// index slice never grows beyond p.Len(); size it up front to avoid
++	// repeated growslice copies.
++	if cap(runIndexes) < p.Len() {
++		runIndexes = make([]int, 0, p.Len())
++	}
++	runIndexes = runIndexes[:0]
++	runStarts = append(runStarts[:0], 0)
+ 	currentLevel := implicitLevel
+ 
+ 	for i := range p.initialTypes {
+-		if !isRemovedByX9(p.initialTypes[i]) {
+-			if p.resultLevels[i] != currentLevel {
+-				// we just encountered a new run; wrap up last run
+-				if currentLevel >= 0 { // only wrap it up if there was a run
+-					allRuns = append(allRuns, run)
+-					run = nil
+-				}
+-				// Start new run
+-				currentLevel = p.resultLevels[i]
++		if isRemovedByX9(p.initialTypes[i]) {
++			continue
++		}
++		if lvl := p.resultLevels[i]; lvl != currentLevel {
++			// we just encountered a new run; wrap up last run
++			if currentLevel >= 0 { // only wrap it up if there was a run
++				runStarts = append(runStarts, len(runIndexes))
+ 			}
+-			run = append(run, i)
++			// Start new run
++			currentLevel = lvl
+ 		}
++		runIndexes = append(runIndexes, i)
+ 	}
+ 	// Wrap up the final run, if any
+-	if len(run) > 0 {
+-		allRuns = append(allRuns, run)
++	if len(runIndexes) > runStarts[len(runStarts)-1] {
++		runStarts = append(runStarts, len(runIndexes))
+ 	}
+-	return allRuns
++	return runIndexes, runStarts
+ }
+ 
+ // Definition BD13. Determine isolating run sequences.
+ func (p *paragraph) determineIsolatingRunSequences() []*isolatingRunSequence {
+-	levelRuns := p.determineLevelRuns()
++	runIndexes, runStarts := p.determineLevelRuns(p.runScratch, p.runStartScratch)
++	p.runScratch, p.runStartScratch = runIndexes, runStarts
++	numRuns := len(runStarts) - 1
+ 
+ 	// Compute the run that each character belongs to
+-	runForCharacter := make([]int, p.Len())
+-	for i, run := range levelRuns {
+-		for _, index := range run {
++	runForCharacter := p.runForCharScratch
++	if cap(runForCharacter) < p.Len() {
++		runForCharacter = make([]int, p.Len())
++	} else {
++		runForCharacter = runForCharacter[:p.Len()]
++	}
++	for i := 0; i < numRuns; i++ {
++		for _, index := range runIndexes[runStarts[i]:runStarts[i+1]] {
+ 			runForCharacter[index] = i
+ 		}
+ 	}
++	p.runForCharScratch = runForCharacter
+ 
+ 	sequences := []*isolatingRunSequence{}
+ 
+-	var currentRunSequence []int
++	// The isolating run sequences together contain each level run exactly
++	// once, so their combined length is len(runIndexes). Carve each
++	// sequence's index slice from a single shared buffer; the slices are
++	// disjoint, so they can all be kept alive simultaneously.
++	seqBuf := p.seqScratch
++	if cap(seqBuf) < len(runIndexes) {
++		seqBuf = make([]int, 0, len(runIndexes))
++	}
++	seqBuf = seqBuf[:0]
++	written := 0 // absolute end of the sequences written so far in seqBuf
++	if cap(p.typesScratch) < len(runIndexes) {
++		p.typesScratch = make([]Class, 0, len(runIndexes))
++	}
++	p.typesScratch = p.typesScratch[:0]
+ 
+-	for _, run := range levelRuns {
++	for i := 0; i < numRuns; i++ {
++		run := runIndexes[runStarts[i]:runStarts[i+1]]
+ 		first := run[0]
+ 		if p.initialTypes[first] != PDI || p.matchingIsolateInitiator[first] == -1 {
+-			currentRunSequence = nil
+-			// int run = i;
++			// Append into the spare capacity of seqBuf.
++			base := written
++			seqLen := 0
+ 			for {
+-				// Copy this level run into currentRunSequence
+-				currentRunSequence = append(currentRunSequence, run...)
++				// Copy this level run into seqBuf
++				seqBuf = append(seqBuf, run...)
++				seqLen += len(run)
+ 
+-				last := currentRunSequence[len(currentRunSequence)-1]
++				last := seqBuf[len(seqBuf)-1]
+ 				lastT := p.initialTypes[last]
+-				if lastT.in(LRI, RLI, FSI) && p.matchingPDI[last] != p.Len() {
+-					run = levelRuns[runForCharacter[p.matchingPDI[last]]]
++				if lastT.inMask(maskIsolateInitiator) && p.matchingPDI[last] != p.Len() {
++					next := runForCharacter[p.matchingPDI[last]]
++					run = runIndexes[runStarts[next]:runStarts[next+1]]
+ 				} else {
+ 					break
+ 				}
+ 			}
+-			sequences = append(sequences, p.isolatingRunSequence(currentRunSequence))
++			written = written + seqLen
++			sequences = append(sequences, p.isolatingRunSequence(seqBuf[base:written]))
++			// account for the types carved by isolatingRunSequence
++			p.typesScratch = p.typesScratch[:len(p.typesScratch)+seqLen]
+ 		}
+ 	}
++	p.seqScratch = seqBuf
+ 	return sequences
+ }
+ 
+@@ -809,7 +971,7 @@ func (p *paragraph) determineIsolatingRunSequences() []*isolatingRunSequence {
+ // as to avoid breaking level runs.
+ func (p *paragraph) assignLevelsToCharactersRemovedByX9() {
+ 	for i, t := range p.initialTypes {
+-		if t.in(LRE, RLE, LRO, RLO, PDF, BN) {
++		if t.inMask(maskRemovedByX9) {
+ 			p.resultTypes[i] = t
+ 			p.resultLevels[i] = -1
+ 		}
+@@ -860,7 +1022,7 @@ func (p *paragraph) getLevels(linebreaks []int) []level {
+ 	// a series of WS values preceding S, the linebreak itself
+ 	// causes the reset.
+ 	for i, t := range p.initialTypes {
+-		if t.in(B, S) {
++		if t.inMask(maskParagraphBr) {
+ 			// Rule L1, clauses one and two.
+ 			result[i] = p.embeddingLevel
+ 
+diff --git a/unicode/bidi/trieval.go b/unicode/bidi/trieval.go
+index 6a796e2..ed295c6 100644
+--- a/unicode/bidi/trieval.go
++++ b/unicode/bidi/trieval.go
+@@ -3,7 +3,10 @@
+ package bidi
+ 
+ // Class is the Unicode BiDi class. Each rune has a single class.
+-type Class uint
++//
++// All class values are < 32, so Class is a single byte and membership tests
++// can be done with 32-bit bitmasks.
++type Class uint8
+ 
+ const (
+ 	L       Class = iota // LeftToRight

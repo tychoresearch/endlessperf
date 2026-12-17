@@ -1,0 +1,332 @@
+diff --git a/csv-core/src/reader.rs b/csv-core/src/reader.rs
+index dbd6dc3..20ca843 100644
+--- a/csv-core/src/reader.rs
++++ b/csv-core/src/reader.rs
+@@ -1,3 +1,4 @@
++use core::cmp;
+ use core::fmt;
+ 
+ use crate::Terminator;
+@@ -599,6 +600,17 @@ impl Reader {
+         let (input, bom_nin) = self.strip_utf8_bom(input);
+         let (res, nin, nout, nend) = if self.use_nfa {
+             self.read_record_nfa(input, output, ends)
++        } else if self.dfa.in_field.0 != 0
++            && (self.dfa_state == self.dfa.in_field
++                || self.dfa_state == self.dfa.in_quoted)
++        {
++            // Only a field continued from the previous call (the input chunk
++            // ended mid-field). A normal record starts in the start state and
++            // stays on `read_record_dfa`, so the vectorized copy never touches
++            // the short-record loop. `in_field == 0` is an unfinished DFA
++            // (including `Dfa::clone`, which does not keep class data); those
++            // readers must stay on the historical loop.
++            self.read_record_dfa_long(input, output, ends)
+         } else {
+             self.read_record_dfa(input, output, ends)
+         };
+@@ -622,6 +634,42 @@ impl Reader {
+         (input, nin)
+     }
+ 
++    /// DFA record parse, with a bulk copy when a field continues from the
++    /// previous call (the input chunk ended mid-field). The bulk copy is not
++    /// inside `read_record_dfa`: that function is the short-record hot path.
++    #[inline(never)]
++    fn read_record_dfa_long(
++        &mut self,
++        input: &[u8],
++        output: &mut [u8],
++        ends: &mut [usize],
++    ) -> (ReadRecordResult, usize, usize, usize) {
++        // An empty `ends` must report `OutputEndsFull` without consuming
++        // input. The bulk copy would otherwise swallow the rest of the field.
++        if input.len() >= 64 && output.len() >= 64 && !ends.is_empty() {
++            let mut nin = 0;
++            let mut nout = 0;
++            self.dfa.classes.scan_long(input, &mut nin, output, &mut nout);
++            // `output_pos` counts bytes already emitted for this record. The
++            // DFA adds only what it writes itself, so account for the prefix
++            // here. An empty `input` passed to `read_record_dfa` means EOF,
++            // not "chunk exhausted", so a fully consumed chunk returns here.
++            self.output_pos += nout;
++            if nin == input.len() || nout == output.len() {
++                let res = if nin < input.len() {
++                    ReadRecordResult::OutputFull
++                } else {
++                    ReadRecordResult::InputEmpty
++                };
++                return (res, nin, nout, 0);
++            }
++            let (res, nin2, nout2, nend) =
++                self.read_record_dfa(&input[nin..], &mut output[nout..], ends);
++            return (res, nin + nin2, nout + nout2, nend);
++        }
++        self.read_record_dfa(input, output, ends)
++    }
++
+     #[inline(always)]
+     fn read_record_dfa(
+         &mut self,
+@@ -1226,17 +1274,41 @@ impl Dfa {
+ struct DfaClasses {
+     classes: [u8; CLASS_SIZE],
+     next_class: usize,
++    /// Bytes whose equivalence class is not the "ordinary" class (0).
++    ///
++    /// `scan_and_copy` may copy a long run of ordinary bytes with a vectorized
++    /// search for these bytes. `nspecial == 0` or `specials_overflow` means the
++    /// list is not usable and the class table must be consulted instead.
++    specials: [u8; 8],
++    nspecial: u8,
++    specials_overflow: bool,
+ }
+ 
+ impl DfaClasses {
+     fn new() -> DfaClasses {
+-        DfaClasses { classes: [0; CLASS_SIZE], next_class: 1 }
++        DfaClasses {
++            classes: [0; CLASS_SIZE],
++            next_class: 1,
++            specials: [0; 8],
++            nspecial: 0,
++            specials_overflow: false,
++        }
+     }
+ 
+     fn add(&mut self, b: u8) {
+         if self.next_class > CLASS_SIZE {
+             panic!("added too many classes")
+         }
++        // Record the byte the first time it leaves class 0. Duplicates still
++        // advance `next_class` below, matching the historical class assignment.
++        if self.classes[b as usize] == 0 {
++            if (self.nspecial as usize) < self.specials.len() {
++                self.specials[self.nspecial as usize] = b;
++                self.nspecial += 1;
++            } else {
++                self.specials_overflow = true;
++            }
++        }
+         self.classes[b as usize] = self.next_class as u8;
+         self.next_class = self.next_class + 1;
+     }
+@@ -1272,6 +1344,167 @@ impl DfaClasses {
+             *nout += 1;
+         }
+     }
++
++    /// Copy a long run of ordinary (class 0) bytes. Not inlined, and only
++    /// called from `read_record_dfa_long`, so the setup stays out of the
++    /// short-record DFA loop.
++    #[inline(never)]
++    fn scan_long(
++        &self,
++        input: &[u8],
++        nin: &mut usize,
++        output: &mut [u8],
++        nout: &mut usize,
++    ) {
++        let max = cmp::min(input.len() - *nin, output.len() - *nout);
++        let src = &input[*nin..*nin + max];
++        let dst = &mut output[*nout..*nout + max];
++        let n = self.copy_ordinary(src, dst);
++        debug_assert_eq!(
++            n,
++            src.iter()
++                .position(|&b| self.classes[b as usize] != 0)
++                .unwrap_or(src.len())
++        );
++        *nin += n;
++        *nout += n;
++    }
++
++    /// Copy `src` into `dst` up to (not including) the first non-ordinary byte.
++    /// `dst` is at least as long as `src`.
++    fn copy_ordinary(&self, src: &[u8], dst: &mut [u8]) -> usize {
++        if src.is_empty() || self.specials_overflow || self.nspecial == 0 {
++            let n = src
++                .iter()
++                .position(|&b| self.classes[b as usize] != 0)
++                .unwrap_or(src.len());
++            dst[..n].copy_from_slice(&src[..n]);
++            return n;
++        }
++        #[cfg(target_arch = "x86_64")]
++        {
++            // SSE2 is mandatory on x86_64. Search and copy in one pass.
++            unsafe { self.copy_ordinary_sse2(src, dst) }
++        }
++        #[cfg(not(target_arch = "x86_64"))]
++        {
++            let n = self.find_special_memchr(src);
++            dst[..n].copy_from_slice(&src[..n]);
++            n
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[target_feature(enable = "sse2")]
++    unsafe fn copy_ordinary_sse2(&self, src: &[u8], dst: &mut [u8]) -> usize {
++        match self.nspecial {
++            1 => self.copy_ordinary_sse2_n::<1>(src, dst),
++            2 => self.copy_ordinary_sse2_n::<2>(src, dst),
++            3 => self.copy_ordinary_sse2_n::<3>(src, dst),
++            4 => self.copy_ordinary_sse2_n::<4>(src, dst),
++            5 => self.copy_ordinary_sse2_n::<5>(src, dst),
++            6 => self.copy_ordinary_sse2_n::<6>(src, dst),
++            7 => self.copy_ordinary_sse2_n::<7>(src, dst),
++            _ => self.copy_ordinary_sse2_n::<8>(src, dst),
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[target_feature(enable = "sse2")]
++    unsafe fn copy_ordinary_sse2_n<const N: usize>(
++        &self,
++        src: &[u8],
++        dst: &mut [u8],
++    ) -> usize {
++        use core::arch::x86_64::{
++            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
++            _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128, _mm_storeu_si128,
++        };
++
++        let mut splats = [_mm_setzero_si128(); N];
++        let mut k = 0;
++        while k < N {
++            splats[k] = _mm_set1_epi8(self.specials[k] as i8);
++            k += 1;
++        }
++        let mask_of = |v: __m128i| -> u32 {
++            let mut mask = _mm_cmpeq_epi8(v, splats[0]);
++            let mut k = 1;
++            while k < N {
++                mask = _mm_or_si128(mask, _mm_cmpeq_epi8(v, splats[k]));
++                k += 1;
++            }
++            _mm_movemask_epi8(mask) as u32
++        };
++
++        let len = src.len();
++        let sp = src.as_ptr();
++        let dp = dst.as_mut_ptr();
++        let mut i = 0usize;
++        while i + 32 <= len {
++            let v0 = _mm_loadu_si128(sp.add(i) as *const __m128i);
++            let v1 = _mm_loadu_si128(sp.add(i + 16) as *const __m128i);
++            let b0 = mask_of(v0);
++            let b1 = mask_of(v1);
++            if b0 | b1 != 0 {
++                if b0 != 0 {
++                    let n = b0.trailing_zeros() as usize;
++                    core::ptr::copy_nonoverlapping(sp.add(i), dp.add(i), n);
++                    return i + n;
++                }
++                _mm_storeu_si128(dp.add(i) as *mut __m128i, v0);
++                let n = b1.trailing_zeros() as usize;
++                core::ptr::copy_nonoverlapping(sp.add(i + 16), dp.add(i + 16), n);
++                return i + 16 + n;
++            }
++            _mm_storeu_si128(dp.add(i) as *mut __m128i, v0);
++            _mm_storeu_si128(dp.add(i + 16) as *mut __m128i, v1);
++            i += 32;
++        }
++        while i + 16 <= len {
++            let v = _mm_loadu_si128(sp.add(i) as *const __m128i);
++            let bits = mask_of(v);
++            if bits != 0 {
++                let n = bits.trailing_zeros() as usize;
++                core::ptr::copy_nonoverlapping(sp.add(i), dp.add(i), n);
++                return i + n;
++            }
++            _mm_storeu_si128(dp.add(i) as *mut __m128i, v);
++            i += 16;
++        }
++        while i < len {
++            if self.classes[*sp.add(i) as usize] != 0 {
++                return i;
++            }
++            *dp.add(i) = *sp.add(i);
++            i += 1;
++        }
++        len
++    }
++
++    #[cfg(not(target_arch = "x86_64"))]
++    fn find_special_memchr(&self, haystack: &[u8]) -> usize {
++        use memchr::{memchr, memchr2, memchr3};
++
++        let s = &self.specials[..self.nspecial as usize];
++        let mut limit = haystack.len();
++        let mut i = 0;
++        while i < s.len() && limit > 0 {
++            let window = &haystack[..limit];
++            let found = if i + 2 < s.len() {
++                memchr3(s[i], s[i + 1], s[i + 2], window)
++            } else if i + 1 < s.len() {
++                memchr2(s[i], s[i + 1], window)
++            } else {
++                memchr(s[i], window)
++            };
++            if let Some(pos) = found {
++                limit = pos;
++            }
++            i += 3;
++        }
++        limit
++    }
+ }
+ 
+ /// A single DFA state.
+@@ -1321,6 +1554,10 @@ impl Clone for DfaClasses {
+     fn clone(&self) -> DfaClasses {
+         let mut x = DfaClasses::new();
+         x.classes.copy_from_slice(&self.classes);
++        x.next_class = self.next_class;
++        x.specials = self.specials;
++        x.nspecial = self.nspecial;
++        x.specials_overflow = self.specials_overflow;
+         x
+     }
+ }
+diff --git a/src/byte_record.rs b/src/byte_record.rs
+index 777526e..fea0056 100644
+--- a/src/byte_record.rs
++++ b/src/byte_record.rs
+@@ -82,7 +82,7 @@ impl fmt::Debug for ByteRecord {
+ /// moving a single pointer. The optimization is dubious at best, but does
+ /// seem to result in slightly better numbers in microbenchmarks. Methinks this
+ /// may heavily depend on the underlying allocator.
+-#[derive(Clone, Debug, Eq, PartialEq)]
++#[derive(Debug, Eq, PartialEq)]
+ struct ByteRecordInner {
+     /// The position of this byte record.
+     pos: Option<Position>,
+@@ -92,6 +92,26 @@ struct ByteRecordInner {
+     bounds: Bounds,
+ }
+ 
++impl Clone for ByteRecordInner {
++    fn clone(&self) -> ByteRecordInner {
++        // `fields` and `bounds.ends` are grown to fit the largest record seen
++        // and then reused, so their lengths can be far larger than this
++        // record. Copying that spare capacity makes `records()` / `byte_records()`
++        // quadratic in the size of the largest field: every later record copies
++        // it. Clone only the bytes and field-end positions that are in use.
++        let nfields = self.bounds.len;
++        let nbytes = self.bounds.end();
++        ByteRecordInner {
++            pos: self.pos.clone(),
++            fields: self.fields[..nbytes].to_vec(),
++            bounds: Bounds {
++                ends: self.bounds.ends[..nfields].to_vec(),
++                len: nfields,
++            },
++        }
++    }
++}
++
+ impl Default for ByteRecord {
+     #[inline]
+     fn default() -> ByteRecord {

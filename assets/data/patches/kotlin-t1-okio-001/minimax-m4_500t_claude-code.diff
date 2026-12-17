@@ -1,0 +1,434 @@
+diff --git a/okio/src/commonMain/kotlin/okio/Buffer.kt b/okio/src/commonMain/kotlin/okio/Buffer.kt
+index eec1bb9..6127fe2 100644
+--- a/okio/src/commonMain/kotlin/okio/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/Buffer.kt
+@@ -34,6 +34,16 @@ expect class Buffer() : BufferedSource, BufferedSink {
+   var size: Long
+     internal set
+ 
++  /**
++   * An index of this buffer's segments, or null if this buffer doesn't have one. Searching a
++   * buffer repeatedly without modifying it in between builds one; see [okio.internal.seekIndexed].
++   * Every change to this buffer's size drops it, because that may also change its segments.
++   */
++  internal var segmentIndex: SegmentIndex?
++
++  /** How many segments searches have had to walk since this buffer was last modified. */
++  internal var searchCost: Long
++
+   /** Copy `byteCount` bytes from this, starting at `offset`, to `out`.  */
+   fun copyTo(
+     out: Buffer,
+diff --git a/okio/src/commonMain/kotlin/okio/Segment.kt b/okio/src/commonMain/kotlin/okio/Segment.kt
+index 3a34c59..3886992 100644
+--- a/okio/src/commonMain/kotlin/okio/Segment.kt
++++ b/okio/src/commonMain/kotlin/okio/Segment.kt
+@@ -184,3 +184,61 @@ internal class Segment {
+     const val SHARE_MINIMUM = 1024
+   }
+ }
++
++/**
++ * A directory of the segments of a [Buffer], mapping buffer offsets to the segments that hold
++ * them.
++ *
++ * A buffer is a linked list of segments, so answering "which segment holds offset N?" costs a walk
++ * of the list, up to half of it when searching from the closer end. A buffer that is searched over
++ * and over without being modified in between (a protocol decoder checking expected blocks, say)
++ * can do better: this index remembers where each segment begins so that such lookups don't have to
++ * walk the list at all.
++ *
++ * The index describes the buffer as it was when the index was built. It is dropped as soon as the
++ * buffer is modified, and it never holds on to bytes by itself.
++ */
++internal class SegmentIndex(
++  /** `offsets[i]` is the offset in the buffer of the first byte of `segments[i]`. */
++  val offsets: LongArray,
++
++  /** The segments of the buffer, in order. */
++  val segments: Array<Segment>,
++
++  /** The number of entries of [offsets] and [segments] that are in use. */
++  val count: Int,
++
++  /**
++   * True if every segment but the first and the last one holds exactly [Segment.SIZE] bytes. Most
++   * buffers are like this, and for those the segment at an offset can be computed directly.
++   */
++  val regular: Boolean,
++
++  /** How many bytes short of [Segment.SIZE] the first segment is. */
++  val headDeficit: Long,
++) {
++  /**
++   * Returns the index in [segments] of the segment that holds the byte at `offset`, which must be
++   * in `0 until size`.
++   */
++  fun indexOf(offset: Long): Int {
++    if (regular) {
++      // Offsets are `i * SIZE - headDeficit` for every segment after the first one.
++      val i = ((offset + headDeficit) / Segment.SIZE).toInt()
++      return if (i < count) i else count - 1
++    }
++
++    // Binary search for the last segment that starts at or before `offset`.
++    var low = 0
++    var high = count - 1
++    while (low < high) {
++      val mid = (low + high + 1) ushr 1
++      if (offsets[mid] <= offset) {
++        low = mid
++      } else {
++        high = mid - 1
++      }
++    }
++    return low
++  }
++}
+diff --git a/okio/src/commonMain/kotlin/okio/Util.kt b/okio/src/commonMain/kotlin/okio/Util.kt
+index 9e6e9c5..7439b34 100644
+--- a/okio/src/commonMain/kotlin/okio/Util.kt
++++ b/okio/src/commonMain/kotlin/okio/Util.kt
+@@ -87,18 +87,17 @@ internal inline fun minOf(a: Long, b: Int): Long = minOf(a, b.toLong())
+ @Suppress("NOTHING_TO_INLINE") // Syntactic sugar.
+ internal inline fun minOf(a: Int, b: Long): Long = minOf(a.toLong(), b)
+ 
+-internal fun arrayRangeEquals(
++/**
++ * Returns true if `a[aOffset..aOffset+byteCount)` and `b[bOffset..bOffset+byteCount)` hold the
++ * same bytes. Callers must not pass out-of-bounds ranges.
++ */
++internal expect fun arrayRangeEquals(
+   a: ByteArray,
+   aOffset: Int,
+   b: ByteArray,
+   bOffset: Int,
+   byteCount: Int,
+-): Boolean {
+-  for (i in 0 until byteCount) {
+-    if (a[i + aOffset] != b[i + bOffset]) return false
+-  }
+-  return true
+-}
++): Boolean
+ 
+ internal fun Byte.toHexString(): String {
+   val result = CharArray(2)
+diff --git a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+index ccb92bb..b732422 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+@@ -29,11 +29,13 @@ import okio.EOFException
+ import okio.Options
+ import okio.REPLACEMENT_CODE_POINT
+ import okio.Segment
++import okio.SegmentIndex
+ import okio.SegmentPool
+ import okio.SegmentedByteString
+ import okio.Sink
+ import okio.Source
+ import okio.and
++import okio.arrayRangeEquals
+ import okio.asUtf8ToByteArray
+ import okio.checkOffsetAndCount
+ import okio.minOf
+@@ -130,6 +132,103 @@ internal inline fun <T> Buffer.seek(
+   }
+ }
+ 
++/**
++ * Like [seek], but for buffers that are searched over and over without being modified in between.
++ * Such a buffer gets a [SegmentIndex], which turns each later search into a lookup instead of a
++ * walk of the segment list.
++ */
++internal inline fun <T> Buffer.seekIndexed(
++  fromIndex: Long,
++  lambda: (Segment?, Long) -> T,
++): T {
++  val index = segmentIndex
++  if (index != null) {
++    // We know where every segment starts: no need to walk the list.
++    val i = index.indexOf(fromIndex)
++    return lambda(index.segments[i], index.offsets[i])
++  }
++
++  if (head != null) {
++    // How many segments this search has to walk: about one for every [Segment.SIZE] bytes between
++    // `fromIndex` and the end of the buffer it starts from.
++    val steps = minOf(fromIndex, size - fromIndex) / Segment.SIZE
++    searchCost += steps
++
++    // Building an index costs a walk of every segment, and it is dropped as soon as the buffer is
++    // modified. Only do it once searching has already cost several times that, and only for
++    // searches that had to walk a long way to begin with.
++    val buildCost = INDEX_BUILD_FACTOR * (size / Segment.SIZE) + INDEX_BUILD_MARGIN
++    if (steps >= INDEX_MIN_STEPS && searchCost >= buildCost) {
++      val newIndex = buildSegmentIndex()
++      segmentIndex = newIndex
++      val i = newIndex.indexOf(fromIndex)
++      return lambda(newIndex.segments[i], newIndex.offsets[i])
++    }
++  }
++
++  return seek(fromIndex, lambda)
++}
++
++/** A search has to walk at least this many segments before it is worth indexing the buffer. */
++internal const val INDEX_MIN_STEPS = 16L
++
++/**
++ * A buffer is indexed once walking its segments has cost this many times what building the index
++ * would. A buffer that is searched a few times and then modified never gets an index, so indexing
++ * never costs more than a fraction of the searching that came before it.
++ */
++internal const val INDEX_BUILD_FACTOR = 4L
++
++/** Searches must cost at least this many segment walks before a buffer is indexed. */
++internal const val INDEX_BUILD_MARGIN = 64L
++
++/**
++ * Returns an index of this buffer's segments. This walks every segment once, so it costs about as
++ * much as a handful of [seek] calls; it pays for itself when the buffer is searched repeatedly.
++ */
++internal fun Buffer.buildSegmentIndex(): SegmentIndex {
++  val head = head!!
++
++  // Most buffers hold nothing but full segments, so guess the count and grow if we're wrong.
++  var capacity = minOf(size / Segment.SIZE + 2, 1L shl 24).toInt()
++  var offsets = LongArray(capacity)
++  var segments = arrayOfNulls<Segment>(capacity)
++
++  var count = 0
++  var offset = 0L
++  var regular = true
++  var s: Segment = head
++  do {
++    if (count == capacity) {
++      capacity *= 2
++      offsets = offsets.copyOf(capacity)
++      segments = segments.copyOf(capacity)
++    }
++    offsets[count] = offset
++    segments[count] = s
++    count++
++
++    val byteCount = s.limit - s.pos
++    offset += byteCount.toLong()
++    if (count > 1 && byteCount != Segment.SIZE && s !== head.prev) {
++      // Neither the first nor the last segment: this one isn't full.
++      regular = false
++    }
++    s = s.next!!
++  } while (s !== head)
++
++  @Suppress("UNCHECKED_CAST")
++  val indexedSegments = segments as Array<Segment>
++  val headDeficit = (Segment.SIZE - (head.limit - head.pos)).toLong()
++  return SegmentIndex(
++    offsets = offsets,
++    segments = indexedSegments,
++    count = count,
++    regular = regular && headDeficit >= 0L,
++    headDeficit = headDeficit,
++  )
++}
++
+ /**
+  * Returns the index of a value in options that is a prefix of this buffer. Returns -1 if no value
+  * is found. This method does two simultaneous iterations: it iterates the trie and it iterates
+@@ -1401,12 +1500,39 @@ internal inline fun Buffer.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    if (this[offset + i] != bytes[bytesOffset + i]) {
+-      return false
++  if (byteCount == 0) return true
++
++  // Seek to the segment that holds `offset` once, then compare the bytes of that segment and of
++  // its successors one chunk at a time. Comparing whole chunks keeps this in vectorized
++  // array-comparison code instead of one segment-list walk per byte.
++  return seekIndexed<Boolean>(offset) { s, segmentOffset ->
++    var s = s!!
++    var bytesPos = bytesOffset
++    var remaining = byteCount
++    var pos = s.pos + (offset - segmentOffset).toInt()
++
++    // The expected bytes are almost always a single array. When they aren't, go through
++    // ByteString, which knows how to walk its own segments.
++    val otherArray = if (bytes is SegmentedByteString) null else bytes.internalArray()
++
++    while (true) {
++      val chunk = minOf(remaining, s.limit - pos)
++      val matches = if (otherArray != null) {
++        arrayRangeEquals(s.data, pos, otherArray, bytesPos, chunk)
++      } else {
++        bytes.rangeEquals(bytesPos, s.data, pos, chunk)
++      }
++      if (!matches) return false
++
++      remaining -= chunk
++      if (remaining == 0) break
++
++      bytesPos += chunk
++      s = s.next!!
++      pos = s.pos
+     }
++    true
+   }
+-  return true
+ }
+ 
+ internal inline fun Buffer.commonEquals(other: Any?): Boolean {
+@@ -1608,6 +1734,10 @@ internal inline fun UnsafeCursor.commonSeek(offset: Long): Int {
+     }
+     next = next.push(unsharedNext)
+     next.prev!!.pop()
++
++    // The buffer's segments changed without its size changing, so any index of them is stale.
++    buffer.segmentIndex = null
++    buffer.searchCost = 0L
+   }
+ 
+   // Update this cursor to the requested offset within the found segment.
+diff --git a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+index 6341b11..2673bf2 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/RealBufferedSource.kt
+@@ -425,10 +425,18 @@ internal inline fun RealBufferedSource.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    val bufferOffset = offset + i
+-    if (!request(bufferOffset + 1)) return false
+-    if (buffer[bufferOffset] != bytes[bytesOffset + i]) return false
++
++  // Compare the bytes that are already buffered in one go, and only draw more from the source when
++  // we run out of them. That keeps this from reading more than it needs to, and from walking the
++  // buffer's segments once per byte.
++  var i = 0
++  while (i < byteCount) {
++    if (!request(offset + i + 1)) return false
++
++    // request() guarantees the buffer holds the byte at `offset + i`, so this is at least 1.
++    val available = minOf(byteCount - i, buffer.size - (offset + i)).toInt()
++    if (!buffer.rangeEquals(offset + i, bytes, bytesOffset + i, available)) return false
++    i += available
+   }
+   return true
+ }
+diff --git a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+index a95b242..12be808 100644
+--- a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
++++ b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+@@ -25,6 +25,23 @@ internal actual fun ByteArray.toUtf8String(): String = String(this, Charsets.UTF
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = toByteArray(Charsets.UTF_8)
+ 
++/**
++ * Compares byte ranges with `java.util.Arrays.equals()`, which the JVM intrinsifies and which
++ * compares with SIMD instructions. That is about 30x faster than a byte-at-a-time loop for the
++ * block sizes that matter here. (The range overloads of `Arrays.equals` were added in Java 9.)
++ */
++internal actual fun arrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean {
++  // An empty or negative range compares equal, just like an empty loop does.
++  if (byteCount <= 0) return true
++  return java.util.Arrays.equals(a, aOffset, aOffset + byteCount, b, bOffset, bOffset + byteCount)
++}
++
+ // TODO remove if https://youtrack.jetbrains.com/issue/KT-20641 provides a better solution
+ actual typealias ArrayIndexOutOfBoundsException = java.lang.ArrayIndexOutOfBoundsException
+ 
+diff --git a/okio/src/jvmMain/kotlin/okio/Buffer.kt b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+index 0fa10d7..32d3821 100644
+--- a/okio/src/jvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+@@ -27,6 +27,7 @@ import java.security.InvalidKeyException
+ import java.security.MessageDigest
+ import javax.crypto.Mac
+ import javax.crypto.spec.SecretKeySpec
++import kotlin.concurrent.Volatile
+ import okio.internal.commonClear
+ import okio.internal.commonClose
+ import okio.internal.commonCompleteSegmentByteCount
+@@ -78,7 +79,23 @@ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+ 
+   @get:JvmName("size")
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      field = value
++
++      // Every change to a buffer's size may also change the segments that hold its bytes, so any
++      // index of them is out of date, and so is what searching this buffer has cost so far.
++      if (segmentIndex != null) segmentIndex = null
++      searchCost = 0L
++    }
++
++  /**
++   * An index of this buffer's segments, or null if this buffer doesn't have one. It is written
++   * rarely (when it is built) so that publishing it is cheap, and read by every search.
++   */
++  @Volatile
++  internal actual var segmentIndex: SegmentIndex? = null
++
++  internal actual var searchCost: Long = 0L
+ 
+   override fun buffer() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+index f8019d1..5898b16 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+@@ -72,7 +72,19 @@ actual class Buffer : BufferedSource, BufferedSink {
+   internal actual var head: Segment? = null
+ 
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      field = value
++
++      // Every change to a buffer's size may also change the segments that hold its bytes, so any
++      // index of them is out of date, and so is what searching this buffer has cost so far.
++      if (segmentIndex != null) segmentIndex = null
++      searchCost = 0L
++    }
++
++  /** An index of this buffer's segments, or null if this buffer doesn't have one. */
++  internal actual var segmentIndex: SegmentIndex? = null
++
++  internal actual var searchCost: Long = 0L
+ 
+   actual override val buffer: Buffer get() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+index ffe9253..a4ead65 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+@@ -27,6 +27,19 @@ internal actual fun ByteArray.toUtf8String(): String = commonToUtf8String()
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = commonAsUtf8ToByteArray()
+ 
++internal actual fun arrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean {
++  for (i in 0 until byteCount) {
++    if (a[i + aOffset] != b[i + bOffset]) return false
++  }
++  return true
++}
++
+ actual open class ArrayIndexOutOfBoundsException actual constructor(
+   message: String?,
+ ) : IndexOutOfBoundsException(message)

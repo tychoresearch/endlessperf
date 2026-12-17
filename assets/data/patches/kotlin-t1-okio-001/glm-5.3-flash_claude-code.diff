@@ -1,0 +1,248 @@
+diff --git a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+index ccb92bb..ff01b43 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+@@ -34,6 +34,7 @@ import okio.SegmentedByteString
+ import okio.Sink
+ import okio.Source
+ import okio.and
++import okio.arrayRangeEquals
+ import okio.asUtf8ToByteArray
+ import okio.checkOffsetAndCount
+ import okio.minOf
+@@ -1401,11 +1402,54 @@ internal inline fun Buffer.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    if (this[offset + i] != bytes[bytesOffset + i]) {
+-      return false
++  if (byteCount == 0) return true
++
++  val bytesData = bytes.internalArray()
++  val bytesLimit = bytesOffset + byteCount
++
++  // Find the segment that contains `offset`, scanning from the front or the back depending on
++  // which is closer, so random offsets in large buffers don't always walk half the segments.
++  var s = head!!
++  var offsetInSegment: Int
++  if (size - offset < offset) {
++    // We're scanning in the back half of this buffer. Find the segment starting at the back.
++    var segmentOffset = size
++    while (segmentOffset > offset) {
++      s = s.prev!!
++      segmentOffset -= (s.limit - s.pos).toLong()
++    }
++    offsetInSegment = (offset - segmentOffset).toInt()
++  } else {
++    // We're scanning in the front half of this buffer. Find the segment starting at the front.
++    var segmentOffset = 0L
++    while (true) {
++      val nextSegmentOffset = segmentOffset + (s.limit - s.pos)
++      if (nextSegmentOffset > offset) break
++      s = s.next!!
++      segmentOffset = nextSegmentOffset
+     }
++    offsetInSegment = (offset - segmentOffset).toInt()
+   }
++
++  // Compare one segment at a time.
++  var segmentPos = s.pos + offsetInSegment
++  var data = s.data
++  var segmentLimit = s.limit
++  var i = bytesOffset
++  while (i < bytesLimit) {
++    val count = minOf(segmentLimit - segmentPos, bytesLimit - i)
++    if (!arrayRangeEquals(data, segmentPos, bytesData, i, count)) return false
++
++    // Advance to the next segment if there's more to compare.
++    i += count
++    if (i < bytesLimit) {
++      s = s.next!!
++      segmentPos = s.pos
++      segmentLimit = s.limit
++      data = s.data
++    }
++  }
++
+   return true
+ }
+ 
+diff --git a/okio/src/jvmMain/kotlin/okio/Buffer.kt b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+index 0fa10d7..70f6651 100644
+--- a/okio/src/jvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+@@ -25,6 +25,7 @@ import java.nio.channels.ByteChannel
+ import java.nio.charset.Charset
+ import java.security.InvalidKeyException
+ import java.security.MessageDigest
++import java.util.Arrays
+ import javax.crypto.Mac
+ import javax.crypto.spec.SecretKeySpec
+ import okio.internal.commonClear
+@@ -80,6 +81,28 @@ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+   actual var size: Long = 0L
+     internal set
+ 
++  /**
++   * Lazily-built index of [head]'s segment ring, listing the segments in order together with the
++   * cumulative byte count preceding each one. [rangeEquals] uses it to locate an arbitrary offset
++   * with a binary search instead of walking the ring, which makes random-offset lookups on large
++   * buffers much faster.
++   *
++   * It is valid only while the ring is unchanged. Rebuilding costs a full ring traversal, so
++   * instead of invalidating eagerly we re-validate cheaply on each use by comparing the fields
++   * below against the live buffer. A size change (the common case: reading or writing data)
++   * always invalidates; the other fields together catch mutations that preserve the size, such
++   * as a consumed-and-replenished head segment or a tail split/compact.
++   */
++  private var segmentIndexSize: Long = -1L
++  private var segmentIndexHeadPos: Int = -1
++  private var segmentIndexHeadLimit: Int = -1
++  private var segmentIndexHeadIdentityHash: Int = 0
++  private var segmentIndexTailIdentityHash: Int = 0
++  private var segmentIndexTailLimit: Int = -1
++  private var segmentIndexCount: Int = 0
++  private var segmentIndexSegments: Array<Segment> = EMPTY_SEGMENT_ARRAY
++  private var segmentIndexPrefixes: LongArray = LongArray(0)
++
+   override fun buffer() = this
+ 
+   actual override val buffer get() = this
+@@ -502,7 +525,126 @@ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+     bytes: ByteString,
+     bytesOffset: Int,
+     byteCount: Int,
+-  ): Boolean = commonRangeEquals(offset, bytes, bytesOffset, byteCount)
++  ): Boolean {
++    if (offset < 0L ||
++      bytesOffset < 0 ||
++      byteCount < 0 ||
++      size - offset < byteCount ||
++      bytes.size - bytesOffset < byteCount
++    ) {
++      return false
++    }
++    if (byteCount == 0) return true
++    if (bytes is SegmentedByteString) {
++      // Either side may be segmented; fall back to the common segment-by-segment path.
++      return commonRangeEquals(offset, bytes, bytesOffset, byteCount)
++    }
++
++    // Compare the requested range against `bytes` one segment at a time with the ranged
++    // Arrays.equals, which the JIT implements with a vectorized intrinsic. This is several
++    // times faster than comparing element-by-element and needs no intermediate copy.
++    val bytesData = bytes.data
++
++    // Find the segment that contains `offset` with a binary search over the segment index,
++    // falling back to a ring walk when the index is stale.
++    val head = head!!
++    var s: Segment
++    var offsetInSegment: Int
++    if (segmentIndexSize == size &&
++      segmentIndexHeadPos == head.pos &&
++      segmentIndexHeadLimit == head.limit &&
++      segmentIndexHeadIdentityHash == System.identityHashCode(head) &&
++      segmentIndexTailIdentityHash == System.identityHashCode(head.prev!!) &&
++      segmentIndexTailLimit == head.prev!!.limit
++    ) {
++      // Binary search for the segment containing `offset`: the first prefix that exceeds it.
++      val prefixes = segmentIndexPrefixes
++      var lo = 1
++      var hi = segmentIndexCount
++      while (lo < hi) {
++        val mid = (lo + hi) ushr 1
++        if (prefixes[mid] > offset) {
++          hi = mid
++        } else {
++          lo = mid + 1
++        }
++      }
++      s = segmentIndexSegments[lo - 1]
++      offsetInSegment = (offset - prefixes[lo - 1]).toInt()
++    } else {
++      // Rebuild the index, then locate `offset` in it.
++      var segmentCount = 0
++      var scan = head
++      do {
++        segmentCount++
++        scan = scan.next!!
++      } while (scan !== head)
++      if (segmentIndexSegments.size < segmentCount) {
++        segmentIndexSegments = java.util.Arrays.copyOf(segmentIndexSegments, segmentCount)
++        segmentIndexPrefixes = LongArray(segmentCount + 1)
++      }
++      val segments = segmentIndexSegments
++      val prefixes = segmentIndexPrefixes
++      var i = 0
++      var accumulated = 0L
++      scan = head
++      do {
++        segments[i] = scan
++        accumulated += (scan.limit - scan.pos).toLong()
++        prefixes[i + 1] = accumulated
++        i++
++        scan = scan.next!!
++      } while (scan !== head)
++      segmentIndexSize = size
++      segmentIndexHeadPos = head.pos
++      segmentIndexHeadLimit = head.limit
++      segmentIndexHeadIdentityHash = System.identityHashCode(head)
++      segmentIndexTailIdentityHash = System.identityHashCode(head.prev!!)
++      segmentIndexTailLimit = head.prev!!.limit
++      segmentIndexCount = segmentCount
++
++      var lo = 1
++      var hi = segmentCount
++      while (lo < hi) {
++        val mid = (lo + hi) ushr 1
++        if (prefixes[mid] > offset) {
++          hi = mid
++        } else {
++          lo = mid + 1
++        }
++      }
++      s = segments[lo - 1]
++      offsetInSegment = (offset - prefixes[lo - 1]).toInt()
++    }
++
++    var compared = 0
++    while (compared < byteCount) {
++      if (offsetInSegment >= s.limit - s.pos) {
++        // Skip segments that we aren't comparing from.
++        offsetInSegment -= s.limit - s.pos
++        s = s.next!!
++        continue
++      }
++      val segmentPos = s.pos + offsetInSegment
++      val count = minOf(s.limit - segmentPos, byteCount - compared)
++      if (!Arrays.equals(
++          s.data,
++          segmentPos,
++          segmentPos + count,
++          bytesData,
++          bytesOffset + compared,
++          bytesOffset + compared + count,
++        )
++      ) {
++        return false
++      }
++      compared += count
++      offsetInSegment = 0
++      s = s.next!!
++    }
++
++    return true
++  }
+ 
+   actual override fun flush() {}
+ 
+@@ -644,4 +786,8 @@ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+       commonClose()
+     }
+   }
++
++  private companion object {
++    val EMPTY_SEGMENT_ARRAY: Array<Segment> = arrayOf()
++  }
+ }

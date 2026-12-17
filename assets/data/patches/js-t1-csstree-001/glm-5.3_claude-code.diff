@@ -1,0 +1,480 @@
+diff --git a/lib/generator/create.js b/lib/generator/create.js
+index 952428e..0480ef8 100644
+--- a/lib/generator/create.js
++++ b/lib/generator/create.js
+@@ -55,6 +55,70 @@ function createGenerator(types) {
+ }
+ 
+ function createMarkupGenerator(types) {
++    // The markup generator is used in two modes:
++    //
++    // 1. Callback mode – enter/leave callbacks are invoked for every node with
++    //    the generated CSS before the node and the node's markup. This is the
++    //    original public interface (translateMarkup) and must keep its
++    //    behavior: nested node markup and incremental buffer growth.
++    //
++    // 2. Chunk tracking mode – used by the source map generator. In this mode
++    //    chunks are appended into a string and a generated position
++    //    (line/column) is maintained as chunks are emitted, so when a tracked
++    //    node starts or ends, its generated position is already known and is
++    //    passed to an onEnter/onLeave callback right away. That's why a source
++    //    map needs neither a nested markup structure nor a re-scan of the
++    //    generated CSS to locate a node.
++    var buffer = '';
++    var trackNodes = null;
++    var trackEnter = null;
++    var trackLeave = null;
++    var line = 1;
++    var column = 0;
++
++    function trackChunk(chunk) {
++        buffer += chunk;
++
++        // a chunk is a short freshly created string, so scanning it is cheap;
++        // chunks rarely contain a line break, so a chunk without one advances
++        // only the column
++        var newlinePos = chunk.indexOf('\n');
++
++        if (newlinePos === -1) {
++            column += chunk.length;
++        } else {
++            var lastNewlinePos = newlinePos;
++
++            while ((newlinePos = chunk.indexOf('\n', newlinePos + 1)) !== -1) {
++                lastNewlinePos = newlinePos;
++                line++;
++            }
++
++            line++;
++            column = chunk.length - lastNewlinePos - 1;
++        }
++    }
++
++    function trackGenerate(processChunk, node, item, list) {
++        if (trackNodes !== null && trackNodes[node.type] === true) {
++            trackEnter(node, line, column);
++
++            types[node.type].call(this, processChunk, node, item, list);
++
++            trackLeave(node, line, column);
++        } else {
++            // an unknown node type must fail the same way as the other modes
++            if (!hasOwnProperty.call(types, node.type)) {
++                throw new Error('Unknown node type: ' + node.type);
++            }
++
++            types[node.type].call(this, processChunk, node, item, list);
++        }
++    }
++
++    // the callback mode (i.e. translateMarkup) keeps the original nested
++    // markup structure: a node is emitted as { node, value } where value is
++    // a list of the node's chunks and nested node markups
+     var context = {
+         generate: function(processChunk, node, item, list) {
+             if (hasOwnProperty.call(types, node.type)) {
+@@ -74,7 +138,13 @@ function createMarkupGenerator(types) {
+         eachComma: eachComma
+     };
+ 
+-    return function(node, enter, leave) {
++    var trackContext = {
++        generate: trackGenerate,
++        each: each,
++        eachComma: eachComma
++    };
++
++    function markupGenerator(node, enter, leave) {
+         function walk(node, buffer) {
+             var value = node.value;
+ 
+@@ -109,7 +179,30 @@ function createMarkupGenerator(types) {
+             buffer.push.apply(buffer, arguments);
+         }, node);
+         return walk(buffer[0], '');
++    }
++
++    markupGenerator.track = function(node, nodes, enter, leave) {
++        buffer = '';
++        trackNodes = nodes;
++        trackEnter = enter;
++        trackLeave = leave;
++        line = 1;
++        column = 0;
++
++        try {
++            trackContext.generate(trackChunk, node);
++        } finally {
++            // the tracking state is reset even if generation fails, so a
++            // thrown error can't leak it into subsequent calls
++            trackNodes = null;
++            trackEnter = null;
++            trackLeave = null;
++        }
++
++        return buffer;
+     };
++
++    return markupGenerator;
+ }
+ 
+ function getTypesFromConfig(config) {
+diff --git a/lib/generator/quickSourceMap.js b/lib/generator/quickSourceMap.js
+new file mode 100644
+index 0000000..c40637b
+--- /dev/null
++++ b/lib/generator/quickSourceMap.js
+@@ -0,0 +1,228 @@
++'use strict';
++
++// A minimal source map generator that covers what CSS generation needs:
++// mappings with or without an original position (a source map is emitted for
++// every tracked node start and end). It reproduces the behavior of
++// source-map's SourceMapGenerator for that case — validation, duplicate
++// mapping removal and serialization — but keeps mappings in flat arrays
++// instead of allocating an object per mapping, which makes generating a source
++// map for a large stylesheet much faster.
++
++var hasOwnProperty = Object.prototype.hasOwnProperty;
++
++var BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
++
++// A single base 64 digit contains 6 bits of data: 1 continuation bit, 1 sign
++// bit and 4 bits of value. Values that don't fit into 4 bits are encoded as
++// multiple digits, least significant first.
++var VLQ_BASE_SHIFT = 5;
++var VLQ_BASE_MASK = (1 << VLQ_BASE_SHIFT) - 1;
++var VLQ_CONTINUATION_BIT = 1 << VLQ_BASE_SHIFT;
++
++function strcmp(aStr1, aStr2) {
++    if (aStr1 === aStr2) {
++        return 0;
++    }
++
++    if (aStr1 > aStr2) {
++        return 1;
++    }
++
++    return -1;
++}
++
++function SourceMapGenerator() {
++    this._generatedLine = [];
++    this._generatedColumn = [];
++    this._originalLine = [];
++    this._originalColumn = [];
++    this._sourceIdx = [];
++    this._sources = [];
++    this._sourceIndex = Object.create(null);
++    this._sorted = true;
++    this._last = { generatedLine: -1, generatedColumn: 0 };
++}
++
++SourceMapGenerator.prototype.addMapping = function(aArgs) {
++    var generated = aArgs.generated;
++    var original = aArgs.original;
++    var source = aArgs.source;
++    var name = aArgs.name;
++
++    // validation is the same as in source-map's SourceMapGenerator
++    if (original && typeof original.line !== 'number' && typeof original.column !== 'number') {
++        throw new Error(
++            'original.line and original.column are not numbers -- you probably meant to omit ' +
++            'the original mapping entirely and only map the generated position. If so, pass ' +
++            'null for the original mapping instead of an object with empty or null values.'
++        );
++    }
++
++    // source-map's validation: a mapping is either generated-position only,
++    // or generated position + original position + source
++    if (!(generated != null && 'line' in generated && 'column' in generated &&
++          generated.line > 0 && generated.column >= 0 &&
++          (original == null
++              ? source == null && name == null
++              : 'line' in original && 'column' in original &&
++                original.line > 0 && original.column >= 0 && source != null))) {
++        throw new Error('Invalid mapping: ' + JSON.stringify({
++            generated: generated,
++            source: source,
++            original: original,
++            name: name
++        }));
++    }
++
++    if (source != null) {
++        source = String(source);
++        if (!hasOwnProperty.call(this._sourceIndex, source)) {
++            this._sourceIndex[source] = this._sources.length;
++            this._sources.push(source);
++        }
++    }
++
++    // mappings are expected to be added in generated position order;
++    // a mapping that is not after the previous one marks the list unsorted
++    // (the same as source-map's MappingList)
++    if (this._last.generatedLine > generated.line ||
++        (this._last.generatedLine === generated.line &&
++         this._last.generatedColumn > generated.column)) {
++        this._sorted = false;
++    }
++    this._last.generatedLine = generated.line;
++    this._last.generatedColumn = generated.column;
++
++    this._generatedLine.push(generated.line);
++    this._generatedColumn.push(generated.column);
++    this._originalLine.push(original != null ? original.line : null);
++    this._originalColumn.push(original != null ? original.column : null);
++    this._sourceIdx.push(source != null ? this._sourceIndex[source] : -1);
++};
++
++// compareByGeneratedPositionsInflated for two mappings stored in this generator
++SourceMapGenerator.prototype._compare = function(a, b) {
++    var cmp = this._generatedLine[a] - this._generatedLine[b];
++    if (cmp !== 0) {
++        return cmp;
++    }
++
++    cmp = this._generatedColumn[a] - this._generatedColumn[b];
++    if (cmp !== 0) {
++        return cmp;
++    }
++
++    var sourceIdxA = this._sourceIdx[a];
++    var sourceIdxB = this._sourceIdx[b];
++    var sourceCmp = strcmp(sourceIdxA === -1 ? null : this._sources[sourceIdxA],
++                           sourceIdxB === -1 ? null : this._sources[sourceIdxB]);
++    if (sourceCmp !== 0) {
++        return sourceCmp;
++    }
++
++    cmp = this._originalLine[a] - this._originalLine[b];
++    if (cmp !== 0) {
++        return cmp;
++    }
++
++    return this._originalColumn[a] - this._originalColumn[b];
++};
++
++SourceMapGenerator.prototype.toJSON = function() {
++    return {
++        version: 3,
++        sources: this._sources.slice(),
++        names: [],
++        mappings: this._serializeMappings()
++    };
++};
++
++SourceMapGenerator.prototype.toString = function() {
++    return JSON.stringify(this.toJSON());
++};
++
++SourceMapGenerator.prototype._serializeMappings = function() {
++    var len = this._generatedLine.length;
++    var order = null;
++
++    if (!this._sorted) {
++        order = [];
++        for (var i = 0; i < len; i++) {
++            order.push(i);
++        }
++        var self = this;
++        order.sort(function(a, b) {
++            return self._compare(a, b);
++        });
++    }
++
++    function at(i) {
++        return order !== null ? order[i] : i;
++    }
++
++    var previousGeneratedColumn = 0;
++    var previousGeneratedLine = 1;
++    var previousOriginalColumn = 0;
++    var previousOriginalLine = 0;
++    var previousSource = 0;
++    var result = '';
++
++    for (var i = 0; i < len; i++) {
++        var mi = at(i);
++        var next = '';
++
++        if (this._generatedLine[mi] !== previousGeneratedLine) {
++            previousGeneratedColumn = 0;
++            while (this._generatedLine[mi] !== previousGeneratedLine) {
++                next += ';';
++                previousGeneratedLine++;
++            }
++        }
++        else if (i > 0) {
++            if (!this._compare(mi, at(i - 1))) {
++                continue;
++            }
++            next += ',';
++        }
++
++        next += encodeVLQ(this._generatedColumn[mi] - previousGeneratedColumn);
++        previousGeneratedColumn = this._generatedColumn[mi];
++
++        if (this._sourceIdx[mi] !== -1) {
++            var sourceIdx = this._sourceIdx[mi];
++            next += encodeVLQ(sourceIdx - previousSource);
++            previousSource = sourceIdx;
++
++            // lines are stored 0-based in SourceMap spec version 3
++            next += encodeVLQ(this._originalLine[mi] - 1 - previousOriginalLine);
++            previousOriginalLine = this._originalLine[mi] - 1;
++
++            next += encodeVLQ(this._originalColumn[mi] - previousOriginalColumn);
++            previousOriginalColumn = this._originalColumn[mi];
++        }
++
++        result += next;
++    }
++
++    return result;
++};
++
++function encodeVLQ(value) {
++    var vlq = value < 0 ? ((-value) << 1) + 1 : value << 1;
++    var encoded = '';
++
++    do {
++        var digit = vlq & VLQ_BASE_MASK;
++        vlq >>>= VLQ_BASE_SHIFT;
++        if (vlq > 0) {
++            // there are still more digits in this value, so we must make sure
++            // the continuation bit is marked
++            digit |= VLQ_CONTINUATION_BIT;
++        }
++        encoded += BASE64_CHARS.charAt(digit);
++    } while (vlq > 0);
++
++    return encoded;
++}
++
++module.exports = SourceMapGenerator;
+diff --git a/lib/generator/sourceMap.js b/lib/generator/sourceMap.js
+index 9ea21eb..b1d5f5a 100644
+--- a/lib/generator/sourceMap.js
++++ b/lib/generator/sourceMap.js
+@@ -1,6 +1,6 @@
+ 'use strict';
+ 
+-var SourceMapGenerator = require('source-map').SourceMapGenerator;
++var SourceMapGenerator = require('./quickSourceMap');
+ var trackNodes = {
+     Atrule: true,
+     Selector: true,
+@@ -8,27 +8,15 @@ var trackNodes = {
+ };
+ 
+ module.exports = function generateSourceMap(generator, ast) {
+-    function updateGeneratedPos(buffer) {
+-        for (; bufferPos < buffer.length; bufferPos++) {
+-            if (buffer.charCodeAt(bufferPos) === 10) { // \n
+-                generated.line++;
+-                generated.column = 0;
+-            } else {
+-                generated.column++;
+-            }
+-        }
+-    }
+-
+     var map = new SourceMapGenerator();
+-    var bufferPos = 0;
+-    var generated = {
+-        line: 1,
+-        column: 0
+-    };
+     var original = {
+         line: 0,
+         column: 0
+     };
++    var generated = {
++        line: 1,
++        column: 0
++    };
+     var sourceMappingActive = false;
+     var activatedGenerated = {
+         line: 1,
+@@ -38,46 +26,49 @@ module.exports = function generateSourceMap(generator, ast) {
+         generated: activatedGenerated
+     };
+ 
+-    var css = generator(ast, function(node, buffer) {
+-        if (!node.loc ||
+-            !node.loc.start ||
+-            !trackNodes.hasOwnProperty(node.type)) {
+-            return;
+-        }
++    var enter = function(node, line, column) {
++        // the same conditions as the enter callback of the original
++        // implementation; events are only produced for tracked node types,
++        // so the hasOwnProperty(type) check is guaranteed to pass
++        var loc = node.loc;
+ 
+-        var line = node.loc.start.line;
+-        var column = node.loc.start.column - 1;
++        if (loc && loc.start) {
++            var originalLine = loc.start.line;
++            var originalColumn = loc.start.column - 1;
+ 
+-        if (original.line !== line ||
+-            original.column !== column) {
+-            original.line = line;
+-            original.column = column;
++            if (original.line !== originalLine || original.column !== originalColumn) {
++                original.line = originalLine;
++                original.column = originalColumn;
+ 
+-            updateGeneratedPos(buffer);
++                generated.line = line;
++                generated.column = column;
+ 
+-            if (sourceMappingActive) {
+-                sourceMappingActive = false;
+-                if (generated.line !== activatedGenerated.line ||
+-                    generated.column !== activatedGenerated.column) {
+-                    map.addMapping(activatedMapping);
++                if (sourceMappingActive) {
++                    sourceMappingActive = false;
++                    if (generated.line !== activatedGenerated.line ||
++                        generated.column !== activatedGenerated.column) {
++                        map.addMapping(activatedMapping);
++                    }
+                 }
+-            }
+ 
+-            sourceMappingActive = true;
+-            map.addMapping({
+-                source: node.loc.source,
+-                original: original,
+-                generated: generated
+-            });
++                sourceMappingActive = true;
++                map.addMapping({
++                    source: loc.source,
++                    original: original,
++                    generated: generated
++                });
++            }
+         }
++    };
+ 
+-    }, function(node, buffer) {
+-        if (sourceMappingActive && trackNodes.hasOwnProperty(node.type)) {
+-            updateGeneratedPos(buffer);
+-            activatedGenerated.line = generated.line;
+-            activatedGenerated.column = generated.column;
++    var leave = function(node, line, column) {
++        if (sourceMappingActive) {
++            activatedGenerated.line = line;
++            activatedGenerated.column = column;
+         }
+-    });
++    };
++
++    var css = generator.track(ast, trackNodes, enter, leave);
+ 
+     if (sourceMappingActive) {
+         map.addMapping(activatedMapping);

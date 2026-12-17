@@ -1,0 +1,276 @@
+diff --git a/src/main/java/org/apache/commons/codec/binary/Base58.java b/src/main/java/org/apache/commons/codec/binary/Base58.java
+index 7633646..3ad3d8a 100644
+--- a/src/main/java/org/apache/commons/codec/binary/Base58.java
++++ b/src/main/java/org/apache/commons/codec/binary/Base58.java
+@@ -28,8 +28,10 @@ import java.util.function.BiConsumer;
+  * commonly used in Bitcoin and other blockchain systems.
+  * </p>
+  * <p>
+- * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted using BigInteger arithmetic. This is
+- * necessary because Base58 encoding/decoding requires access to the complete data to properly handle leading zeros.
++ * This implementation accumulates data internally until EOF is signaled, at which point the entire input is converted. This is
++ * necessary because Base58 encoding/decoding requires access to the complete data to properly handle leading zeros. For decoding, short inputs are converted with an
++ * allocation-free primitive loop while long inputs use a divide-and-conquer {@link java.math.BigInteger} conversion that scales much better; the single-shot
++ * {@link #decode(byte[])} computes the value directly from its argument without the intermediate buffering used by the streaming path.
+  * </p>
+  * <p>
+  * This class is thread-safe for read operations but the Context object used during encoding/decoding should not be shared between threads.
+@@ -88,11 +90,31 @@ public class Base58 extends BaseNCodec {
+             return super.setEncodeTable(encodeTable);
+         }
+     }
+-    private static final BigInteger BASE = BigInteger.valueOf(58);
++    /** The radix of the Base58 encoding. */
++    private static final int RADIX = 58;
++
++    private static final BigInteger BASE = BigInteger.valueOf(RADIX);
+ 
+     private static final int DECODING_TABLE_LENGTH = 256;
+     private static final int ENCODING_TABLE_LENGTH = 58;
+ 
++    /**
++     * Number of significant digits below which the primitive, allocation-free decoding loop is used. Above this
++     * threshold decoding switches to a divide-and-conquer conversion that benefits from the fast (Karatsuba /
++     * Toom-Cook) multiplication in {@link BigInteger} and therefore scales much better on large inputs.
++     */
++    private static final int SMALL_DECODE_THRESHOLD = 4096;
++
++    /** Number of base-58 digits accumulated per leaf of the divide-and-conquer conversion (58^8 fits in a long). */
++    private static final int DC_LEAF_DIGITS = 8;
++
++    /**
++     * Powers of the radix used by the divide-and-conquer conversion: {@code POWERS[j] == 58^(2^j)}. These are pure
++     * constants (functions of the radix only), shared across calls; they are grown on demand and published through a
++     * volatile reference so that decoding stays thread-safe. Decoded values themselves are never cached.
++     */
++    private static volatile BigInteger[] POWERS = { BASE };
++
+     /**
+      * Base58 alphabet: 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+      * (excludes: 0, I, O, l).
+@@ -216,45 +238,212 @@ public class Base58 extends BaseNCodec {
+         context.buffer = newAccumulated;
+     }
+ 
++    /**
++     * Decodes a complete Base58 byte array in a single shot.
++     * <p>
++     * {@link BaseNCodec#decode(byte[])} copies the whole input into an accumulation buffer and later copies the
++     * output out again. Base58 needs all input before it can decode, so for this one-shot entry point the buffering
++     * is pure overhead: the value is computed directly from {@code array} and returned. The streaming entry point
++     * ({@link #decode(byte[], int, int, Context)}) is left untouched and still uses the accumulation path.
++     * </p>
++     *
++     * @param array the Base58 encoded data.
++     * @return the decoded binary data, or {@code array} itself when it is {@code null} or empty.
++     */
++    @Override
++    public byte[] decode(final byte[] array) {
++        if (BinaryCodec.isEmpty(array)) {
++            return array;
++        }
++        return decodeBase58(array);
++    }
++
+     /**
+      * Converts Base58 encoded data to binary.
+      * <p>
+-     * Uses BigInteger arithmetic to convert the Base58 string to binary data. Leading characters that match the first Base58 alphabet entry represent leading
+-     * zero bytes in the binary data.
++     * The leading characters that match the first Base58 alphabet entry represent leading zero bytes in the binary
++     * data. The remaining digits are converted to a big-endian integer using one of two strategies: a primitive,
++     * allocation-free multiply/add loop for short inputs, or a divide-and-conquer conversion (which exploits the
++     * fast multiplication in {@link BigInteger}) for long inputs.
+      * </p>
+      *
+      * @param base58 The Base58 encoded data.
+-     * @param context    The context for this decoding operation.
++     * @return the decoded binary data (leading zero bytes followed by the value bytes).
+      * @throws IllegalArgumentException if the Base58 data contains invalid characters.
+      */
+-    private void convertFromBase58(final byte[] base58, final Context context) {
+-        BigInteger value = BigInteger.ZERO;
++    private byte[] decodeBase58(final byte[] base58) {
+         int leadingZeros = 0;
+         final int zero = encodeTable[0] & 0xff;
+-        for (final byte b : base58) {
+-            if ((b & 0xff) != zero) {
+-                break;
+-            }
++        while (leadingZeros < base58.length && (base58[leadingZeros] & 0xff) == zero) {
+             leadingZeros++;
+         }
+-        BigInteger power = BigInteger.ONE;
++        // Resolve the significant digits most-significant first. Walking backwards preserves the original error
++        // behaviour: the right-most invalid character is reported (with the same message) before any others.
++        final int size = base58.length - leadingZeros;
++        final int[] digits = new int[size];
+         for (int i = base58.length - 1; i >= leadingZeros; i--) {
+             final int b = base58[i] & 0xff;
+             final int digit = b < decodeTable.length ? decodeTable[b] : -1;
+             if (digit < 0) {
+                 throw new IllegalArgumentException(String.format("Invalid character in Base58 string: 0x%02x", b));
+             }
+-            value = value.add(BigInteger.valueOf(digit).multiply(power));
+-            power = power.multiply(BASE);
++            digits[i - leadingZeros] = digit;
+         }
+-        final byte[] decoded = toUnsignedBytes(value);
++        final byte[] decoded = size == 0 ? EMPTY_BYTE_ARRAY
++                : size <= SMALL_DECODE_THRESHOLD ? decodeSmall(digits) : decodeLarge(digits);
+         final byte[] result = new byte[leadingZeros + decoded.length];
+         System.arraycopy(decoded, 0, result, leadingZeros, decoded.length);
++        return result;
++    }
++
++    /**
++     * Writes the decoded value of the accumulated Base58 data into the context buffer (streaming path).
++     *
++     * @param base58 The Base58 encoded data.
++     * @param context    The context for this decoding operation.
++     * @throws IllegalArgumentException if the Base58 data contains invalid characters.
++     */
++    private void convertFromBase58(final byte[] base58, final Context context) {
++        final byte[] result = decodeBase58(base58);
+         final byte[] buffer = ensureBufferSize(result.length, context);
+         System.arraycopy(result, 0, buffer, context.pos, result.length);
+         context.pos += result.length;
+     }
+ 
++    /**
++     * Returns the high 64 bits of the unsigned 128-bit product of {@code x} and {@code y}, using only Java 8
++     * operations. The operands are split into 32-bit halves; the four partial products are summed with their
++     * carries to obtain the upper word of the full product.
++     */
++    private static long unsignedMultiplyHigh(final long x, final long y) {
++        final long mask = 0xffffffffL;
++        final long x0 = x & mask;
++        final long x1 = x >>> 32;
++        final long y0 = y & mask;
++        final long y1 = y >>> 32;
++        final long p00 = x0 * y0;
++        final long p01 = x0 * y1;
++        final long p10 = x1 * y0;
++        final long p11 = x1 * y1;
++        final long middle = (p00 >>> 32) + (p01 & mask) + (p10 & mask);
++        return p11 + (p01 >>> 32) + (p10 >>> 32) + (middle >>> 32);
++    }
++
++    /**
++     * Decodes a (most-significant first) sequence of digits with a primitive loop and no per-digit allocations.
++     * <p>
++     * The value is held little-endian in an array of unsigned 64-bit limbs. Digits are consumed in chunks of ten:
++     * for a chunk of value {@code c} representing {@code n} digits, the accumulator is updated with
++     * {@code value = value * 58^n + c}. Because {@code 58^10 < 2^59}, multiplying a 64-bit limb by the chunk
++     * factor needs only a 128-bit product (whose high word is computed in {@link #unsignedMultiplyHigh}), so the
++     * whole inner loop is plain primitive arithmetic with a single carry.
++     * </p>
++     *
++     * @param digits the Base58 digit values, most-significant first.
++     * @return the minimal big-endian byte representation of the value.
++     */
++    private static byte[] decodeSmall(final int[] digits) {
++        // Ten digits add at most ~58.6 bits, i.e. fewer than 64*digits.length/10 bits in total.
++        final long[] limbs = new long[digits.length / 10 + 2];
++        int length = 0;
++        for (int s = 0; s < digits.length;) {
++            long chunk = 0;
++            long factor = 1;
++            for (int k = 0; k < 10 && s < digits.length; k++, s++) {
++                chunk = chunk * RADIX + digits[s];
++                factor *= RADIX;
++            }
++            long carry = chunk;
++            for (int j = 0; j < length; j++) {
++                final long low = limbs[j] * factor;
++                long high = unsignedMultiplyHigh(limbs[j], factor);
++                final long sum = low + carry;
++                if (Long.compareUnsigned(sum, low) < 0) {
++                    high++;
++                }
++                limbs[j] = sum;
++                carry = high;
++            }
++            while (carry != 0) {
++                limbs[length++] = carry;
++                carry = 0;
++            }
++        }
++        // Convert little-endian 64-bit limbs to big-endian bytes, then drop the leading zero bytes.
++        final byte[] big = new byte[length * 8];
++        for (int j = 0; j < length; j++) {
++            final long v = limbs[j];
++            final int off = (length - 1 - j) * 8;
++            for (int k = 0; k < 8; k++) {
++                big[off + k] = (byte) (v >>> (56 - 8 * k));
++            }
++        }
++        int first = 0;
++        while (first < big.length && big[first] == 0) {
++            first++;
++        }
++        return Arrays.copyOfRange(big, first, big.length);
++    }
++
++    /**
++     * Decodes a long (most-significant first) sequence of digits with a balanced divide-and-conquer conversion.
++     * The input is left-padded with zero digits to a power of two; each combine step is
++     * {@code high * 58^half + low}, so the large multiplications are performed by {@link BigInteger} using its
++     * Karatsuba / Toom-Cook paths instead of the repeated small multiplications of a linear loop.
++     *
++     * @param digits the Base58 digit values, most-significant first.
++     * @return the minimal big-endian byte representation of the value.
++     */
++    private static byte[] decodeLarge(final int[] digits) {
++        int size = DC_LEAF_DIGITS;
++        while (size < digits.length) {
++            size <<= 1;
++        }
++        final int[] padded = new int[size];
++        System.arraycopy(digits, 0, padded, size - digits.length, digits.length);
++        final BigInteger[] powers = powersUpTo(Integer.numberOfTrailingZeros(size) - 1);
++        return toUnsignedBytes(decodeLarge(padded, 0, size, powers));
++    }
++
++    private static BigInteger decodeLarge(final int[] digits, final int from, final int length, final BigInteger[] powers) {
++        if (length <= DC_LEAF_DIGITS) {
++            long value = 0;
++            for (int i = 0; i < length; i++) {
++                value = value * RADIX + digits[from + i];
++            }
++            return BigInteger.valueOf(value);
++        }
++        final int half = length >> 1;
++        final BigInteger high = decodeLarge(digits, from, half, powers);
++        final BigInteger low = decodeLarge(digits, from + half, half, powers);
++        return high.multiply(powers[Integer.numberOfTrailingZeros(half)]).add(low);
++    }
++
++    /**
++     * Returns a shared, immutable array containing {@code POWERS[0..j]} ({@code POWERS[k] == 58^(2^k)}),
++     * growing the constant table under a lock if necessary. Reading and publishing is thread-safe.
++     *
++     * @param j the largest required exponent index.
++     * @return an array whose length is greater than {@code j}.
++     */
++    private static BigInteger[] powersUpTo(final int j) {
++        BigInteger[] powers = POWERS;
++        if (j < powers.length) {
++            return powers;
++        }
++        synchronized (Base58.class) {
++            powers = POWERS;
++            if (j >= powers.length) {
++                final BigInteger[] grown = Arrays.copyOf(powers, j + 1);
++                for (int k = powers.length; k <= j; k++) {
++                    grown[k] = grown[k - 1].multiply(grown[k - 1]);
++                }
++                POWERS = grown;
++            }
++            return POWERS;
++        }
++    }
++
+     /**
+      * Converts accumulated binary data to Base58 encoding.
+      * <p>

@@ -1,0 +1,1393 @@
+diff --git a/libvips/include/vips/internal.h b/libvips/include/vips/internal.h
+index 74e0809..e67bab5 100644
+--- a/libvips/include/vips/internal.h
++++ b/libvips/include/vips/internal.h
+@@ -217,6 +217,7 @@ int vips__read_header_bytes(VipsImage *im, unsigned char *from);
+ VIPS_API
+ int vips__write_header_bytes(VipsImage *im, unsigned char *to);
+ int vips__image_meta_copy(VipsImage *dst, const VipsImage *src);
++int vips__region_start(struct _VipsRegion *region);
+ 
+ extern GMutex vips__global_lock;
+ 
+diff --git a/libvips/iofuncs/image.c b/libvips/iofuncs/image.c
+index dba2089..1f8e944 100644
+--- a/libvips/iofuncs/image.c
++++ b/libvips/iofuncs/image.c
+@@ -2590,7 +2590,8 @@ vips_image_write_gen(VipsRegion *out_region,
+ 	void *seq, void *a, void *b, gboolean *stop)
+ {
+ 	VipsRegion *ir = (VipsRegion *) seq;
+-	VipsRect *r = &out_region->valid;
++	VipsImage *in = ir->im;
++	const VipsRect *r = &out_region->valid;
+ 
+ 	/*
+ 	printf("vips_image_write_gen: %p "
+@@ -2599,7 +2600,40 @@ vips_image_write_gen(VipsRegion *out_region,
+ 		r->left, r->top, r->width, r->height);
+ 	 */
+ 
+-	/* Copy with pointers.
++	/* A partial source writes into the region it is given, or only
++	 * redirects that region at memory it already has. Generate straight
++	 * into the caller's buffer. If the source redirects, share that
++	 * memory so the sink still copies.
++	 */
++	if (in->dtype == VIPS_IMAGE_PARTIAL &&
++		in->generate_fn) {
++		VipsPel *p;
++
++		if (vips_region_region(ir, out_region, r, r->left, r->top))
++			return -1;
++
++		p = VIPS_REGION_ADDR(ir, ir->valid.left, ir->valid.top);
++
++		if (vips__region_start(ir))
++			return -1;
++
++		if (in->generate_fn(ir, ir->seq,
++				in->client1, in->client2, stop))
++			return -1;
++		if (*stop) {
++			vips_error("vips_image_write",
++				"%s", _("stop requested"));
++			return -1;
++		}
++
++		if (VIPS_REGION_ADDR(ir, ir->valid.left, ir->valid.top) != p &&
++			vips_region_region(out_region, ir, r, r->left, r->top))
++			return -1;
++
++		return 0;
++	}
++
++	/* Memory and mapped sources attach by pointer. Share that.
+ 	 */
+ 	if (vips_region_prepare(ir, r) ||
+ 		vips_region_region(out_region, ir, r, r->left, r->top))
+diff --git a/libvips/iofuncs/window.c b/libvips/iofuncs/window.c
+index 6bd2ce4..df32bd1 100644
+--- a/libvips/iofuncs/window.c
++++ b/libvips/iofuncs/window.c
+@@ -355,6 +355,17 @@ vips_window_take(VipsWindow *window, VipsImage *im, int top, int height)
+ 
+ 	g_mutex_lock(im->sslock);
+ 
++	/* Keep the same margin the new-window path uses. Scrolling to the
++	 * exact request drops that margin, so the next strip misses and the
++	 * window is unmapped and mapped again.
++	 */
++	margin = VIPS_MIN(vips__window_margin_pixels,
++		vips__window_margin_bytes / VIPS_IMAGE_SIZEOF_LINE(im));
++	top -= margin;
++	height += margin * 2;
++	top = VIPS_CLIP(0, top, im->Ysize - 1);
++	height = VIPS_CLIP(0, height, im->Ysize - top);
++
+ 	/* We have a window and we are the only ref to it ... scroll.
+ 	 */
+ 	if (window &&
+@@ -385,16 +396,8 @@ vips_window_take(VipsWindow *window, VipsImage *im, int top, int height)
+ 		return window;
+ 	}
+ 
+-	/* We have to make a new window. Make it a bit bigger than strictly
+-	 * necessary.
++	/* New window, already expanded above.
+ 	 */
+-	margin = VIPS_MIN(vips__window_margin_pixels,
+-		vips__window_margin_bytes / VIPS_IMAGE_SIZEOF_LINE(im));
+-	top -= margin;
+-	height += margin * 2;
+-	top = VIPS_CLIP(0, top, im->Ysize - 1);
+-	height = VIPS_CLIP(0, height, im->Ysize - top);
+-
+ 	if (!(window = vips_window_new(im, top, height))) {
+ 		g_mutex_unlock(im->sslock);
+ 		return NULL;
+diff --git a/libvips/resample/presample.h b/libvips/resample/presample.h
+index b2799be..78a4f30 100644
+--- a/libvips/resample/presample.h
++++ b/libvips/resample/presample.h
+@@ -78,6 +78,11 @@ void vips_reduceh_uchar_hwy(VipsPel *pout, VipsPel *pin,
+ void vips_reducev_uchar_hwy(VipsPel *pout, VipsPel *pin,
+ 	int n, int ne, int lskip, const short *restrict k);
+ 
++void vips__shrinkv_line_uchar(unsigned char *q, const unsigned char *p,
++	int n, int vshrink, int pskip);
++void vips__shrinkh_line_uchar(unsigned char *q, const unsigned char *p,
++	int width, int bands, int hshrink);
++
+ #ifdef __cplusplus
+ }
+ #endif /*__cplusplus*/
+diff --git a/libvips/resample/shrink.c b/libvips/resample/shrink.c
+index 7b0e139..7dbe3be 100644
+--- a/libvips/resample/shrink.c
++++ b/libvips/resample/shrink.c
+@@ -52,6 +52,7 @@
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <math.h>
+ 
+ #include <vips/vips.h>
+@@ -73,6 +74,261 @@ typedef VipsResampleClass VipsShrinkClass;
+ 
+ G_DEFINE_TYPE(VipsShrink, vips_shrink, VIPS_TYPE_RESAMPLE);
+ 
++/* Per-thread state for the fused integer uchar shrink. */
++typedef struct _VipsShrinkFuseSeq {
++	VipsRegion *ir;
++	unsigned char *tmp;
++} VipsShrinkFuseSeq;
++
++static void
++vips_shrink_fuse_vedge(unsigned char *q, VipsRegion *ir,
++	int src_x, int nbytes, int iy, int vs, int height)
++{
++	const unsigned mul = (unsigned) ((1ULL << 32) / (256u * (unsigned) vs));
++	const unsigned amend = (unsigned) (vs >> 1);
++	const int lskip = VIPS_REGION_LSKIP(ir);
++	int valid;
++	const unsigned char *row;
++	const unsigned char *last;
++	int i;
++
++	if (iy < 0)
++		iy = 0;
++	if (iy >= height)
++		iy = height - 1;
++	valid = height - iy;
++	if (valid > vs)
++		valid = vs;
++	if (valid < 1)
++		valid = 1;
++
++	row = (const unsigned char *) VIPS_REGION_ADDR(ir, src_x, iy);
++	last = (const unsigned char *) VIPS_REGION_ADDR(ir, src_x, height - 1);
++
++	for (i = 0; i < nbytes; i++) {
++		unsigned sum = amend;
++		const unsigned char *p = row;
++		int k;
++
++		for (k = 0; k < valid; k++) {
++			sum += p[i];
++			p += lskip;
++		}
++		if (vs > valid)
++			sum += (unsigned) last[i] * (unsigned) (vs - valid);
++		q[i] = (unsigned char) ((sum * mul) >> 24);
++	}
++}
++
++static void *
++vips_shrink_fuse_start(VipsImage *out, void *a, void *b)
++{
++	VipsImage *in = (VipsImage *) a;
++	VipsShrink *shrink = (VipsShrink *) b;
++	VipsShrinkFuseSeq *seq;
++	const int hs = (int) shrink->hshrink;
++	int out_w;
++	size_t bytes;
++
++	if (!(seq = g_new0(VipsShrinkFuseSeq, 1)))
++		return NULL;
++
++	out_w = shrink->ceil
++		? VIPS_CEIL((double) in->Xsize / shrink->hshrink)
++		: VIPS_ROUND_UINT((double) in->Xsize / shrink->hshrink);
++	if (out_w < 1)
++		out_w = 1;
++	bytes = (size_t) out_w * (size_t) hs * (size_t) VIPS_MAX(1, in->Bands) + 64;
++
++	seq->ir = vips_region_new(in);
++	seq->tmp = g_malloc(bytes);
++	if (!seq->ir || !seq->tmp) {
++		VIPS_UNREF(seq->ir);
++		g_free(seq->tmp);
++		g_free(seq);
++		return NULL;
++	}
++
++	return seq;
++}
++
++static int
++vips_shrink_fuse_stop(void *vseq, void *a, void *b)
++{
++	VipsShrinkFuseSeq *seq = (VipsShrinkFuseSeq *) vseq;
++
++	VIPS_UNREF(seq->ir);
++	g_free(seq->tmp);
++	g_free(seq);
++
++	return 0;
++}
++
++/* Integer uchar shrink in one pass: vertical box, then horizontal box,
++ * with COPY extend at the right and bottom. Rounding matches shrinkv
++ * followed by shrinkh, including the edge pixels those embeds invent.
++ */
++static int
++vips_shrink_fuse_gen(VipsRegion *out_region,
++	void *vseq, void *a, void *b, gboolean *stop)
++{
++	VipsShrinkFuseSeq *seq = (VipsShrinkFuseSeq *) vseq;
++	VipsImage *in = (VipsImage *) a;
++	VipsShrink *shrink = (VipsShrink *) b;
++	const int hs = (int) shrink->hshrink;
++	const int vs = (int) shrink->vshrink;
++	const int bands = in->Bands;
++	const int iwidth = in->Xsize;
++	const int iheight = in->Ysize;
++	VipsRect *r = &out_region->valid;
++	/* A tall request with a large vertical factor would pull a huge
++	 * input window. Shrink that to one output line.
++	 */
++	const int chunk = vs > 16 ? 1 : 16;
++	int y;
++	for (y = 0; y < r->height; y += chunk) {
++		const int ch = VIPS_MIN(chunk, r->height - y);
++		const int top = r->top + y;
++		const int x_origin = r->left * hs;
++		const int need = r->width * hs;
++		int y_lo = top * vs;
++		int y_hi = (top + ch - 1) * vs + vs;
++		int x_lo, x_hi;
++		VipsRect s;
++		int row;
++
++		if (y_lo >= iheight)
++			y_lo = iheight - 1;
++		if (y_lo < 0)
++			y_lo = 0;
++		if (y_hi > iheight)
++			y_hi = iheight;
++		if (y_hi <= y_lo)
++			y_hi = y_lo + 1;
++
++		if (x_origin >= iwidth) {
++			x_lo = iwidth - 1;
++			x_hi = iwidth;
++		}
++		else {
++			x_lo = x_origin;
++			x_hi = x_origin + need;
++			if (x_hi > iwidth)
++				x_hi = iwidth;
++		}
++
++		s.left = x_lo;
++		s.top = y_lo;
++		s.width = x_hi - x_lo;
++		s.height = y_hi - y_lo;
++		if (vips_region_prepare(seq->ir, &s))
++			return -1;
++
++		for (row = 0; row < ch; row++) {
++			const int iy = (top + row) * vs;
++			int src_x;
++			int ncopy;
++			int i;
++			unsigned char *tmp = seq->tmp;
++			unsigned char *q = (unsigned char *)
++				VIPS_REGION_ADDR(out_region, r->left, top + row);
++
++			if (x_origin >= iwidth) {
++				src_x = iwidth - 1;
++				ncopy = 1;
++			}
++			else {
++				src_x = x_origin;
++				ncopy = need;
++				if (src_x + ncopy > iwidth)
++					ncopy = iwidth - src_x;
++			}
++
++			if (iy + vs <= iheight)
++				vips__shrinkv_line_uchar(tmp,
++					(const unsigned char *) VIPS_REGION_ADDR(
++						seq->ir, src_x, iy),
++					ncopy * bands, vs,
++					(int) VIPS_REGION_LSKIP(seq->ir));
++			else
++				vips_shrink_fuse_vedge(tmp, seq->ir, src_x,
++					ncopy * bands, iy, vs, iheight);
++
++			if (ncopy < need) {
++				unsigned char *pix = tmp + (ncopy - 1) * bands;
++				unsigned char *dst = tmp + ncopy * bands;
++
++				for (i = ncopy; i < need; i++) {
++					memcpy(dst, pix, bands);
++					dst += bands;
++				}
++			}
++
++			vips__shrinkh_line_uchar(q, tmp, r->width, bands, hs);
++		}
++	}
++
++	return 0;
++}
++
++static int
++vips_shrink_fuse(VipsResample *resample, VipsShrink *shrink,
++	int hshrink, int vshrink)
++{
++	VipsObject *object = VIPS_OBJECT(resample);
++	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(object);
++	VipsImage **t = (VipsImage **) vips_object_local_array(object, 2);
++	VipsImage *in = resample->in;
++	const gint64 window_bytes = (gint64) in->Xsize *
++		VIPS_IMAGE_SIZEOF_PEL(in) *
++		(gint64) vshrink *
++		(gint64) vips__fatstrip_height;
++	const VipsDemandStyle hint = window_bytes <= ((gint64) 64 << 20)
++		? VIPS_DEMAND_STYLE_FATSTRIP
++		: VIPS_DEMAND_STYLE_SMALLTILE;
++
++	t[0] = vips_image_new();
++	if (vips_image_pipelinev(t[0], hint, in, NULL))
++		return -1;
++
++	t[0]->Xsize = shrink->ceil
++		? VIPS_CEIL((double) in->Xsize / hshrink)
++		: VIPS_ROUND_UINT((double) in->Xsize / hshrink);
++	t[0]->Ysize = shrink->ceil
++		? VIPS_CEIL((double) in->Ysize / vshrink)
++		: VIPS_ROUND_UINT((double) in->Ysize / vshrink);
++	if (t[0]->Xsize <= 0 || t[0]->Ysize <= 0) {
++		vips_error(class->nickname,
++			"%s", _("image has shrunk to nothing"));
++		return -1;
++	}
++
++	if (vips_image_generate(t[0],
++			vips_shrink_fuse_start, vips_shrink_fuse_gen,
++			vips_shrink_fuse_stop, in, shrink))
++		return -1;
++
++	in = t[0];
++
++	/* Same reason as shrinkv: keep a sequential cache when several
++	 * workers can pull this output out of order from a sequential source.
++	 * One worker cannot lap itself, so the cache would only copy.
++	 */
++	if (vips_image_is_sequential(in) &&
++		vips_concurrency_get() > 1) {
++		if (vips_sequential(in, &t[1],
++				"tile_height", 10,
++				NULL))
++			return -1;
++		in = t[1];
++	}
++
++	if (vips_image_write(in, resample->out))
++		return -1;
++
++	return 0;
++}
++
+ static int
+ vips_shrink_build(VipsObject *object)
+ {
+@@ -103,6 +359,12 @@ vips_shrink_build(VipsObject *object)
+ 			vips_image_write(t[1], resample->out))
+ 			return -1;
+ 	}
++	else if (resample->in->BandFmt == VIPS_FORMAT_UCHAR &&
++		resample->in->Coding == VIPS_CODING_NONE) {
++		if (vips_shrink_fuse(resample, shrink,
++				hshrink_int, vshrink_int))
++			return -1;
++	}
+ 	else {
+ 		if (vips_shrinkv(resample->in, &t[0], shrink->vshrink,
+ 				"ceil", shrink->ceil,
+diff --git a/libvips/resample/shrinkh.c b/libvips/resample/shrinkh.c
+index 574a44c..dd6bdc9 100644
+--- a/libvips/resample/shrinkh.c
++++ b/libvips/resample/shrinkh.c
+@@ -53,10 +53,16 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <math.h>
++#include <string.h>
+ 
+ #include <vips/vips.h>
+ #include <vips/debug.h>
+ #include <vips/internal.h>
++#include <vips/vector.h>
++
++#if defined(__GNUC__) && defined(__SSE2__)
++#include <immintrin.h>
++#endif
+ 
+ #include "presample.h"
+ 
+@@ -72,6 +78,483 @@ typedef VipsResampleClass VipsShrinkhClass;
+ 
+ G_DEFINE_TYPE(VipsShrinkh, vips_shrinkh, VIPS_TYPE_RESAMPLE);
+ 
++/* (sum * multiplier) >> 24 is the historical uchar box-filter rounding.
++ * For powers of two the multiplier is exact, so this is sum >> log2(shrink).
++ */
++static unsigned
++vips_shrinkh_uchar_mul(int shrink)
++{
++	return (unsigned) ((1ULL << 32) / (256u * (unsigned) shrink));
++}
++
++static void
++vips_shrinkh_uchar_scalar(unsigned char *restrict q, const unsigned char *restrict p,
++	int width, int bands, int hshrink)
++{
++	const unsigned multiplier = vips_shrinkh_uchar_mul(hshrink);
++	const unsigned amend = (unsigned) (hshrink >> 1);
++	const int pot = hshrink > 0 && (hshrink & (hshrink - 1)) == 0;
++	const int shift = pot ? __builtin_ctz((unsigned) hshrink) : 0;
++	int x;
++
++	if (bands == 1) {
++		if (hshrink == 2) {
++			for (x = 0; x < width; x++) {
++				*q++ = (unsigned char) ((p[0] + p[1] + 1) >> 1);
++				p += 2;
++			}
++			return;
++		}
++		if (hshrink == 3) {
++			for (x = 0; x < width; x++) {
++				unsigned sum = p[0] + p[1] + p[2] + amend;
++
++				*q++ = (unsigned char) ((sum * multiplier) >> 24);
++				p += 3;
++			}
++			return;
++		}
++		if (hshrink == 4) {
++			for (x = 0; x < width; x++) {
++				unsigned sum = p[0] + p[1] + p[2] + p[3] + 2;
++
++				*q++ = (unsigned char) (sum >> 2);
++				p += 4;
++			}
++			return;
++		}
++		for (x = 0; x < width; x++) {
++			unsigned sum = amend;
++			int k;
++
++			for (k = 0; k < hshrink; k++)
++				sum += p[k];
++			*q++ = (unsigned char) (pot ? (sum >> shift)
++				: ((sum * multiplier) >> 24));
++			p += hshrink;
++		}
++		return;
++	}
++
++	if (bands == 3 && hshrink == 2) {
++		for (x = 0; x < width; x++) {
++			q[0] = (unsigned char) ((p[0] + p[3] + 1) >> 1);
++			q[1] = (unsigned char) ((p[1] + p[4] + 1) >> 1);
++			q[2] = (unsigned char) ((p[2] + p[5] + 1) >> 1);
++			p += 6;
++			q += 3;
++		}
++		return;
++	}
++
++	if (bands == 3 && hshrink == 4) {
++		for (x = 0; x < width; x++) {
++			unsigned s0 = p[0] + p[3] + p[6] + p[9] + 2;
++			unsigned s1 = p[1] + p[4] + p[7] + p[10] + 2;
++			unsigned s2 = p[2] + p[5] + p[8] + p[11] + 2;
++
++			q[0] = (unsigned char) (s0 >> 2);
++			q[1] = (unsigned char) (s1 >> 2);
++			q[2] = (unsigned char) (s2 >> 2);
++			p += 12;
++			q += 3;
++		}
++		return;
++	}
++
++	if (bands == 3) {
++		const int nb = 3;
++
++		for (x = 0; x < width; x++) {
++			unsigned s0 = amend, s1 = amend, s2 = amend;
++			int k;
++
++			for (k = 0; k < hshrink; k++) {
++				s0 += p[k * nb + 0];
++				s1 += p[k * nb + 1];
++				s2 += p[k * nb + 2];
++			}
++			if (pot) {
++				q[0] = (unsigned char) (s0 >> shift);
++				q[1] = (unsigned char) (s1 >> shift);
++				q[2] = (unsigned char) (s2 >> shift);
++			}
++			else {
++				q[0] = (unsigned char) ((s0 * multiplier) >> 24);
++				q[1] = (unsigned char) ((s1 * multiplier) >> 24);
++				q[2] = (unsigned char) ((s2 * multiplier) >> 24);
++			}
++			p += hshrink * nb;
++			q += nb;
++		}
++		return;
++	}
++
++	if (bands == 4 && hshrink == 2) {
++		for (x = 0; x < width; x++) {
++			q[0] = (unsigned char) ((p[0] + p[4] + 1) >> 1);
++			q[1] = (unsigned char) ((p[1] + p[5] + 1) >> 1);
++			q[2] = (unsigned char) ((p[2] + p[6] + 1) >> 1);
++			q[3] = (unsigned char) ((p[3] + p[7] + 1) >> 1);
++			p += 8;
++			q += 4;
++		}
++		return;
++	}
++
++	if (hshrink == 2) {
++		const int nb = bands;
++
++		for (x = 0; x < width; x++) {
++			int b;
++
++			for (b = 0; b < nb; b++)
++				q[b] = (unsigned char) ((p[b] + p[nb + b] + 1) >> 1);
++			p += nb * 2;
++			q += nb;
++		}
++		return;
++	}
++
++	{
++		const int nb = bands;
++
++		for (x = 0; x < width; x++) {
++			int b;
++
++			for (b = 0; b < nb; b++) {
++				unsigned sum = amend;
++				int k;
++
++				for (k = 0; k < hshrink; k++)
++					sum += p[k * nb + b];
++				q[b] = (unsigned char) (pot ? (sum >> shift)
++					: ((sum * multiplier) >> 24));
++			}
++			p += hshrink * nb;
++			q += nb;
++		}
++	}
++}
++
++#if defined(__GNUC__) && defined(__SSE2__)
++static void
++vips_shrinkh_u8_x2_b1_sse2(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m128i mask = _mm_set1_epi16(0x00FF);
++	const __m128i one = _mm_set1_epi16(1);
++	const __m128i zero = _mm_setzero_si128();
++	int x = 0;
++
++	for (; x + 8 <= width; x += 8) {
++		__m128i v = _mm_loadu_si128((const __m128i *) p);
++		__m128i even = _mm_and_si128(v, mask);
++		__m128i odd = _mm_srli_epi16(v, 8);
++		__m128i avg = _mm_srli_epi16(
++			_mm_add_epi16(_mm_add_epi16(even, odd), one), 1);
++
++		_mm_storel_epi64((__m128i *) q, _mm_packus_epi16(avg, zero));
++		p += 16;
++		q += 8;
++	}
++	for (; x < width; x++) {
++		*q++ = (unsigned char) ((p[0] + p[1] + 1) >> 1);
++		p += 2;
++	}
++}
++
++__attribute__((target("avx2"), noinline)) static void
++vips_shrinkh_u8_x2_b1_avx2(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m256i mask = _mm256_set1_epi16(0x00FF);
++	const __m256i one = _mm256_set1_epi16(1);
++	int x = 0;
++
++	for (; x + 16 <= width; x += 16) {
++		__m256i v = _mm256_loadu_si256((const __m256i *) p);
++		__m256i even = _mm256_and_si256(v, mask);
++		__m256i odd = _mm256_srli_epi16(v, 8);
++		__m256i avg = _mm256_srli_epi16(
++			_mm256_add_epi16(_mm256_add_epi16(even, odd), one), 1);
++		__m256i pk = _mm256_packus_epi16(avg, _mm256_setzero_si256());
++
++		/* Low 8 bytes of each lane are the results. */
++		pk = _mm256_permute4x64_epi64(pk, 0xD8);
++		_mm_storeu_si128((__m128i *) q, _mm256_castsi256_si128(pk));
++		p += 32;
++		q += 16;
++	}
++	if (x < width)
++		vips_shrinkh_u8_x2_b1_sse2(q, p, width - x);
++}
++
++static inline void
++vips_shrinkh_store6(unsigned char *q, __m128i v)
++{
++	guint32 lo = (guint32) _mm_cvtsi128_si32(v);
++	guint16 hi = (guint16) _mm_extract_epi16(v, 2);
++
++	memcpy(q, &lo, 4);
++	memcpy(q + 4, &hi, 2);
++}
++
++__attribute__((target("ssse3"), noinline)) static void
++vips_shrinkh_u8_x2_b3_ssse3(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m128i sL = _mm_setr_epi8(0, 1, 2, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sR = _mm_setr_epi8(3, 4, 5, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	/* Each pair consumes 12 input bytes and a 16-byte load. The last load of
++	 * a group of four pairs starts 36 bytes in and reads 16, so nine pixels
++	 * (54 bytes) must remain. A single pair needs three pixels (18 bytes).
++	 */
++	for (; x + 9 <= width; x += 8) {
++		__m128i a0 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) p), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) p), sR));
++		__m128i a1 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 12)), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 12)), sR));
++		__m128i a2 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 24)), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 24)), sR));
++		__m128i a3 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 36)), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 36)), sR));
++
++		vips_shrinkh_store6(q, a0);
++		vips_shrinkh_store6(q + 6, a1);
++		vips_shrinkh_store6(q + 12, a2);
++		vips_shrinkh_store6(q + 18, a3);
++		p += 48;
++		q += 24;
++	}
++	for (; x + 5 <= width; x += 4) {
++		__m128i a0 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) p), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) p), sR));
++		__m128i a1 = _mm_avg_epu8(
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 12)), sL),
++			_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (p + 12)), sR));
++
++		vips_shrinkh_store6(q, a0);
++		vips_shrinkh_store6(q + 6, a1);
++		p += 24;
++		q += 12;
++	}
++	for (; x + 3 <= width; x += 2) {
++		__m128i v = _mm_loadu_si128((const __m128i *) p);
++		__m128i a = _mm_avg_epu8(_mm_shuffle_epi8(v, sL), _mm_shuffle_epi8(v, sR));
++
++		vips_shrinkh_store6(q, a);
++		p += 12;
++		q += 6;
++	}
++	for (; x < width; x++) {
++		q[0] = (unsigned char) ((p[0] + p[3] + 1) >> 1);
++		q[1] = (unsigned char) ((p[1] + p[4] + 1) >> 1);
++		q[2] = (unsigned char) ((p[2] + p[5] + 1) >> 1);
++		p += 6;
++		q += 3;
++	}
++}
++
++__attribute__((target("ssse3"), noinline)) static void
++vips_shrinkh_u8_x2_b2_ssse3(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m128i sL = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sR = _mm_setr_epi8(2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	for (; x + 4 <= width; x += 4) {
++		__m128i v = _mm_loadu_si128((const __m128i *) p);
++		__m128i a = _mm_avg_epu8(_mm_shuffle_epi8(v, sL), _mm_shuffle_epi8(v, sR));
++
++		_mm_storel_epi64((__m128i *) q, a);
++		p += 16;
++		q += 8;
++	}
++	for (; x < width; x++) {
++		q[0] = (unsigned char) ((p[0] + p[2] + 1) >> 1);
++		q[1] = (unsigned char) ((p[1] + p[3] + 1) >> 1);
++		p += 4;
++		q += 2;
++	}
++}
++
++__attribute__((target("avx2"), noinline)) static void
++vips_shrinkh_u8_x2_b2_avx2(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m256i sL = _mm256_setr_epi8(
++		0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
++		0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m256i sR = _mm256_setr_epi8(
++		2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1,
++		2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	for (; x + 8 <= width; x += 8) {
++		__m256i v = _mm256_loadu_si256((const __m256i *) p);
++		__m256i a = _mm256_avg_epu8(
++			_mm256_shuffle_epi8(v, sL), _mm256_shuffle_epi8(v, sR));
++
++		a = _mm256_permute4x64_epi64(a, 0xD8);
++		_mm_storeu_si128((__m128i *) q, _mm256_castsi256_si128(a));
++		p += 32;
++		q += 16;
++	}
++	if (x < width)
++		vips_shrinkh_u8_x2_b2_ssse3(q, p, width - x);
++}
++
++__attribute__((target("ssse3"), noinline)) static void
++vips_shrinkh_u8_x2_b4_ssse3(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m128i sL = _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sR = _mm_setr_epi8(4, 5, 6, 7, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	for (; x + 2 <= width; x += 2) {
++		__m128i v = _mm_loadu_si128((const __m128i *) p);
++		__m128i a = _mm_avg_epu8(_mm_shuffle_epi8(v, sL), _mm_shuffle_epi8(v, sR));
++
++		_mm_storel_epi64((__m128i *) q, a);
++		p += 16;
++		q += 8;
++	}
++	for (; x < width; x++) {
++		q[0] = (unsigned char) ((p[0] + p[4] + 1) >> 1);
++		q[1] = (unsigned char) ((p[1] + p[5] + 1) >> 1);
++		q[2] = (unsigned char) ((p[2] + p[6] + 1) >> 1);
++		q[3] = (unsigned char) ((p[3] + p[7] + 1) >> 1);
++		p += 8;
++		q += 4;
++	}
++}
++
++__attribute__((target("avx2"), noinline)) static void
++vips_shrinkh_u8_x2_b4_avx2(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m256i sL = _mm256_setr_epi8(
++		0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1,
++		0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m256i sR = _mm256_setr_epi8(
++		4, 5, 6, 7, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1,
++		4, 5, 6, 7, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	for (; x + 4 <= width; x += 4) {
++		__m256i v = _mm256_loadu_si256((const __m256i *) p);
++		__m256i a = _mm256_avg_epu8(
++			_mm256_shuffle_epi8(v, sL), _mm256_shuffle_epi8(v, sR));
++
++		a = _mm256_permute4x64_epi64(a, 0xD8);
++		_mm_storeu_si128((__m128i *) q, _mm256_castsi256_si128(a));
++		p += 32;
++		q += 16;
++	}
++	if (x < width)
++		vips_shrinkh_u8_x2_b4_ssse3(q, p, width - x);
++}
++
++/* Factor 4, one band: 16 input bytes -> 4 outputs, load size == bytes consumed.
++ */
++__attribute__((target("ssse3"), noinline)) static void
++vips_shrinkh_u8_x4_b1_ssse3(unsigned char *restrict q, const unsigned char *restrict p,
++	int width)
++{
++	const __m128i ones8 = _mm_set1_epi8(1);
++	const __m128i ones16 = _mm_set1_epi16(1);
++	const __m128i two = _mm_set1_epi32(2);
++	const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	int x = 0;
++
++	for (; x + 4 <= width; x += 4) {
++		__m128i v = _mm_loadu_si128((const __m128i *) p);
++		__m128i pairs = _mm_maddubs_epi16(v, ones8);
++		__m128i sums = _mm_madd_epi16(pairs, ones16);
++		unsigned char t[16];
++
++		sums = _mm_srli_epi32(_mm_add_epi32(sums, two), 2);
++		_mm_storeu_si128((__m128i *) t, _mm_shuffle_epi8(sums, shuf));
++		memcpy(q, t, 4);
++		p += 16;
++		q += 4;
++	}
++	for (; x < width; x++) {
++		unsigned sum = p[0] + p[1] + p[2] + p[3] + 2;
++
++		*q++ = (unsigned char) (sum >> 2);
++		p += 4;
++	}
++}
++
++static int
++vips_shrinkh_have(const char *feature)
++{
++	/* Tiny cache: avx2 and ssse3 are the only names we ask about. */
++	static int avx2 = -1;
++	static int ssse3 = -1;
++
++	if (feature[0] == 'a') {
++		if (avx2 < 0)
++			avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
++		return avx2;
++	}
++	if (ssse3 < 0)
++		ssse3 = __builtin_cpu_supports("ssse3") ? 1 : 0;
++	return ssse3;
++}
++#endif /* SSE2 */
++
++void
++vips__shrinkh_line_uchar(unsigned char *q, const unsigned char *p,
++	int width, int bands, int hshrink)
++{
++#if defined(__GNUC__) && defined(__SSE2__)
++	if (vips_vector_isenabled()) {
++		if (hshrink == 2 && bands == 1) {
++			if (vips_shrinkh_have("avx2"))
++				vips_shrinkh_u8_x2_b1_avx2(q, p, width);
++			else
++				vips_shrinkh_u8_x2_b1_sse2(q, p, width);
++			return;
++		}
++		if (hshrink == 2 && bands == 2 && vips_shrinkh_have("ssse3")) {
++			if (vips_shrinkh_have("avx2"))
++				vips_shrinkh_u8_x2_b2_avx2(q, p, width);
++			else
++				vips_shrinkh_u8_x2_b2_ssse3(q, p, width);
++			return;
++		}
++		if (hshrink == 2 && bands == 3 && vips_shrinkh_have("ssse3")) {
++			vips_shrinkh_u8_x2_b3_ssse3(q, p, width);
++			return;
++		}
++		if (hshrink == 2 && bands == 4 && vips_shrinkh_have("ssse3")) {
++			if (vips_shrinkh_have("avx2"))
++				vips_shrinkh_u8_x2_b4_avx2(q, p, width);
++			else
++				vips_shrinkh_u8_x2_b4_ssse3(q, p, width);
++			return;
++		}
++		if (hshrink == 4 && bands == 1 && vips_shrinkh_have("ssse3")) {
++			vips_shrinkh_u8_x4_b1_ssse3(q, p, width);
++			return;
++		}
++	}
++#endif
++	vips_shrinkh_uchar_scalar(q, p, width, bands, hshrink);
++}
++
+ /* Fixed-point arithmetic path for uchar images.
+  */
+ #define UCHAR_SHRINK(BANDS) \
+@@ -148,31 +631,11 @@ vips_shrinkh_gen2(VipsShrinkh *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 	int x1, b;
+ 
+ 	switch (resample->in->BandFmt) {
+-	case VIPS_FORMAT_UCHAR: {
+-		unsigned int multiplier = (1LL << 32) / ((1 << 8) * shrink->hshrink);
+-
+-		/* Generate a special path for 1, 3 and 4 band uchar data. The
+-		 * compiler will be able to vectorise these.
+-		 *
+-		 * Vectorisation doesn't help much for 16, 32-bit or float
+-		 * data, don't bother with them.
+-		 */
+-		switch (bands) {
+-		case 1:
+-			UCHAR_SHRINK(1);
+-			break;
+-		case 3:
+-			UCHAR_SHRINK(3);
+-			break;
+-		case 4:
+-			UCHAR_SHRINK(4);
+-			break;
+-		default:
+-			UCHAR_SHRINK(bands);
+-			break;
+-		}
++	case VIPS_FORMAT_UCHAR:
++		vips__shrinkh_line_uchar((unsigned char *) out,
++			(const unsigned char *) in,
++			width, bands, shrink->hshrink);
+ 		break;
+-	}
+ 	case VIPS_FORMAT_CHAR:
+ 		ISHRINK(int, char, bands);
+ 		break;
+diff --git a/libvips/resample/shrinkv.c b/libvips/resample/shrinkv.c
+index a6691cd..bb61b27 100644
+--- a/libvips/resample/shrinkv.c
++++ b/libvips/resample/shrinkv.c
+@@ -92,10 +92,16 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <math.h>
++#include <string.h>
+ 
+ #include <vips/vips.h>
+ #include <vips/debug.h>
+ #include <vips/internal.h>
++#include <vips/vector.h>
++
++#if defined(__GNUC__) && defined(__SSE2__)
++#include <immintrin.h>
++#endif
+ 
+ #include "presample.h"
+ 
+@@ -111,69 +117,273 @@ typedef VipsResampleClass VipsShrinkvClass;
+ 
+ G_DEFINE_TYPE(VipsShrinkv, vips_shrinkv, VIPS_TYPE_RESAMPLE);
+ 
+-/* Fixed-point arithmetic path for uchar images.
++/* (sum * multiplier) >> 24 == the historical uchar box-filter rounding.
+  */
+-#define UCHAR_SHRINK(BANDS) \
+-	{ \
+-		unsigned char *restrict p = (unsigned char *) in; \
+-		unsigned char *restrict q = (unsigned char *) out; \
+-\
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < BANDS; b++) { \
+-				int sum = amend; \
+-				unsigned char *restrict ptr = p + b; \
+-				unsigned char *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = (sum * multiplier) >> 24; \
+-			} \
+-			p += BANDS; \
+-			q += BANDS; \
+-		} \
+-	}
++static unsigned
++vips_shrink_uchar_mul(int shrink)
++{
++	return (unsigned) ((1ULL << 32) / (256u * (unsigned) shrink));
++}
+ 
+-/* Integer shrink.
++/* Integer shrink. Sum down columns in short horizontal chunks so the inner
++ * loop is contiguous and vectorisable. Band count is not special-cased: every
++ * band is just another element along the row.
+  */
+-#define ISHRINK(ACC_TYPE, TYPE, BANDS) \
++#define ISHRINK(ACC_TYPE, TYPE) \
+ 	{ \
+ 		TYPE *restrict p = (TYPE *) in; \
+ 		TYPE *restrict q = (TYPE *) out; \
++		const int nb = width * bands; \
++		const int vs = shrink->vshrink; \
++\
++		int i = 0; \
++		for (; i + 16 <= nb; i += 16) { \
++			ACC_TYPE acc[16]; \
++			int j, k; \
++\
++			for (j = 0; j < 16; j++) \
++				acc[j] = (ACC_TYPE) p[i + j] + amend; \
++			for (k = 1; k < vs; k++) { \
++				TYPE *restrict r = p + (size_t) k * ls + i; \
+ \
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < BANDS; b++) { \
+-				ACC_TYPE sum = amend; \
+-				TYPE *restrict ptr = p + b; \
+-				TYPE *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = sum / shrink->vshrink; \
++				for (j = 0; j < 16; j++) \
++					acc[j] += r[j]; \
+ 			} \
+-			p += BANDS; \
+-			q += BANDS; \
++			for (j = 0; j < 16; j++) \
++				q[i + j] = acc[j] / vs; \
++		} \
++		for (; i < nb; i++) { \
++			ACC_TYPE sum = amend; \
++			int k; \
++\
++			for (k = 0; k < vs; k++) \
++				sum += p[(size_t) k * ls + i]; \
++			q[i] = sum / vs; \
+ 		} \
+ 	}
+ 
+-/* Float shrink.
++/* Float shrink. Sum in double, matching the previous implementation.
+  */
+ #define FSHRINK(TYPE) \
+ 	{ \
+ 		TYPE *restrict p = (TYPE *) in; \
+ 		TYPE *restrict q = (TYPE *) out; \
++		const int nb = width * bands; \
++		const int vs = shrink->vshrink; \
++\
++		int i = 0; \
++		for (; i + 8 <= nb; i += 8) { \
++			double acc[8]; \
++			int j, k; \
+ \
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < bands; b++) { \
+-				double sum = 0.0; \
+-				TYPE *restrict ptr = p + b; \
+-				TYPE *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = sum / shrink->vshrink; \
++			for (j = 0; j < 8; j++) \
++				acc[j] = 0.0; \
++			for (k = 0; k < vs; k++) { \
++				TYPE *restrict r = p + (size_t) k * ls + i; \
++\
++				for (j = 0; j < 8; j++) \
++					acc[j] += r[j]; \
+ 			} \
+-			p += bands; \
+-			q += bands; \
++			for (j = 0; j < 8; j++) \
++				q[i + j] = acc[j] / vs; \
++		} \
++		for (; i < nb; i++) { \
++			double sum = 0.0; \
++			int k; \
++\
++			for (k = 0; k < vs; k++) \
++				sum += p[(size_t) k * ls + i]; \
++			q[i] = sum / vs; \
+ 		} \
+ 	}
+ 
++/* Scalar uchar vertical shrink of one output line. @p addresses the first of
++ * @vshrink input rows, spaced @pskip bytes apart. @n is width * bands.
++ */
++static void
++vips_shrinkv_uchar_scalar(unsigned char *restrict q, const unsigned char *restrict p,
++	int n, int vshrink, int pskip)
++{
++	const unsigned multiplier = vips_shrink_uchar_mul(vshrink);
++	const unsigned amend = (unsigned) (vshrink >> 1);
++
++	int i = 0;
++
++	for (; i + 16 <= n; i += 16) {
++		unsigned acc[16];
++		int j, k;
++
++		for (j = 0; j < 16; j++)
++			acc[j] = p[i + j] + amend;
++		for (k = 1; k < vshrink; k++) {
++			const unsigned char *restrict r = p + (size_t) k * pskip + i;
++
++			for (j = 0; j < 16; j++)
++				acc[j] += r[j];
++		}
++		for (j = 0; j < 16; j++)
++			q[i + j] = (unsigned char) ((acc[j] * multiplier) >> 24);
++	}
++	for (; i < n; i++) {
++		unsigned sum = amend;
++		int k;
++
++		for (k = 0; k < vshrink; k++)
++			sum += p[(size_t) k * pskip + i];
++		q[i] = (unsigned char) ((sum * multiplier) >> 24);
++	}
++}
++
++#if defined(__GNUC__) && defined(__SSE2__)
++/* Factor-2 uchar: pavgb is exactly (a + b + 1) >> 1, which matches
++ * (sum * 2^23) >> 24 for this factor.
++ */
++static void
++vips_shrinkv_uchar_x2_sse2(unsigned char *restrict q, const unsigned char *restrict p,
++	int n, int pskip)
++{
++	const unsigned char *a = p;
++	const unsigned char *b = p + pskip;
++	int i = 0;
++
++	for (; i + 16 <= n; i += 16) {
++		__m128i va = _mm_loadu_si128((const __m128i *) (a + i));
++		__m128i vb = _mm_loadu_si128((const __m128i *) (b + i));
++
++		_mm_storeu_si128((__m128i *) (q + i), _mm_avg_epu8(va, vb));
++	}
++	for (; i < n; i++)
++		q[i] = (unsigned char) ((a[i] + b[i] + 1) >> 1);
++}
++
++__attribute__((target("avx2"), noinline)) static void
++vips_shrinkv_uchar_x2_avx2(unsigned char *restrict q, const unsigned char *restrict p,
++	int n, int pskip)
++{
++	const unsigned char *a = p;
++	const unsigned char *b = p + pskip;
++	int i = 0;
++
++	for (; i + 32 <= n; i += 32) {
++		__m256i va = _mm256_loadu_si256((const __m256i *) (a + i));
++		__m256i vb = _mm256_loadu_si256((const __m256i *) (b + i));
++
++		_mm256_storeu_si256((__m256i *) (q + i), _mm256_avg_epu8(va, vb));
++	}
++	for (; i + 16 <= n; i += 16) {
++		__m128i va = _mm_loadu_si128((const __m128i *) (a + i));
++		__m128i vb = _mm_loadu_si128((const __m128i *) (b + i));
++
++		_mm_storeu_si128((__m128i *) (q + i), _mm_avg_epu8(va, vb));
++	}
++	for (; i < n; i++)
++		q[i] = (unsigned char) ((a[i] + b[i] + 1) >> 1);
++}
++
++/* Scale 16 uchar sums held in a u16 AVX2 register down to 16 bytes.
++ */
++__attribute__((target("avx2"))) static inline void
++vips_shrinkv_u8_store16(unsigned char *q, __m256i acc, __m256i vmul)
++{
++	__m128i lo16 = _mm256_castsi256_si128(acc);
++	__m128i hi16 = _mm256_extracti128_si256(acc, 1);
++	__m256i lo32 = _mm256_mullo_epi32(_mm256_cvtepu16_epi32(lo16), vmul);
++	__m256i hi32 = _mm256_mullo_epi32(_mm256_cvtepu16_epi32(hi16), vmul);
++	__m256i packed;
++
++	lo32 = _mm256_srli_epi32(lo32, 24);
++	hi32 = _mm256_srli_epi32(hi32, 24);
++	/* packus_epi32 interleaves 128-bit lanes; 0xD8 undoes that. */
++	packed = _mm256_permute4x64_epi64(
++		_mm256_packus_epi32(lo32, hi32), 0xD8);
++	_mm_storeu_si128((__m128i *) q,
++		_mm_packus_epi16(
++			_mm256_castsi256_si128(packed),
++			_mm256_extracti128_si256(packed, 1)));
++}
++
++/* General uchar vertical, vshrink <= 256 so the sum fits in u16.
++ */
++__attribute__((target("avx2"), noinline)) static void
++vips_shrinkv_uchar_avx2(unsigned char *restrict q, const unsigned char *restrict p,
++	int n, int vshrink, int pskip)
++{
++	const unsigned multiplier = vips_shrink_uchar_mul(vshrink);
++	const int amend = vshrink >> 1;
++	const __m256i vamend = _mm256_set1_epi16((short) amend);
++	const __m256i vmul = _mm256_set1_epi32((int) multiplier);
++	int i = 0;
++
++	for (; i + 32 <= n; i += 32) {
++		__m256i acc0 = vamend;
++		__m256i acc1 = vamend;
++		int k;
++
++		for (k = 0; k < vshrink; k++) {
++			const unsigned char *row = p + (size_t) k * pskip + i;
++
++			acc0 = _mm256_add_epi16(acc0,
++				_mm256_cvtepu8_epi16(
++					_mm_loadu_si128((const __m128i *) row)));
++			acc1 = _mm256_add_epi16(acc1,
++				_mm256_cvtepu8_epi16(
++					_mm_loadu_si128((const __m128i *) (row + 16))));
++		}
++
++		vips_shrinkv_u8_store16(q + i, acc0, vmul);
++		vips_shrinkv_u8_store16(q + i + 16, acc1, vmul);
++	}
++	for (; i + 16 <= n; i += 16) {
++		__m256i acc = vamend;
++		int k;
++
++		for (k = 0; k < vshrink; k++) {
++			__m128i bytes = _mm_loadu_si128(
++				(const __m128i *) (p + (size_t) k * pskip + i));
++
++			acc = _mm256_add_epi16(acc, _mm256_cvtepu8_epi16(bytes));
++		}
++
++		vips_shrinkv_u8_store16(q + i, acc, vmul);
++	}
++	if (i < n)
++		vips_shrinkv_uchar_scalar(q + i, p + i, n - i, vshrink, pskip);
++}
++
++static int
++vips_shrink_have_avx2(void)
++{
++	static int have = -1;
++
++	if (have < 0)
++		have = __builtin_cpu_supports("avx2") ? 1 : 0;
++
++	return have;
++}
++#endif /* SSE2 */
++
++void
++vips__shrinkv_line_uchar(unsigned char *q, const unsigned char *p,
++	int n, int vshrink, int pskip)
++{
++#if defined(__GNUC__) && defined(__SSE2__)
++	if (vips_vector_isenabled()) {
++		if (vshrink == 2) {
++			if (vips_shrink_have_avx2())
++				vips_shrinkv_uchar_x2_avx2(q, p, n, pskip);
++			else
++				vips_shrinkv_uchar_x2_sse2(q, p, n, pskip);
++			return;
++		}
++		if (vshrink <= 256 && vips_shrink_have_avx2()) {
++			vips_shrinkv_uchar_avx2(q, p, n, vshrink, pskip);
++			return;
++		}
++	}
++#endif
++	vips_shrinkv_uchar_scalar(q, p, n, vshrink, pskip);
++}
++
+ /* Generate an area of @out_region. @ir is large enough.
+  */
+ static void
+@@ -190,48 +400,27 @@ vips_shrinkv_gen2(VipsShrinkv *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 
+ 	int amend = shrink->vshrink / 2;
+ 
+-	int x, b;
+-
+ 	switch (resample->in->BandFmt) {
+-	case VIPS_FORMAT_UCHAR: {
+-		unsigned int multiplier = (1LL << 32) / ((1 << 8) * shrink->vshrink);
+-
+-		/* Generate a special path for 1, 3 and 4 band uchar data. The
+-		 * compiler will be able to vectorise these.
+-		 *
+-		 * Vectorisation doesn't help much for 16, 32-bit or float
+-		 * data, don't bother with them.
+-		 */
+-		switch (bands) {
+-		case 1:
+-			UCHAR_SHRINK(1);
+-			break;
+-		case 3:
+-			UCHAR_SHRINK(3);
+-			break;
+-		case 4:
+-			UCHAR_SHRINK(4);
+-			break;
+-		default:
+-			UCHAR_SHRINK(bands);
+-			break;
+-		}
++	case VIPS_FORMAT_UCHAR:
++		vips__shrinkv_line_uchar((unsigned char *) out,
++			(const unsigned char *) in,
++			width * bands, shrink->vshrink,
++			(int) VIPS_REGION_LSKIP(ir));
+ 		break;
+-	}
+ 	case VIPS_FORMAT_CHAR:
+-		ISHRINK(int, char, bands);
++		ISHRINK(int, char);
+ 		break;
+ 	case VIPS_FORMAT_USHORT:
+-		ISHRINK(int, unsigned short, bands);
++		ISHRINK(int, unsigned short);
+ 		break;
+ 	case VIPS_FORMAT_SHORT:
+-		ISHRINK(int, short, bands);
++		ISHRINK(int, short);
+ 		break;
+ 	case VIPS_FORMAT_UINT:
+-		ISHRINK(gint64, unsigned int, bands);
++		ISHRINK(gint64, unsigned int);
+ 		break;
+ 	case VIPS_FORMAT_INT:
+-		ISHRINK(gint64, int, bands);
++		ISHRINK(gint64, int);
+ 		break;
+ 	case VIPS_FORMAT_FLOAT:
+ 		FSHRINK(float);
+@@ -342,13 +531,26 @@ vips_shrinkv_build(VipsObject *object)
+ 		return -1;
+ 	in = t[1];
+ 
+-	/* SMALLTILE or we'll need huge input areas for our output. In seq
+-	 * mode, the linecache above will keep us sequential.
++	/* Full-width strips when the input window for one strip is modest:
++	 * small tiles force every downstream stage into 128x128 patches.
++	 * Keep small tiles for a very tall window (large vshrink on a wide
++	 * image) so one prepare cannot pull a huge band into memory. In seq
++	 * mode, the linecache below keeps us sequential.
+ 	 */
+ 	t[2] = vips_image_new();
+-	if (vips_image_pipelinev(t[2],
+-			VIPS_DEMAND_STYLE_SMALLTILE, in, NULL))
+-		return -1;
++	{
++		const gint64 window_bytes = (gint64) in->Xsize *
++			VIPS_IMAGE_SIZEOF_PEL(in) *
++			(gint64) shrink->vshrink *
++			(gint64) vips__fatstrip_height;
++		const VipsDemandStyle hint =
++			window_bytes <= ((gint64) 64 << 20)
++			? VIPS_DEMAND_STYLE_FATSTRIP
++			: VIPS_DEMAND_STYLE_SMALLTILE;
++
++		if (vips_image_pipelinev(t[2], hint, in, NULL))
++			return -1;
++	}
+ 
+ 	/* Size output.
+ 	 *
+@@ -389,7 +591,11 @@ vips_shrinkv_build(VipsObject *object)
+ 	 * always have the previous XX lines of the shrunk image, and we won't
+ 	 * fetch out of order.
+ 	 */
+-	if (vips_image_is_sequential(in)) {
++	/* A single worker cannot run ahead of itself, so the extra cache is
++	 * pure copying. Skip it in that case.
++	 */
++	if (vips_image_is_sequential(in) &&
++		vips_concurrency_get() > 1) {
+ 		g_info("shrinkv sequential line cache");
+ 
+ 		if (vips_sequential(in, &t[3],

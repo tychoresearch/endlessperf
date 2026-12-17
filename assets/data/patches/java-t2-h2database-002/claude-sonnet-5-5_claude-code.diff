@@ -1,0 +1,436 @@
+diff --git a/h2/src/main/org/h2/command/query/Query.java b/h2/src/main/org/h2/command/query/Query.java
+index 8d09f31..8eb9d42 100644
+--- a/h2/src/main/org/h2/command/query/Query.java
++++ b/h2/src/main/org/h2/command/query/Query.java
+@@ -154,6 +154,7 @@ static final class OffsetFetch {
+     private int[] lastInPredicateSortTypes;
+     private boolean cacheableChecked;
+     private boolean neverLazy;
++    private long executionCount;
+ 
+     boolean checkInit;
+ 
+@@ -181,6 +182,16 @@ public boolean isNeverLazy() {
+         return neverLazy;
+     }
+ 
++    /**
++     * Returns the number of times this query was actually executed (as opposed
++     * to being answered from the cached result).
++     *
++     * @return the execution count
++     */
++    public final long getExecutionCount() {
++        return executionCount;
++    }
++
+     /**
+      * Check if this is a UNION query.
+      *
+@@ -207,6 +218,7 @@ public ResultInterface queryMeta() {
+     protected abstract ResultInterface queryWithoutCache(long limit, ResultTarget target);
+ 
+     private ResultInterface queryWithoutCacheLazyCheck(long limit, ResultTarget target) {
++        executionCount++;
+         boolean disableLazy = neverLazy && session.isLazyQueryExecution();
+         if (disableLazy) {
+             session.setLazyQueryExecution(false);
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..a48decb 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -54,9 +54,9 @@
+ import org.h2.table.Column;
+ import org.h2.table.ColumnResolver;
+ import org.h2.table.IndexColumn;
++import org.h2.table.QueryExpressionTable;
+ import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+-import org.h2.table.TableType;
+ import org.h2.util.StringUtils;
+ import org.h2.util.Utils;
+ import org.h2.value.DataType;
+@@ -898,7 +898,7 @@ protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+     private void disableLazyForJoinSubqueries(final TableFilter top) {
+         if (session.isLazyQueryExecution()) {
+             top.visit(f -> {
+-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
++                if (f != top && f.getTable() instanceof QueryExpressionTable) {
+                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
+                     if (idx != null && idx.getQuery() != null) {
+                         idx.getQuery().setNeverLazy(true);
+diff --git a/h2/src/main/org/h2/index/QueryExpressionCursor.java b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+index 43afaf8..5c2fec3 100644
+--- a/h2/src/main/org/h2/index/QueryExpressionCursor.java
++++ b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+@@ -5,6 +5,8 @@
+  */
+ package org.h2.index;
+ 
++import java.util.Iterator;
++
+ import org.h2.message.DbException;
+ import org.h2.result.ResultInterface;
+ import org.h2.result.Row;
+@@ -21,6 +23,7 @@ public class QueryExpressionCursor implements Cursor {
+     private final Table table;
+     private final QueryExpressionIndex index;
+     private final ResultInterface result;
++    private final Iterator<Value[]> rows;
+     private final SearchRow first, last;
+     private Row current;
+ 
+@@ -28,6 +31,25 @@ public QueryExpressionCursor(QueryExpressionIndex index, ResultInterface result,
+         this.table = index.getTable();
+         this.index = index;
+         this.result = result;
++        this.rows = null;
++        this.first = first;
++        this.last = last;
++    }
++
++    /**
++     * Creates a cursor over the already materialized rows of the query.
++     *
++     * @param index the index
++     * @param rows the rows
++     * @param first the lower bound, or {@code null}
++     * @param last the upper bound, or {@code null}
++     */
++    public QueryExpressionCursor(QueryExpressionIndex index, Iterator<Value[]> rows, SearchRow first,
++            SearchRow last) {
++        this.table = index.getTable();
++        this.index = index;
++        this.result = null;
++        this.rows = rows;
+         this.first = first;
+         this.last = last;
+     }
+@@ -45,18 +67,26 @@ public SearchRow getSearchRow() {
+     @Override
+     public boolean next() {
+         while (true) {
+-            boolean res = result.next();
+-            if (!res) {
+-                if (index.getClass() == RecursiveIndex.class) {
+-                    result.reset();
+-                } else {
+-                    result.close();
++            Value[] values;
++            if (rows != null) {
++                if (!rows.hasNext()) {
++                    current = null;
++                    return false;
++                }
++                values = rows.next();
++            } else {
++                if (!result.next()) {
++                    if (index.getClass() == RecursiveIndex.class) {
++                        result.reset();
++                    } else {
++                        result.close();
++                    }
++                    current = null;
++                    return false;
+                 }
+-                current = null;
+-                return false;
++                values = result.currentRow();
+             }
+             current = table.getTemplateRow();
+-            Value[] values = result.currentRow();
+             for (int i = 0, len = current.getColumnCount(); i < len; i++) {
+                 Value v = i < values.length ? values[i] : ValueNull.INSTANCE;
+                 current.setValue(i, v);
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..aa93c73 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -6,6 +6,11 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
+ 
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+@@ -13,6 +18,7 @@
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.result.ResultInterface;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+@@ -21,6 +27,7 @@
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
+ import org.h2.value.Value;
++import org.h2.value.ValueNull;
+ 
+ /**
+  * A regular query expression index.
+@@ -34,6 +41,43 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * Minimum number of lookups executed with the conditions pushed down into
++     * the query before the complete result of the query is materialized and
++     * hashed.
++     */
++    private static final int HASH_MIN_LOOKUPS = 3;
++
++    /**
++     * Maximum number of rows of a result that is hashed.
++     */
++    private static final int HASH_MAX_ROWS = 100_000;
++
++    /**
++     * The columns with equality conditions, if lookups of this index may be
++     * answered from a hash of the complete result; otherwise {@code null}.
++     */
++    private int[] hashColumns;
++
++    private boolean hashDisabled;
++
++    private int pushedLookups;
++
++    private int requiredLookups = HASH_MIN_LOOKUPS;
++
++    private int wastedBuilds;
++
++    private int hashUses;
++
++    /**
++     * The same query without the pushed down conditions.
++     */
++    private Query fullQuery;
++
++    private Map<Object, List<Value[]>> hash;
++
++    private long hashExecutionCount;
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -55,12 +99,47 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         Query q = session.prepareQueryExpression(querySQL, table.getQueryScope());
+         if (masks != null && q.allowGlobalConditions()) {
+             q = addConditions(table, querySQL, originalParameters, session, masks, q);
++            hashColumns = getHashColumns(table, masks);
+         }
+         q.preparePlan();
+         query = q;
+         evaluatedAt = table.getTopQuery() == null ? System.nanoTime() : 0L;
+     }
+ 
++    /**
++     * Returns the columns of equality conditions if all of them are on columns
++     * of integer types. Other conditions are checked by the cursor.
++     */
++    private static int[] getHashColumns(QueryExpressionTable table, int[] masks) {
++        int count = 0;
++        for (int mask : masks) {
++            if ((mask & IndexCondition.SPATIAL_INTERSECTS) != 0) {
++                return null;
++            }
++            if ((mask & IndexCondition.EQUALITY) != 0) {
++                count++;
++            }
++        }
++        if (count == 0) {
++            return null;
++        }
++        int[] result = new int[count];
++        count = 0;
++        for (int i = 0; i < masks.length; i++) {
++            if ((masks[i] & IndexCondition.EQUALITY) != 0) {
++                if (!isInteger(table.getColumn(i).getType().getValueType())) {
++                    return null;
++                }
++                result[count++] = i;
++            }
++        }
++        return result;
++    }
++
++    private static boolean isInteger(int valueType) {
++        return valueType >= Value.TINYINT && valueType <= Value.BIGINT;
++    }
++
+     private Query addConditions(QueryExpressionTable table, String querySQL, ArrayList<Parameter> originalParameters,
+             SessionLocal session, int[] masks, Query q) {
+         int firstIndexParam = table.getParameterOffset(originalParameters);
+@@ -170,6 +249,12 @@ public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow la
+     }
+ 
+     private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
++        if (hashColumns != null && !hashDisabled && first != null && intersection == null) {
++            Cursor cursor = findInHash(session, first, last);
++            if (cursor != null) {
++                return cursor;
++            }
++        }
+         ArrayList<Parameter> paramList = query.getParameters();
+         if (originalParameters != null) {
+             for (Parameter orig : originalParameters) {
+@@ -209,6 +294,154 @@ private Cursor find(SessionLocal session, SearchRow first, SearchRow last, Searc
+         return new QueryExpressionCursor(this, query.query(0), first, last);
+     }
+ 
++    /**
++     * Tries to answer a lookup from a hash of the complete result of the query.
++     * When the conditions are pushed down into the query it has to be executed
++     * for every distinct lookup value, and this is expensive if the underlying
++     * tables have no suitable index. If there are many lookups it is cheaper
++     * to execute the query once (its result is cached as long as nothing is
++     * modified) and to find the rows in memory.
++     */
++    private Cursor findInHash(SessionLocal session, SearchRow first, SearchRow last) {
++        Object key = getKey(first);
++        if (key == null) {
++            return null;
++        }
++        if (hash == null) {
++            if (pushedLookups < requiredLookups) {
++                pushedLookups++;
++                return null;
++            }
++            if (fullQuery == null) {
++                Query fq = session.prepareQueryExpression(querySQL, table.getQueryScope());
++                fq.preparePlan();
++                fq.setNeverLazy(true);
++                fullQuery = fq;
++                requiredLookups = (int) Math.min(Integer.MAX_VALUE,
++                        Math.max(HASH_MIN_LOOKUPS, Math.ceil(fq.getCost() / Math.max(query.getCost(), 1d))));
++                if (pushedLookups < requiredLookups) {
++                    pushedLookups++;
++                    return null;
++                }
++            }
++        }
++        ArrayList<Parameter> paramList = fullQuery.getParameters();
++        if (originalParameters != null && paramList != null) {
++            for (Parameter orig : originalParameters) {
++                if (orig != null) {
++                    setParameter(paramList, orig.getIndex(), orig.getValue(session));
++                }
++            }
++        }
++        ResultInterface result = fullQuery.query(0);
++        long executionCount = fullQuery.getExecutionCount();
++        if (hash == null || executionCount != hashExecutionCount) {
++            // The result is not available from the cache
++            if (hash != null && hashUses < HASH_MIN_LOOKUPS && ++wastedBuilds >= 2) {
++                disableHash();
++                result.close();
++                return null;
++            }
++            Map<Object, List<Value[]>> map = buildHash(result);
++            if (map == null) {
++                disableHash();
++                return null;
++            }
++            hash = map;
++            hashExecutionCount = executionCount;
++            hashUses = 0;
++        } else {
++            result.close();
++        }
++        hashUses++;
++        List<Value[]> rows = hash.get(key);
++        if (rows == null) {
++            rows = Collections.emptyList();
++        }
++        return new QueryExpressionCursor(this, rows.iterator(), first, last);
++    }
++
++    private void disableHash() {
++        hashDisabled = true;
++        hash = null;
++        fullQuery = null;
++    }
++
++    private Map<Object, List<Value[]>> buildHash(ResultInterface result) {
++        try {
++            if (result.getRowCount() > HASH_MAX_ROWS) {
++                return null;
++            }
++            int[] columns = hashColumns;
++            Map<Object, List<Value[]>> map = new HashMap<>();
++            while (result.next()) {
++                Value[] row = result.currentRow();
++                Object key = getKey(row, columns);
++                if (key == null) {
++                    if (isNullKey(row, columns)) {
++                        // never equal to a non-null lookup value
++                        continue;
++                    }
++                    return null;
++                }
++                map.computeIfAbsent(key, k -> new ArrayList<>(2)).add(row);
++            }
++            return map;
++        } finally {
++            result.close();
++        }
++    }
++
++    private static boolean isNullKey(Value[] row, int[] columns) {
++        for (int c : columns) {
++            if (c < row.length && row[c] == ValueNull.INSTANCE) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private static Object getKey(Value[] row, int[] columns) {
++        if (columns.length == 1) {
++            int c = columns[0];
++            if (c >= row.length) {
++                return null;
++            }
++            Value v = row[c];
++            return isInteger(v.getValueType()) ? (Object) v.getLong() : null;
++        }
++        Long[] key = new Long[columns.length];
++        for (int i = 0; i < key.length; i++) {
++            int c = columns[i];
++            if (c >= row.length) {
++                return null;
++            }
++            Value v = row[c];
++            if (!isInteger(v.getValueType())) {
++                return null;
++            }
++            key[i] = v.getLong();
++        }
++        return Arrays.asList(key);
++    }
++
++    private Object getKey(SearchRow first) {
++        int[] columns = hashColumns;
++        if (columns.length == 1) {
++            Value v = first.getValue(columns[0]);
++            return v != null && isInteger(v.getValueType()) ? (Object) v.getLong() : null;
++        }
++        Long[] key = new Long[columns.length];
++        for (int i = 0; i < key.length; i++) {
++            Value v = first.getValue(columns[i]);
++            if (v == null || !isInteger(v.getValueType())) {
++                return null;
++            }
++            key[i] = v.getLong();
++        }
++        return Arrays.asList(key);
++    }
++
+     private static void setParameter(ArrayList<Parameter> paramList, int x, Value v) {
+         if (x >= paramList.size()) {
+             // the parameter may be optimized away as in

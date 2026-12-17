@@ -1,0 +1,1410 @@
+diff --git a/src/uu/ls/src/grid.rs b/src/uu/ls/src/grid.rs
+new file mode 100644
+index 0000000..a8668b2
+--- /dev/null
++++ b/src/uu/ls/src/grid.rs
+@@ -0,0 +1,65 @@
++use super::Output;
++use std::fmt::Write;
++use term_grid::Cell;
++
++const GAP: usize = 2;
++
++fn grid_dimensions(cells: &[Cell], width: usize, across: bool) -> (usize, Vec<usize>) {
++    let count = cells.len();
++    let narrowest = cells.iter().map(|cell| cell.width).min().unwrap_or(0);
++    let max_columns = ((width + GAP - 1) / (narrowest + GAP)).max(1);
++    let rows_for = |columns| (count + columns - 1) / columns;
++    let mut rows = rows_for(max_columns);
++    let mut widths = Vec::new();
++    while rows < count {
++        let columns = (count + rows - 1) / rows;
++        let mut next_rows = rows_for(columns - 1);
++        widths.clear();
++        if across {
++            widths.resize(columns, 0);
++            for (index, cell) in cells.iter().enumerate() {
++                let column = index % columns;
++                widths[column] = widths[column].max(cell.width);
++            }
++        } else {
++            for (column, chunk) in cells.chunks(rows).enumerate() {
++                let (last_widest, cell) = chunk
++                    .iter()
++                    .enumerate()
++                    .max_by_key(|(_, cell)| cell.width)
++                    .unwrap();
++                widths.push(cell.width);
++                if column > 0 {
++                    let rows_until_narrower = last_widest / column + 1;
++                    next_rows = next_rows.min(rows + rows_until_narrower);
++                }
++            }
++        }
++        if widths.iter().sum::<usize>() + GAP * (columns - 1) < width {
++            return (rows, widths);
++        }
++        rows = next_rows;
++    }
++    (count, vec![0])
++}
++
++pub(super) fn display(output: &mut Output, cells: &[Cell], width: usize, across: bool) {
++    let (rows, widths) = grid_dimensions(cells, width, across);
++    for row in 0..rows {
++        for (column, column_width) in widths.iter().enumerate() {
++            let index = if across {
++                row * widths.len() + column
++            } else {
++                column * rows + row
++            };
++            if let Some(cell) = cells.get(index) {
++                output.write_str(&cell.contents).unwrap();
++                if column + 1 < widths.len() {
++                    let padding = column_width - cell.width + GAP;
++                    write!(output, "{:width$}", "", width = padding).unwrap();
++                }
++            }
++        }
++        output.line("");
++    }
++}
+diff --git a/src/uu/ls/src/ls.rs b/src/uu/ls/src/ls.rs
+index 3feee0f..57ca3f2 100644
+--- a/src/uu/ls/src/ls.rs
++++ b/src/uu/ls/src/ls.rs
+@@ -13,28 +13,31 @@ extern crate uucore;
+ #[macro_use]
+ extern crate lazy_static;
+ 
++mod grid;
+ mod quoting_style;
+ mod version_cmp;
++mod walk;
+ 
+ use clap::{App, Arg};
+ use globset::{self, Glob, GlobSet, GlobSetBuilder};
+ use lscolors::LsColors;
+ use number_prefix::NumberPrefix;
+-use quoting_style::{escape_name, QuotingStyle};
++use quoting_style::QuotingStyle;
++use std::borrow::Cow;
+ #[cfg(unix)]
+ use std::collections::HashMap;
+-use std::fs::{self, DirEntry, FileType, Metadata};
++use std::fmt::{self, Write};
++use std::fs::{FileType, Metadata};
++use std::io;
+ #[cfg(any(unix, target_os = "redox"))]
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+-#[cfg(windows)]
+-use std::os::windows::fs::MetadataExt;
+ use std::path::{Path, PathBuf};
+ #[cfg(unix)]
+ use std::time::Duration;
+ use std::time::{SystemTime, UNIX_EPOCH};
+ use std::{cmp::Reverse, process::exit};
+ 
+-use term_grid::{Cell, Direction, Filling, Grid, GridOptions};
++use term_grid::Cell;
+ use time::{strftime, Timespec};
+ #[cfg(unix)]
+ use uucore::libc::{S_IXGRP, S_IXOTH, S_IXUSR};
+@@ -129,6 +132,7 @@ enum Format {
+     Commas,
+ }
+ 
++#[derive(PartialEq, Eq)]
+ enum Sort {
+     None,
+     Name,
+@@ -150,12 +154,14 @@ enum Files {
+     Normal,
+ }
+ 
++#[derive(PartialEq, Eq)]
+ enum Time {
+     Modification,
+     Access,
+     Change,
+ }
+ 
++#[derive(PartialEq, Eq)]
+ enum Dereference {
+     None,
+     DirArgs,
+@@ -201,6 +207,17 @@ struct LongFormat {
+ }
+ 
+ impl Config {
++    fn needs_metadata_for_all(&self) -> bool {
++        #[cfg(unix)]
++        if self.inode {
++            return true;
++        }
++        self.format == Format::Long
++            || self.color.is_some()
++            || self.sort == Sort::Size
++            || self.sort == Sort::Time
++    }
++
+     fn from(options: clap::ArgMatches) -> Config {
+         let (mut format, opt) = if let Some(format_) = options.value_of(options::FORMAT) {
+             (
+@@ -1013,34 +1030,78 @@ pub fn uumain(args: impl uucore::Args) -> i32 {
+     list(locs, Config::from(matches))
+ }
+ 
+-/// Represents a Path along with it's associated data
+-/// Any data that will be reused several times makes sense to be added to this structure
+-/// Caching data here helps eliminate redundant syscalls to fetch same information
+ struct PathData {
+-    // Result<MetaData> got from symlink_metadata() or metadata() based on config
+-    md: std::io::Result<Metadata>,
+-    // String formed from get_lossy_string() for the path
+-    lossy_string: String,
+-    // Name of the file - will be empty for . or ..
+-    file_name: String,
+-    // PathBuf that all above data corresponds to
+-    p_buf: PathBuf,
++    path: PathBuf,
++    info: io::Result<FileInfo>,
++}
++
++enum FileInfo {
++    Type(FileType),
++    Full(Box<Metadata>),
+ }
+ 
+-impl PathData {
+-    fn new(p_buf: PathBuf, config: &Config, command_line: bool) -> Self {
+-        let md = get_metadata(&p_buf, config, command_line);
+-        let lossy_string = p_buf.to_string_lossy().into_owned();
+-        let name = p_buf
+-            .file_name()
+-            .map_or(String::new(), |s| s.to_string_lossy().into_owned());
++impl FileInfo {
++    fn full(md: Metadata) -> Self {
++        Self::Full(Box::new(md))
++    }
++
++    fn file_type(&self) -> FileType {
++        match self {
++            Self::Type(kind) => *kind,
++            Self::Full(md) => md.file_type(),
++        }
++    }
++
++    fn metadata(&self) -> &Metadata {
++        match self {
++            Self::Full(md) => md,
++            Self::Type(_) => unreachable!("listing requires metadata"),
++        }
++    }
++}
++
++struct Output {
++    buffer: String,
++    limit: usize,
++}
++
++impl Output {
++    fn new() -> Self {
++        let limit = if atty::is(atty::Stream::Stdout) {
++            0
++        } else {
++            64 * 1024
++        };
+         Self {
+-            md,
+-            lossy_string,
+-            file_name: name,
+-            p_buf,
++            buffer: String::with_capacity(limit),
++            limit,
++        }
++    }
++
++    fn line(&mut self, name: &str) {
++        self.buffer.push_str(name);
++        self.buffer.push('\n');
++        if self.buffer.len() >= self.limit {
++            self.flush();
+         }
+     }
++
++    fn flush(&mut self) {
++        if !self.buffer.is_empty() {
++            print!("{}", self.buffer);
++            self.buffer.clear();
++        }
++    }
++}
++
++impl Write for Output {
++    fn write_str(&mut self, text: &str) -> fmt::Result {
++        self.buffer.push_str(text);
++        if self.buffer.len() >= self.limit {
++            self.flush();
++        }
++        Ok(())
++    }
+ }
+ 
+ fn list(locs: Vec<String>, config: Config) -> i32 {
+@@ -1051,19 +1112,25 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+     let mut has_failed = false;
+ 
+     for loc in locs {
+-        let p = PathBuf::from(&loc);
+-        if !p.exists() {
+-            show_error!("'{}': {}", &loc, "No such file or directory");
+-            // We found an error, the return code of ls should not be 0
+-            // And no need to continue the execution
+-            has_failed = true;
+-            continue;
++        let path = PathBuf::from(loc);
++        let target = match path.metadata() {
++            Ok(md) => md,
++            Err(_) => {
++                show_error!("'{}': No such file or directory", path.display());
++                has_failed = true;
++                continue;
++            }
++        };
++        let info = match config.dereference {
++            Dereference::All | Dereference::Args => Ok(target),
++            Dereference::DirArgs if target.is_dir() => Ok(target),
++            _ => path.symlink_metadata(),
+         }
++        .map(FileInfo::full);
++        let path_data = PathData { path, info };
+ 
+-        let path_data = PathData::new(p, &config, true);
+-
+-        let show_dir_contents = if let Ok(md) = path_data.md.as_ref() {
+-            !config.directory && md.is_dir()
++        let show_dir_contents = if let Ok(info) = &path_data.info {
++            !config.directory && info.file_type().is_dir()
+         } else {
+             has_failed = true;
+             false
+@@ -1075,16 +1142,14 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+             files.push(path_data);
+         }
+     }
+-    sort_entries(&mut files, &config);
+-    display_items(&files, None, &config);
+-
+-    sort_entries(&mut dirs, &config);
+-    for dir in dirs {
+-        if number_of_locs > 1 {
+-            println!("\n{}:", dir.lossy_string);
+-        }
+-        enter_directory(&dir, &config);
+-    }
++    let mut output = Output::new();
++    sort_entries(&mut files, &config, true);
++    display_items(&mut output, &files, None, &config);
++
++    sort_entries(&mut dirs, &config, true);
++    let result = walk::list_directories(&mut output, dirs, config, number_of_locs > 1);
++    output.flush();
++    safe_unwrap!(result);
+     if has_failed {
+         1
+     } else {
+@@ -1092,22 +1157,40 @@ fn list(locs: Vec<String>, config: Config) -> i32 {
+     }
+ }
+ 
+-fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
++fn sort_entries(entries: &mut [PathData], config: &Config, command_line: bool) {
++    if entries.len() < 2 {
++        return;
++    }
+     match config.sort {
+-        Sort::Time => entries.sort_by_key(|k| {
++        Sort::Time => entries.sort_by_cached_key(|entry| {
+             Reverse(
+-                k.md.as_ref()
++                entry.info.as_ref()
+                     .ok()
+-                    .and_then(|md| get_system_time(&md, config))
++                    .and_then(|info| get_system_time(info.metadata(), config))
+                     .unwrap_or(UNIX_EPOCH),
+             )
+         }),
+-        Sort::Size => {
+-            entries.sort_by_key(|k| Reverse(k.md.as_ref().map(|md| md.len()).unwrap_or(0)))
+-        }
++        Sort::Size => entries.sort_by_cached_key(|entry| {
++            Reverse(entry.info.as_ref().map_or(0, |info| info.metadata().len()))
++        }),
+         // The default sort in GNU ls is case insensitive
+-        Sort::Name => entries.sort_by_key(|k| k.file_name.to_lowercase()),
+-        Sort::Version => entries.sort_by(|k, j| version_cmp::version_cmp(&k.p_buf, &j.p_buf)),
++        Sort::Name => {
++            if !command_line && entries.iter().all(|entry| is_lowercase_ascii(&entry.path)) {
++                entries.sort_by(|left, right| left.path.as_os_str().cmp(right.path.as_os_str()));
++            } else {
++                entries.sort_by_cached_key(|entry| {
++                    let name = if command_line {
++                        entry.path.file_name().unwrap_or_default()
++                    } else {
++                        entry.path.as_os_str()
++                    };
++                    name.to_string_lossy().to_lowercase()
++                });
++            }
++        }
++        Sort::Version => {
++            entries.sort_by(|left, right| version_cmp::version_cmp(&left.path, &right.path))
++        }
+         Sort::None => {}
+     }
+ 
+@@ -1116,238 +1199,145 @@ fn sort_entries(entries: &mut Vec<PathData>, config: &Config) {
+     }
+ }
+ 
+-#[cfg(windows)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
+-    let metadata = fs::metadata(file_path.path()).unwrap();
+-    let attr = metadata.file_attributes();
+-    ((attr & 0x2) > 0) || file_path.file_name().to_string_lossy().starts_with('.')
+-}
+-
+-#[cfg(unix)]
+-fn is_hidden(file_path: &DirEntry) -> bool {
+-    file_path.file_name().to_string_lossy().starts_with('.')
+-}
+-
+-fn should_display(entry: &DirEntry, config: &Config) -> bool {
+-    let ffi_name = entry.file_name();
+-
+-    if config.files == Files::Normal && is_hidden(entry) {
+-        return false;
+-    }
+-
+-    if config.ignore_patterns.is_match(&ffi_name) {
+-        return false;
+-    }
+-    true
+-}
+-
+-fn enter_directory(dir: &PathData, config: &Config) {
+-    let mut entries: Vec<_> = if config.files == Files::All {
+-        vec![
+-            PathData::new(dir.p_buf.join("."), config, false),
+-            PathData::new(dir.p_buf.join(".."), config, false),
+-        ]
+-    } else {
+-        vec![]
+-    };
+-
+-    let mut temp: Vec<_> = safe_unwrap!(fs::read_dir(&dir.p_buf))
+-        .map(|res| safe_unwrap!(res))
+-        .filter(|e| should_display(e, config))
+-        .map(|e| PathData::new(DirEntry::path(&e), config, false))
+-        .collect();
+-
+-    sort_entries(&mut temp, config);
+-
+-    entries.append(&mut temp);
+-
+-    display_items(&entries, Some(&dir.p_buf), config);
+-
+-    if config.recursive {
+-        for e in entries
+-            .iter()
+-            .skip(if config.files == Files::All { 2 } else { 0 })
+-            .filter(|p| p.md.as_ref().map(|md| md.is_dir()).unwrap_or(false))
+-        {
+-            println!("\n{}:", e.lossy_string);
+-            enter_directory(&e, config);
+-        }
+-    }
+-}
+-
+-fn get_metadata(entry: &Path, config: &Config, command_line: bool) -> std::io::Result<Metadata> {
+-    let dereference = match &config.dereference {
+-        Dereference::All => true,
+-        Dereference::Args => command_line,
+-        Dereference::DirArgs => {
+-            if command_line {
+-                if let Ok(md) = entry.metadata() {
+-                    md.is_dir()
+-                } else {
+-                    false
+-                }
+-            } else {
+-                false
+-            }
+-        }
+-        Dereference::None => false,
+-    };
+-    if dereference {
+-        entry.metadata().or_else(|_| entry.symlink_metadata())
+-    } else {
+-        entry.symlink_metadata()
+-    }
++fn is_lowercase_ascii(path: &Path) -> bool {
++    path.to_str().map_or(false, |name| {
++        name.bytes()
++            .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
++    })
+ }
+ 
+-fn display_dir_entry_size(entry: &PathData, config: &Config) -> (usize, usize) {
+-    if let Ok(md) = entry.md.as_ref() {
+-        (
+-            display_symlink_count(&md).len(),
+-            display_file_size(&md, config).len(),
+-        )
+-    } else {
+-        (0, 0)
++fn decimal_width(mut value: u64) -> usize {
++    let mut width = 1;
++    while value >= 10 {
++        width += 1;
++        value /= 10;
+     }
++    width
+ }
+ 
+-fn pad_left(string: String, count: usize) -> String {
+-    format!("{:>width$}", string, width = count)
+-}
+-
+-fn display_items(items: &[PathData], strip: Option<&Path>, config: &Config) {
++fn display_items(output: &mut Output, items: &[PathData], parent: Option<&Path>, config: &Config) {
+     if config.format == Format::Long {
+         let (mut max_links, mut max_size) = (1, 1);
+-        for item in items {
+-            let (links, size) = display_dir_entry_size(item, config);
+-            max_links = links.max(max_links);
+-            max_size = size.max(max_size);
++        for info in items.iter().filter_map(|item| item.info.as_ref().ok()) {
++            let md = info.metadata();
++            max_links = max_links.max(decimal_width(symlink_count(md)));
++            max_size = max_size.max(match config.size_format {
++                SizeFormat::Bytes => decimal_width(md.len()),
++                _ => display_file_size(md, config).len(),
++            });
+         }
++        let mut date = FormattedDate::default();
+         for item in items {
+-            display_item_long(item, strip, max_links, max_size, config);
++            display_item_long(output, item, parent, max_links, max_size, &mut date, config);
+         }
+-    } else {
+-        let names = items.iter().filter_map(|i| {
+-            let md = i.md.as_ref();
+-            match md {
+-                Err(e) => {
+-                    let filename = get_file_name(&i.p_buf, strip);
+-                    show_error!("'{}': {}", filename, e);
+-                    None
+-                }
+-                Ok(md) => Some(display_file_name(&i.p_buf, strip, &md, config)),
+-            }
+-        });
+-
+-        match (&config.format, config.width) {
+-            (Format::Columns, Some(width)) => display_grid(names, width, Direction::TopToBottom),
+-            (Format::Across, Some(width)) => display_grid(names, width, Direction::LeftToRight),
+-            (Format::Commas, width_opt) => {
+-                let term_width = width_opt.unwrap_or(1);
+-                let mut current_col = 0;
+-                let mut names = names;
+-                if let Some(name) = names.next() {
+-                    print!("{}", name.contents);
+-                    current_col = name.width as u16 + 2;
+-                }
+-                for name in names {
+-                    let name_width = name.width as u16;
+-                    if current_col + name_width + 1 > term_width {
+-                        current_col = name_width + 2;
+-                        print!(",\n{}", name.contents);
+-                    } else {
+-                        current_col += name_width + 2;
+-                        print!(", {}", name.contents);
+-                    }
+-                }
+-                // Current col is never zero again if names have been printed.
+-                // So we print a newline.
+-                if current_col > 0 {
+-                    println!();
+-                }
++        return;
++    }
++
++    let mut grid = match (&config.format, config.width) {
++        (Format::Columns, Some(_)) | (Format::Across, Some(_)) => {
++            Some(Vec::with_capacity(items.len()))
++        }
++        _ => None,
++    };
++    let width = config.width.unwrap_or(1);
++    let mut column = None;
++    for item in items {
++        let name = match &item.info {
++            Ok(info) => display_file_name(&item.path, parent, info, config),
++            Err(err) => {
++                output.flush();
++                show_error!("'{}': {}", item.path.to_string_lossy(), err);
++                continue;
+             }
+-            _ => {
+-                for name in names {
+-                    println!("{}", name.contents);
++        };
++        if let Some(grid) = &mut grid {
++            grid.push(Cell::from(name.into_owned()));
++        } else if config.format == Format::Commas {
++            let cell = Cell::from(name.into_owned());
++            let name_width = cell.width as u16;
++            let mut start = 0;
++            if let Some(current) = column {
++                if current + name_width + 1 > width {
++                    output.write_str(",\n").unwrap();
++                } else {
++                    output.write_str(", ").unwrap();
++                    start = current;
+                 }
+             }
++            column = Some(start + name_width + 2);
++            output.write_str(&cell.contents).unwrap();
++        } else {
++            output.line(&name);
+         }
+     }
+-}
+-
+-fn display_grid(names: impl Iterator<Item = Cell>, width: u16, direction: Direction) {
+-    let mut grid = Grid::new(GridOptions {
+-        filling: Filling::Spaces(2),
+-        direction,
+-    });
+-
+-    for name in names {
+-        grid.add(name);
+-    }
+-
+-    match grid.fit_into_width(width as usize) {
+-        Some(output) => print!("{}", output),
+-        // Width is too small for the grid, so we fit it in one column
+-        None => print!("{}", grid.fit_into_columns(1)),
++    if let Some(grid) = grid {
++        grid::display(output, &grid, width as usize, config.format == Format::Across);
++    } else if column.unwrap_or(0) > 0 {
++        output.line("");
+     }
+ }
+ 
+ use uucore::fs::display_permissions;
+ 
+ fn display_item_long(
++    output: &mut Output,
+     item: &PathData,
+-    strip: Option<&Path>,
++    parent: Option<&Path>,
+     max_links: usize,
+     max_size: usize,
++    date: &mut FormattedDate,
+     config: &Config,
+ ) {
+-    let md = match &item.md {
+-        Err(e) => {
+-            let filename = get_file_name(&item.p_buf, strip);
+-            show_error!("{}: {}", filename, e);
++    let info = match &item.info {
++        Err(err) => {
++            output.flush();
++            show_error!("{}: {}", item.path.to_string_lossy(), err);
+             return;
+         }
+-        Ok(md) => md,
++        Ok(info) => info,
+     };
++    let md = info.metadata();
+ 
+     #[cfg(unix)]
+     {
+         if config.inode {
+-            print!("{} ", get_inode(&md));
++            write!(output, "{:8} ", md.ino()).unwrap();
+         }
+     }
+ 
+-    print!(
+-        "{}{} {}",
++    write!(
++        output,
++        "{}{} {:>width$}",
+         display_file_type(md.file_type()),
+-        display_permissions(&md),
+-        pad_left(display_symlink_count(&md), max_links),
+-    );
++        display_permissions(md),
++        symlink_count(md),
++        width = max_links,
++    )
++    .unwrap();
+ 
+     if config.long.owner {
+-        print!(" {}", display_uname(&md, config));
++        write!(output, " {}", display_uname(md, config)).unwrap();
+     }
+ 
+     if config.long.group {
+-        print!(" {}", display_group(&md, config));
++        write!(output, " {}", display_group(md, config)).unwrap();
+     }
+ 
+     // Author is only different from owner on GNU/Hurd, so we reuse
+     // the owner, since GNU/Hurd is not currently supported by Rust.
+     if config.long.author {
+-        print!(" {}", display_uname(&md, config));
++        write!(output, " {}", display_uname(md, config)).unwrap();
+     }
+ 
+-    println!(
+-        " {} {} {}",
+-        pad_left(display_file_size(&md, config), max_size),
+-        display_date(&md, config),
+-        display_file_name(&item.p_buf, strip, &md, config).contents,
+-    );
+-}
+-
+-#[cfg(unix)]
+-fn get_inode(metadata: &Metadata) -> String {
+-    format!("{:8}", metadata.ino())
++    writeln!(
++        output,
++        " {:>width$} {} {}",
++        display_file_size(md, config),
++        date.display(md, config),
++        display_file_name(&item.path, parent, info, config),
++        width = max_size,
++    )
++    .unwrap();
+ }
+ 
+ // Currently getpwuid is `linux` target only. If it's broken out into
+@@ -1440,19 +1430,26 @@ fn get_system_time(md: &Metadata, config: &Config) -> Option<SystemTime> {
+     }
+ }
+ 
+-fn get_time(md: &Metadata, config: &Config) -> Option<time::Tm> {
+-    let duration = get_system_time(md, config)?
+-        .duration_since(UNIX_EPOCH)
+-        .ok()?;
+-    let secs = duration.as_secs() as i64;
+-    let nsec = duration.subsec_nanos() as i32;
+-    Some(time::at(Timespec::new(secs, nsec)))
++#[derive(Default)]
++struct FormattedDate {
++    second: Option<i64>,
++    text: String,
+ }
+ 
+-fn display_date(metadata: &Metadata, config: &Config) -> String {
+-    match get_time(metadata, config) {
+-        Some(time) => strftime("%F %R", &time).unwrap(),
+-        None => "???".into(),
++impl FormattedDate {
++    fn display(&mut self, metadata: &Metadata, config: &Config) -> &str {
++        let second = match get_system_time(metadata, config)
++            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
++        {
++            Some(duration) => duration.as_secs() as i64,
++            None => return "???",
++        };
++        if self.second != Some(second) {
++            let time = time::at(Timespec::new(second, 0));
++            self.text = strftime("%F %R", &time).unwrap();
++            self.second = Some(second);
++        }
++        &self.text
+     }
+ }
+ 
+@@ -1490,25 +1487,14 @@ fn display_file_size(metadata: &Metadata, config: &Config) -> String {
+     }
+ }
+ 
+-fn display_file_type(file_type: FileType) -> String {
++fn display_file_type(file_type: FileType) -> char {
+     if file_type.is_dir() {
+-        "d".to_string()
++        'd'
+     } else if file_type.is_symlink() {
+-        "l".to_string()
++        'l'
+     } else {
+-        "-".to_string()
+-    }
+-}
+-
+-fn get_file_name(name: &Path, strip: Option<&Path>) -> String {
+-    let mut name = match strip {
+-        Some(prefix) => name.strip_prefix(prefix).unwrap_or(name),
+-        None => name,
+-    };
+-    if name.as_os_str().is_empty() {
+-        name = Path::new(".");
++        '-'
+     }
+-    name.to_string_lossy().into_owned()
+ }
+ 
+ #[cfg(unix)]
+@@ -1522,11 +1508,13 @@ fn file_is_executable(md: &Metadata) -> bool {
+ }
+ 
+ #[allow(clippy::clippy::collapsible_else_if)]
+-fn classify_file(md: &Metadata) -> Option<char> {
+-    let file_type = md.file_type();
++fn classify_file(info: &FileInfo, style: &IndicatorStyle) -> Option<char> {
++    let file_type = info.file_type();
+ 
+     if file_type.is_dir() {
+         Some('/')
++    } else if *style == IndicatorStyle::Slash {
++        None
+     } else if file_type.is_symlink() {
+         Some('@')
+     } else {
+@@ -1536,7 +1524,10 @@ fn classify_file(md: &Metadata) -> Option<char> {
+                 Some('=')
+             } else if file_type.is_fifo() {
+                 Some('|')
+-            } else if file_type.is_file() && file_is_executable(&md) {
++            } else if *style == IndicatorStyle::Classify
++                && file_type.is_file()
++                && file_is_executable(info.metadata())
++            {
+                 Some('*')
+             } else {
+                 None
+@@ -1547,78 +1538,58 @@ fn classify_file(md: &Metadata) -> Option<char> {
+     }
+ }
+ 
+-fn display_file_name(
+-    path: &Path,
+-    strip: Option<&Path>,
+-    metadata: &Metadata,
++fn display_file_name<'a>(
++    path: &'a Path,
++    parent: Option<&Path>,
++    info: &FileInfo,
+     config: &Config,
+-) -> Cell {
+-    let mut name = escape_name(get_file_name(path, strip), &config.quoting_style);
++) -> Cow<'a, str> {
++    let mut name = config.quoting_style.quote(path.to_string_lossy());
+ 
+     #[cfg(unix)]
+     {
+         if config.format != Format::Long && config.inode {
+-            name = get_inode(metadata) + " " + &name;
++            name = Cow::Owned(format!("{:8} {}", info.metadata().ino(), name));
+         }
+     }
+ 
++    let link = info.file_type().is_symlink();
++    let link_path = if link && (config.color.is_some() || config.format == Format::Long) {
++        parent.map(|dir| dir.join(path))
++    } else {
++        None
++    };
++    let path = link_path.as_deref().unwrap_or(path);
+     if let Some(ls_colors) = &config.color {
+-        name = color_name(&ls_colors, path, name, metadata);
++        if let Some(style) = ls_colors.style_for_path_with_metadata(path, Some(info.metadata())) {
++            name = Cow::Owned(style.to_ansi_term_style().paint(name.as_ref()).to_string());
++        }
+     }
+ 
+     if config.indicator_style != IndicatorStyle::None {
+-        let sym = classify_file(metadata);
+-
+-        let char_opt = match config.indicator_style {
+-            IndicatorStyle::Classify => sym,
+-            IndicatorStyle::FileType => {
+-                // Don't append an asterisk.
+-                match sym {
+-                    Some('*') => None,
+-                    _ => sym,
+-                }
+-            }
+-            IndicatorStyle::Slash => {
+-                // Append only a slash.
+-                match sym {
+-                    Some('/') => Some('/'),
+-                    _ => None,
+-                }
+-            }
+-            IndicatorStyle::None => None,
+-        };
+-
+-        if let Some(c) = char_opt {
+-            name.push(c);
++        if let Some(indicator) = classify_file(info, &config.indicator_style) {
++            name.to_mut().push(indicator);
+         }
+     }
+ 
+-    if config.format == Format::Long && metadata.file_type().is_symlink() {
++    if config.format == Format::Long && link {
+         if let Ok(target) = path.read_link() {
+-            // We don't bother updating width here because it's not used for long
+-            name.push_str(" -> ");
+-            name.push_str(&target.to_string_lossy());
++            name.to_mut().push_str(" -> ");
++            name.to_mut().push_str(&target.to_string_lossy());
+         }
+     }
+ 
+-    name.into()
+-}
+-
+-fn color_name(ls_colors: &LsColors, path: &Path, name: String, md: &Metadata) -> String {
+-    match ls_colors.style_for_path_with_metadata(path, Some(&md)) {
+-        Some(style) => style.to_ansi_term_style().paint(name).to_string(),
+-        None => name,
+-    }
++    name
+ }
+ 
+ #[cfg(not(unix))]
+-fn display_symlink_count(_metadata: &Metadata) -> String {
++fn symlink_count(_metadata: &Metadata) -> u64 {
+     // Currently not sure of how to get this on Windows, so I'm punting.
+     // Git Bash looks like it may do the same thing.
+-    String::from("1")
++    1
+ }
+ 
+ #[cfg(unix)]
+-fn display_symlink_count(metadata: &Metadata) -> String {
+-    metadata.nlink().to_string()
++fn symlink_count(metadata: &Metadata) -> u64 {
++    metadata.nlink()
+ }
+diff --git a/src/uu/ls/src/quoting_style.rs b/src/uu/ls/src/quoting_style.rs
+index 49456fc..2dd0246 100644
+--- a/src/uu/ls/src/quoting_style.rs
++++ b/src/uu/ls/src/quoting_style.rs
+@@ -1,6 +1,13 @@
++use std::borrow::Cow;
+ use std::char::from_digit;
+ 
+-const SPECIAL_SHELL_CHARS: &str = "~`#$&*()|[]{};\\'\"<>?! ";
++fn special_shell_char(ch: char) -> bool {
++    match ch {
++        '~' | '`' | '#' | '$' | '&' | '*' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | ';'
++        | '\\' | '\'' | '"' | '<' | '>' | '?' | '!' | ' ' => true,
++        _ => false,
++    }
++}
+ 
+ pub(super) enum QuotingStyle {
+     Shell {
+@@ -16,6 +23,31 @@ pub(super) enum QuotingStyle {
+     },
+ }
+ 
++impl QuotingStyle {
++    pub(super) fn quote<'a>(&self, name: Cow<'a, str>) -> Cow<'a, str> {
++        let unchanged = match self {
++            Self::Shell {
++                always_quote: false,
++                ..
++            } => name
++                .bytes()
++                .all(|byte| byte.is_ascii_graphic() && !special_shell_char(byte as char)),
++            Self::Literal { show_control } => *show_control || !name.chars().any(char::is_control),
++            Self::C {
++                quotes: Quotes::None,
++            } => name
++                .bytes()
++                .all(|byte| !byte.is_ascii_control() && byte != b'\\' && byte != b' '),
++            _ => false,
++        };
++        if unchanged {
++            name
++        } else {
++            Cow::Owned(escape_name(name.into_owned(), self))
++        }
++    }
++}
++
+ #[derive(Clone, Copy)]
+ pub(super) enum Quotes {
+     None,
+@@ -136,7 +168,7 @@ impl EscapedChar {
+                 Quotes::Single => Backslash('\''),
+                 _ => Char('\''),
+             },
+-            _ if SPECIAL_SHELL_CHARS.contains(c) => ForceQuote(c),
++            _ if special_shell_char(c) => ForceQuote(c),
+             _ => Char(c),
+         };
+         Self { state: init_state }
+diff --git a/src/uu/ls/src/version_cmp.rs b/src/uu/ls/src/version_cmp.rs
+index 4cd39f9..9166924 100644
+--- a/src/uu/ls/src/version_cmp.rs
++++ b/src/uu/ls/src/version_cmp.rs
+@@ -1,96 +1,52 @@
+ use std::cmp::Ordering;
+ use std::path::Path;
+ 
++fn number<'a>(input: &mut &'a [u8]) -> (usize, &'a [u8]) {
++    let digits = input
++        .iter()
++        .position(|byte| !byte.is_ascii_digit())
++        .unwrap_or(input.len());
++    let (number, rest) = input.split_at(digits);
++    *input = rest;
++    let zeros = number
++        .iter()
++        .position(|&byte| byte != b'0')
++        .unwrap_or(digits);
++    (zeros, &number[zeros..])
++}
++
+ /// Compare paths in a way that matches the GNU version sort, meaning that
+ /// numbers get sorted in a natural way.
+-pub(crate) fn version_cmp(a: &Path, b: &Path) -> Ordering {
+-    let a_string = a.to_string_lossy();
+-    let b_string = b.to_string_lossy();
+-    let mut a = a_string.chars().peekable();
+-    let mut b = b_string.chars().peekable();
++pub(crate) fn version_cmp(left_path: &Path, right_path: &Path) -> Ordering {
++    let left_name = left_path.to_string_lossy();
++    let right_name = right_path.to_string_lossy();
++    let mut left = left_name.as_bytes();
++    let mut right = right_name.as_bytes();
+ 
+     // The order determined from the number of leading zeroes.
+     // This is used if the filenames are equivalent up to leading zeroes.
+     let mut leading_zeroes = Ordering::Equal;
+ 
+-    loop {
+-        match (a.next(), b.next()) {
+-            // If the characters are both numerical. We collect the rest of the number
+-            // and parse them to u64's and compare them.
+-            (Some(a_char @ '0'..='9'), Some(b_char @ '0'..='9')) => {
+-                let mut a_leading_zeroes = 0;
+-                if a_char == '0' {
+-                    a_leading_zeroes = 1;
+-                    while let Some('0') = a.peek() {
+-                        a_leading_zeroes += 1;
+-                        a.next();
+-                    }
+-                }
+-
+-                let mut b_leading_zeroes = 0;
+-                if b_char == '0' {
+-                    b_leading_zeroes = 1;
+-                    while let Some('0') = b.peek() {
+-                        b_leading_zeroes += 1;
+-                        b.next();
+-                    }
+-                }
+-                // The first different number of leading zeros determines the order
+-                // so if it's already been determined by a previous number, we leave
+-                // it as that ordering.
+-                // It's b.cmp(&a), because the *largest* number of leading zeros
+-                // should go first
+-                if leading_zeroes == Ordering::Equal {
+-                    leading_zeroes = b_leading_zeroes.cmp(&a_leading_zeroes);
+-                }
+-
+-                let mut a_str = String::new();
+-                let mut b_str = String::new();
+-                if a_char != '0' {
+-                    a_str.push(a_char);
+-                }
+-                if b_char != '0' {
+-                    b_str.push(b_char);
+-                }
+-
+-                // Unwrapping here is fine because we only call next if peek returns
+-                // Some(_), so next should also return Some(_).
+-                while let Some('0'..='9') = a.peek() {
+-                    a_str.push(a.next().unwrap());
+-                }
+-
+-                while let Some('0'..='9') = b.peek() {
+-                    b_str.push(b.next().unwrap());
+-                }
+-
+-                // Since the leading zeroes are stripped, the length can be
+-                // used to compare the numbers.
+-                match a_str.len().cmp(&b_str.len()) {
+-                    Ordering::Equal => {}
+-                    x => return x,
+-                }
+-
+-                // At this point, leading zeroes are stripped and the lengths
+-                // are equal, meaning that the strings can be compared using
+-                // the standard compare function.
+-                match a_str.cmp(&b_str) {
+-                    Ordering::Equal => {}
+-                    x => return x,
+-                }
+-            }
+-            // If there are two characters we just compare the characters
+-            (Some(a_char), Some(b_char)) => match a_char.cmp(&b_char) {
+-                Ordering::Equal => {}
+-                x => return x,
+-            },
+-            // Otherise, we compare the options (because None < Some(_))
+-            (a_opt, b_opt) => match a_opt.cmp(&b_opt) {
+-                // If they are completely equal except for leading zeroes, we use the leading zeroes.
+-                Ordering::Equal => return leading_zeroes,
+-                x => return x,
+-            },
++    while !left.is_empty() && !right.is_empty() {
++        let order = if left[0].is_ascii_digit() && right[0].is_ascii_digit() {
++            let (left_zeros, left_digits) = number(&mut left);
++            let (right_zeros, right_digits) = number(&mut right);
++            leading_zeroes = leading_zeroes.then(right_zeros.cmp(&left_zeros));
++            left_digits
++                .len()
++                .cmp(&right_digits.len())
++                .then_with(|| left_digits.cmp(right_digits))
++        } else {
++            let order = left[0].cmp(&right[0]);
++            left = &left[1..];
++            right = &right[1..];
++            order
++        };
++        if order != Ordering::Equal {
++            return order;
+         }
+     }
++    left.len().cmp(&right.len()).then(leading_zeroes)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/uu/ls/src/walk.rs b/src/uu/ls/src/walk.rs
+new file mode 100644
+index 0000000..e5b0252
+--- /dev/null
++++ b/src/uu/ls/src/walk.rs
+@@ -0,0 +1,309 @@
++use super::{
++    display_items, sort_entries, Config, Dereference, FileInfo, Files, IndicatorStyle, Output,
++    PathData, Time,
++};
++use std::ffi::OsStr;
++use std::fmt::Write;
++use std::fs::{self, DirEntry, FileType};
++use std::io;
++#[cfg(windows)]
++use std::os::windows::fs::MetadataExt;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{mpsc, Arc};
++
++const MAX_BATCH_DIRS: usize = 32;
++const MAX_BATCH_ENTRIES: usize = 1024;
++const MAX_PENDING_BATCHES: usize = 4;
++
++fn should_display(_entry: &DirEntry, name: &OsStr, config: &Config) -> bool {
++    if config.files == Files::Normal {
++        #[cfg(windows)]
++        if fs::metadata(_entry.path()).unwrap().file_attributes() & 0x2 != 0 {
++            return false;
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::ffi::OsStrExt;
++            if name.as_bytes().starts_with(b".") {
++                return false;
++            }
++        }
++        #[cfg(not(unix))]
++        if name.to_string_lossy().starts_with('.') {
++            return false;
++        }
++    }
++    config.ignore_patterns.is_empty() || !config.ignore_patterns.is_match(name)
++}
++
++#[cfg(unix)]
++fn path_too_long(dir: &Path, name: &OsStr) -> bool {
++    dir.as_os_str().len() + 1 + name.len() >= uucore::libc::PATH_MAX as usize
++}
++
++#[cfg(not(unix))]
++fn path_too_long(_dir: &Path, _name: &OsStr) -> bool {
++    false
++}
++
++fn path_info(path: &Path, config: &Config) -> io::Result<FileInfo> {
++    if config.dereference == Dereference::All {
++        if let Ok(md) = path.metadata() {
++            return Ok(FileInfo::full(md));
++        }
++    }
++    path.symlink_metadata().map(FileInfo::full)
++}
++
++fn entry_info(
++    entry: &DirEntry,
++    dir: &Path,
++    name: &OsStr,
++    types_only: bool,
++    config: &Config,
++) -> io::Result<FileInfo> {
++    if path_too_long(dir, name) {
++        return path_info(&dir.join(name), config);
++    }
++    let follow = config.dereference == Dereference::All;
++    if types_only || follow {
++        let kind = entry.file_type();
++        if follow && kind.as_ref().map_or(true, FileType::is_symlink) {
++            return path_info(&dir.join(name), config);
++        }
++        if let Ok(kind) = kind {
++            let needs_mode = cfg!(unix)
++                && config.indicator_style == IndicatorStyle::Classify
++                && kind.is_file();
++            if types_only && !needs_mode {
++                return Ok(FileInfo::Type(kind));
++            }
++        }
++    }
++    entry.metadata().map(FileInfo::full)
++}
++
++struct Directory {
++    path: PathBuf,
++    kind: FileType,
++}
++
++type Listing = io::Result<Vec<PathData>>;
++type ReadRequest = (Vec<Directory>, Arc<AtomicBool>, mpsc::Sender<Batch>);
++
++#[derive(Default)]
++struct ReadAhead {
++    sender: Option<io::Result<mpsc::SyncSender<ReadRequest>>>,
++    pending: Vec<Pending>,
++}
++
++struct Pending {
++    depth: usize,
++    finished: Arc<AtomicBool>,
++    result: mpsc::Receiver<Batch>,
++}
++
++struct Batch {
++    listings: Vec<(PathBuf, Listing)>,
++    remaining: Vec<Directory>,
++}
++
++fn subdirectories<'a>(
++    dir: &'a Directory,
++    entries: &'a [PathData],
++    config: &Config,
++) -> impl Iterator<Item = Directory> + 'a {
++    let first = if config.files == Files::All { 2 } else { 0 };
++    entries[first..].iter().rev().filter_map(move |entry| {
++        let kind = entry.info.as_ref().ok()?.file_type();
++        if !kind.is_dir() {
++            return None;
++        }
++        Some(Directory {
++            path: dir.path.join(&entry.path),
++            kind,
++        })
++    })
++}
++
++fn read_batch(mut remaining: Vec<Directory>, config: &Config, finished: &AtomicBool) -> Batch {
++    let mut listings = Vec::new();
++    let mut count = 0;
++    while let Some(dir) = remaining.pop() {
++        let result = read_directory(&dir, config);
++        match &result {
++            Ok(entries) => {
++                count += entries.len();
++                remaining.extend(subdirectories(&dir, entries, config));
++            }
++            Err(_) => remaining.clear(),
++        }
++        listings.push((dir.path, result));
++        if listings.len() >= MAX_BATCH_DIRS
++            || count >= MAX_BATCH_ENTRIES
++            || finished.load(Ordering::Relaxed)
++        {
++            break;
++        }
++    }
++    Batch {
++        listings,
++        remaining,
++    }
++}
++
++impl ReadAhead {
++    fn start(config: Arc<Config>) -> io::Result<mpsc::SyncSender<ReadRequest>> {
++        let (sender, requests) = mpsc::sync_channel::<ReadRequest>(1);
++        std::thread::Builder::new()
++            .spawn(move || {
++                for (dirs, finished, result) in requests {
++                    let batch = read_batch(dirs, &config, &finished);
++                    finished.store(true, Ordering::Relaxed);
++                    let _ = result.send(batch);
++                }
++            })?;
++        Ok(sender)
++    }
++
++    fn schedule(&mut self, stack: &mut Vec<Directory>, config: &Arc<Config>) {
++        let available = stack.len() - self.pending.last().map_or(0, |job| job.depth);
++        if available < 2 || self.pending.len() >= MAX_PENDING_BATCHES || config.time == Time::Access
++        {
++            return;
++        }
++        if let Some(job) = self.pending.last() {
++            if !job.finished.load(Ordering::Relaxed) {
++                return;
++            }
++        }
++        let sender = self
++            .sender
++            .get_or_insert_with(|| Self::start(Arc::clone(config)));
++        if let Ok(sender) = sender {
++            let share = available.min(MAX_BATCH_DIRS) / 2;
++            let depth = stack.len() - 2 * share;
++            let work = stack.drain(depth..depth + share).collect();
++            let (send, result) = mpsc::channel();
++            let finished = Arc::new(AtomicBool::new(false));
++            sender.send((work, Arc::clone(&finished), send)).unwrap();
++            self.pending.push(Pending {
++                depth,
++                finished,
++                result,
++            });
++        }
++    }
++
++    fn take_at_depth(&mut self, depth: usize) -> Option<Batch> {
++        if self.pending.last()?.depth != depth {
++            return None;
++        }
++        let job = self.pending.pop().unwrap();
++        job.finished.store(true, Ordering::Relaxed);
++        Some(job.result.recv().unwrap())
++    }
++}
++
++fn open_directory(dir: &Path, config: &Config) -> io::Result<(fs::ReadDir, bool)> {
++    if !config.needs_metadata_for_all() {
++        #[cfg(unix)]
++        if let Ok(reader) = fs::read_dir(dir.join(".")) {
++            return Ok((reader, true));
++        }
++        #[cfg(not(unix))]
++        return Ok((fs::read_dir(dir)?, true));
++    }
++    Ok((fs::read_dir(dir)?, false))
++}
++
++fn read_directory(directory: &Directory, config: &Config) -> Listing {
++    let dir = &directory.path;
++    let (reader, types_only) = open_directory(dir, config)?;
++    let mut entries = Vec::new();
++    if config.files == Files::All {
++        for name in &[".", ".."] {
++            let info = if types_only && !path_too_long(dir, OsStr::new(name)) {
++                Ok(FileInfo::Type(directory.kind))
++            } else {
++                path_info(&dir.join(name), config)
++            };
++            entries.push(PathData {
++                path: PathBuf::from(name),
++                info,
++            });
++        }
++    }
++    let first = entries.len();
++    for result in reader {
++        let entry = result?;
++        let name = entry.file_name();
++        if !should_display(&entry, &name, config) {
++            continue;
++        }
++        let info = entry_info(&entry, dir, &name, types_only, config);
++        entries.push(PathData {
++            path: name.into(),
++            info,
++        });
++    }
++
++    sort_entries(&mut entries[first..], config, false);
++    Ok(entries)
++}
++
++fn enter_directory(
++    output: &mut Output,
++    root: Directory,
++    config: &Arc<Config>,
++    reader: &mut ReadAhead,
++) -> io::Result<()> {
++    let entries = read_directory(&root, config)?;
++    display_items(output, &entries, Some(&root.path), config);
++    if !config.recursive {
++        return Ok(());
++    }
++    let mut stack: Vec<_> = subdirectories(&root, &entries, config).collect();
++    drop(entries);
++    loop {
++        if let Some(batch) = reader.take_at_depth(stack.len()) {
++            for (path, entries) in batch.listings {
++                writeln!(output, "\n{}:", path.to_string_lossy()).unwrap();
++                display_items(output, &entries?, Some(&path), config);
++            }
++            stack.extend(batch.remaining);
++            continue;
++        }
++        reader.schedule(&mut stack, config);
++        if let Some(dir) = stack.pop() {
++            writeln!(output, "\n{}:", dir.path.to_string_lossy()).unwrap();
++            let entries = read_directory(&dir, config)?;
++            display_items(output, &entries, Some(&dir.path), config);
++            stack.extend(subdirectories(&dir, &entries, config));
++        } else {
++            return Ok(());
++        }
++    }
++}
++
++pub(super) fn list_directories(
++    output: &mut Output,
++    dirs: Vec<PathData>,
++    config: Config,
++    print_headers: bool,
++) -> io::Result<()> {
++    let config = Arc::new(config);
++    let mut reader = ReadAhead::default();
++    for dir in dirs {
++        if print_headers {
++            writeln!(output, "\n{}:", dir.path.to_string_lossy()).unwrap();
++        }
++        let root = Directory {
++            path: dir.path,
++            kind: dir.info.unwrap().file_type(),
++        };
++        enter_directory(output, root, &config, &mut reader)?;
++    }
++    Ok(())
++}

@@ -1,0 +1,635 @@
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index 5c2bda4..ea0b64e 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -25,6 +25,8 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <stdio.h>
++int dbg_on;
+ #include "deflate_compress.h"
+ #include "deflate_constants.h"
+ 
+@@ -157,6 +159,13 @@
+  */
+ #define MATCH_CACHE_LENGTH	(SOFT_MAX_BLOCK_LENGTH * 5)
+ 
++/*
++ * The number of 32-bit costs that the vectorized implementations of the
++ * minimum-cost path search process at a time.  The cost arrays are padded so
++ * that whole vectors can be loaded from them without reading out of bounds.
++ */
++#define OPTIMUM_COST_VECTOR_LEN	8
++
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 
+ /******************************************************************************/
+@@ -387,51 +396,48 @@ struct deflate_costs {
+ 	/* The cost to output each possible literal */
+ 	u32 literal[DEFLATE_NUM_LITERALS];
+ 
+-	/* The cost to output each possible match length */
+-	u32 length[DEFLATE_MAX_MATCH_LEN + 1];
++	/*
++	 * The cost to output each possible match length.  The array is padded
++	 * so that the vectorized minimum-cost path search can load whole
++	 * vectors of length costs that extend past DEFLATE_MAX_MATCH_LEN.
++	 */
++	u32 length[DEFLATE_MAX_MATCH_LEN + 1 + OPTIMUM_COST_VECTOR_LEN];
+ 
+ 	/* The cost to output a match offset of each possible offset slot */
+ 	u32 offset_slot[DEFLATE_NUM_OFFSET_SYMS];
+ };
+ 
+ /*
+- * This structure represents a byte position in the input data and a node in the
+- * graph of possible match/literal choices for the current block.
++ * Each byte position in the input data is a node in the graph of possible
++ * match/literal choices for the current block.
+  *
+- * Logically, each incoming edge to this node is labeled with a literal or a
+- * match that can be taken to reach this position from an earlier position; and
+- * each outgoing edge from this node is labeled with a literal or a match that
+- * can be taken to advance from this position to a later position.
++ * Logically, each incoming edge to a node is labeled with a literal or a match
++ * that can be taken to reach this position from an earlier position; and each
++ * outgoing edge from this node is labeled with a literal or a match that can be
++ * taken to advance from this position to a later position.
+  *
+  * But these "edges" are actually stored elsewhere (in 'match_cache').  Here we
+- * associate with each node just two pieces of information:
++ * associate with each node just two pieces of information, which are stored in
++ * two separate arrays so that the costs can be loaded as vectors:
+  *
+- *	'cost_to_end' is the minimum cost to reach the end of the block from
+- *	this position.
++ *	'optimum_costs[i]' is the minimum cost to reach the end of the block
++ *	from position i.
+  *
+- *	'item' represents the literal or match that must be chosen from here to
+- *	reach the end of the block with the minimum cost.  Equivalently, this
+- *	can be interpreted as the label of the outgoing edge on the minimum-cost
+- *	path to the "end of block" node from this node.
++ *	'optimum_items[i]' represents the literal or match that must be chosen
++ *	at position i to reach the end of the block with the minimum cost.
++ *	Equivalently, this can be interpreted as the label of the outgoing edge
++ *	on the minimum-cost path to the "end of block" node from this node.
++ *
++ * Notes on the match/literal representation used here:
++ *
++ *	The low bits of an item are the length: 1 if this is a literal, or the
++ *	match length if this is a match.
++ *
++ *	The high bits of an item are the actual literal byte if this is a
++ *	literal, or the match offset if this is a match.
+  */
+-struct deflate_optimum_node {
+-
+-	u32 cost_to_end;
+-
+-	/*
+-	 * Notes on the match/literal representation used here:
+-	 *
+-	 *	The low bits of 'item' are the length: 1 if this is a literal,
+-	 *	or the match length if this is a match.
+-	 *
+-	 *	The high bits of 'item' are the actual literal byte if this is a
+-	 *	literal, or the match offset if this is a match.
+-	 */
+ #define OPTIMUM_OFFSET_SHIFT 9
+ #define OPTIMUM_LEN_MASK (((u32)1 << OPTIMUM_OFFSET_SHIFT) - 1)
+-	u32 item;
+-
+-};
+ 
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 
+@@ -576,15 +582,18 @@ struct libdeflate_compressor {
+ 						    DEFLATE_MAX_MATCH_LEN - 1];
+ 
+ 			/*
+-			 * Array of nodes, one per position, for running the
+-			 * minimum-cost path algorithm.
++			 * Arrays of nodes, one per position, for running the
++			 * minimum-cost path algorithm.  See the comment above
++			 * 'struct deflate_costs' for the meaning of each array.
+ 			 *
+-			 * This array must be large enough to accommodate the
++			 * These arrays must be large enough to accommodate the
+ 			 * worst-case number of nodes, which is MAX_BLOCK_LENGTH
+-			 * plus 1 for the end-of-block node.
++			 * plus 1 for the end-of-block node, plus the padding
++			 * needed by the vectorized path search.
+ 			 */
+-			struct deflate_optimum_node optimum_nodes[
+-				MAX_BLOCK_LENGTH + 1];
++			u32 optimum_costs[MAX_BLOCK_LENGTH + 1 +
++					  OPTIMUM_COST_VECTOR_LEN];
++			u32 optimum_items[MAX_BLOCK_LENGTH + 1];
+ 
+ 			/* The current cost model being used */
+ 			struct deflate_costs costs;
+@@ -1703,7 +1712,7 @@ do {									\
+  * The uncompressed data of the block is @block_begin[0..@block_length-1].  The
+  * sequence of literals and matches that will be used to compress the block (if
+  * a compressed block is chosen) is given by @sequences if it's non-NULL, or
+- * else @c->p.n.optimum_nodes.  @c->freqs and @c->codes must be already set
++ * else @c->p.n.optimum_items.  @c->freqs and @c->codes must be already set
+  * according to the literals, matches, and end-of-block symbol.
+  */
+ static void
+@@ -1934,13 +1943,13 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ #if SUPPORT_NEAR_OPTIMAL_PARSING
+ 	if (sequences == NULL) {
+ 		/* Output the literals and matches from the minimum-cost path */
+-		struct deflate_optimum_node *cur_node =
+-			&c->p.n.optimum_nodes[0];
+-		struct deflate_optimum_node * const end_node =
+-			&c->p.n.optimum_nodes[block_length];
++		const u32 *item_ptr = &c->p.n.optimum_items[0];
++		const u32 * const end_item_ptr =
++			&c->p.n.optimum_items[block_length];
+ 		do {
+-			u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-			u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++			u32 item = *item_ptr;
++			u32 length = item & OPTIMUM_LEN_MASK;
++			u32 offset = item >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 			if (length == 1) {
+ 				/* Literal */
+@@ -1952,8 +1961,8 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ 				WRITE_MATCH(c, codes, length, offset,
+ 					    c->p.n.offset_slot_full[offset]);
+ 			}
+-			cur_node += length;
+-		} while (cur_node != end_node);
++			item_ptr += length;
++		} while (item_ptr != end_item_ptr);
+ 	} else
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 	{
+@@ -2864,13 +2873,14 @@ deflate_compress_lazy2(struct libdeflate_compressor * restrict c,
+ static void
+ deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
+ {
+-	struct deflate_optimum_node *cur_node = &c->p.n.optimum_nodes[0];
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
++	const u32 *item_ptr = &c->p.n.optimum_items[0];
++	const u32 * const end_item_ptr =
++		&c->p.n.optimum_items[block_length];
+ 
+ 	do {
+-		u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-		u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++		u32 item = *item_ptr;
++		u32 length = item & OPTIMUM_LEN_MASK;
++		u32 offset = item >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 		if (length == 1) {
+ 			/* Literal */
+@@ -2881,8 +2891,8 @@ deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
+ 					deflate_length_slot[length]]++;
+ 			c->freqs.offset[c->p.n.offset_slot_full[offset]]++;
+ 		}
+-		cur_node += length;
+-	} while (cur_node != end_node);
++		item_ptr += length;
++	} while (item_ptr != end_item_ptr);
+ 
+ 	/* Tally the end-of-block symbol. */
+ 	c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
+@@ -2966,6 +2976,9 @@ deflate_set_costs_from_codes(struct libdeflate_compressor *c,
+ 		bits += deflate_extra_length_bits[length_slot];
+ 		c->p.n.costs.length[i] = bits * BIT_COST;
+ 	}
++	for (i = DEFLATE_MAX_MATCH_LEN + 1;
++	     i < ARRAY_LEN(c->p.n.costs.length); i++)
++		c->p.n.costs.length[i] = 0;
+ 
+ 	/* Offset slots */
+ 	for (i = 0; i < ARRAY_LEN(deflate_offset_slot_base); i++) {
+@@ -3341,89 +3354,333 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
+  * Find the minimum-cost path through the graph of possible match/literal
+  * choices for this block.
+  *
+- * We find the minimum cost path from 'c->p.n.optimum_nodes[0]', which
++ * We find the minimum cost path from 'c->p.n.optimum_costs[0]', which
+  * represents the node at the beginning of the block, to
+- * 'c->p.n.optimum_nodes[block_length]', which represents the node at the end of
++ * 'c->p.n.optimum_costs[block_length]', which represents the node at the end of
+  * the block.  Edge costs are evaluated using the cost model 'c->p.n.costs'.
+  *
+  * The algorithm works backwards, starting at the end node and proceeding
+  * backwards one node at a time.  At each node, the minimum cost to reach the
+  * end node is computed and the match/literal choice that begins that path is
+  * saved.
++ *
++ * At each node, every length from DEFLATE_MIN_MATCH_LEN to the length of the
++ * longest match found at this position is considered.  For each length, only
++ * the smallest offset for which that length is available is considered.
++ * Although this is not guaranteed to be optimal due to the possibility of a
++ * larger offset costing less than a smaller offset to code, this is a very
++ * useful heuristic.
++ *
++ * The choice between the candidates is made by comparing their costs, and
++ * since that comparison is inherently unpredictable, the implementations below
++ * take care to make it branchless.
++ */
++
++/*
++ * The generic implementation.  This is used on CPUs that lack the vector
++ * instructions used by the optimized implementations.
+  */
+ static void
+-deflate_find_min_cost_path(struct libdeflate_compressor *c,
+-			   const u32 block_length,
+-			   const struct lz_match *cache_ptr)
++deflate_find_min_cost_path_generic(struct libdeflate_compressor *c,
++				   const u32 block_length,
++				   const struct lz_match *cache_ptr)
+ {
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
+-	struct deflate_optimum_node *cur_node = end_node;
+-
+-	cur_node->cost_to_end = 0;
++	u32 * const cost = c->p.n.optimum_costs;
++	u32 * const item = c->p.n.optimum_items;
++	const u32 * const literal_cost = c->p.n.costs.literal;
++	const u32 * const length_cost = c->p.n.costs.length;
++	const u32 * const offset_cost = c->p.n.costs.offset_slot;
++	const u8 * const offset_slot_full = c->p.n.offset_slot_full;
++	u32 i = block_length;
++
++	cost[i] = 0;
+ 	do {
+-		unsigned num_matches;
++		u32 num_matches;
+ 		u32 literal;
+-		u32 best_cost_to_end;
++		u32 best_cost;
++		u32 best_item;
+ 
+-		cur_node--;
++		i--;
+ 		cache_ptr--;
+ 
+ 		num_matches = cache_ptr->length;
+ 		literal = cache_ptr->offset;
+ 
+ 		/* It's always possible to choose a literal. */
+-		best_cost_to_end = c->p.n.costs.literal[literal] +
+-				   (cur_node + 1)->cost_to_end;
+-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++		best_cost = literal_cost[literal] + cost[i + 1];
++		best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
+ 
+ 		/* Also consider matches if there are any. */
+ 		if (num_matches) {
+-			const struct lz_match *match;
+-			u32 len;
+-			u32 offset;
+-			u32 offset_slot;
+-			u32 offset_cost;
+-			u32 cost_to_end;
++			const struct lz_match *match = cache_ptr - num_matches;
++			u32 len = DEFLATE_MIN_MATCH_LEN;
+ 
+-			/*
+-			 * Consider each length from the minimum
+-			 * (DEFLATE_MIN_MATCH_LEN) to the length of the longest
+-			 * match found at this position.  For each length, we
+-			 * consider only the smallest offset for which that
+-			 * length is available.  Although this is not guaranteed
+-			 * to be optimal due to the possibility of a larger
+-			 * offset costing less than a smaller offset to code,
+-			 * this is a very useful heuristic.
+-			 */
+-			match = cache_ptr - num_matches;
+-			len = DEFLATE_MIN_MATCH_LEN;
+ 			do {
+-				offset = match->offset;
+-				offset_slot = c->p.n.offset_slot_full[offset];
+-				offset_cost =
+-					c->p.n.costs.offset_slot[offset_slot];
++				const u32 offset = match->offset;
++				const u32 match_offset_cost =
++					offset_cost[offset_slot_full[offset]];
++				const u32 max_len = match->length;
++
+ 				do {
+-					cost_to_end = offset_cost +
+-						c->p.n.costs.length[len] +
+-						(cur_node + len)->cost_to_end;
+-					if (cost_to_end < best_cost_to_end) {
+-						best_cost_to_end = cost_to_end;
+-						cur_node->item = len |
+-							(offset <<
+-							 OPTIMUM_OFFSET_SHIFT);
+-					}
+-				} while (++len <= match->length);
++					const u32 cost_to_end =
++						match_offset_cost +
++						length_cost[len] +
++						cost[i + len];
++					const bool better =
++						cost_to_end < best_cost;
++
++					best_cost = better ? cost_to_end :
++							     best_cost;
++					best_item = better ?
++						len | (offset <<
++						       OPTIMUM_OFFSET_SHIFT) :
++						best_item;
++				} while (++len <= max_len);
+ 			} while (++match != cache_ptr);
+ 			cache_ptr -= num_matches;
+ 		}
+-		cur_node->cost_to_end = best_cost_to_end;
+-	} while (cur_node != &c->p.n.optimum_nodes[0]);
++		cost[i] = best_cost;
++		item[i] = best_item;
++	} while (i);
++
++	{ extern int dbg_on; if (dbg_on) fprintf(stderr, "block_length=%u cost0=%u\n", block_length, cost[0]); }
++	deflate_reset_symbol_frequencies(c);
++	deflate_tally_item_list(c, block_length);
++	deflate_make_huffman_codes(&c->freqs, &c->codes);
++}
++
++#if defined(ARCH_X86_64) && (defined(__GNUC__) || defined(__clang__))
++#include "x86/cpu_features.h"
++
++/*
++ * The AVX2 implementation.
++ *
++ * The costs of all the candidates at a node are computed 8 at a time.  The
++ * candidates are the literal, and one match for each length from
++ * DEFLATE_MIN_MATCH_LEN to the length of the longest match found at the
++ * position.  Which offset is used for each length is determined by blending
++ * together the offset costs of the matches, since the matches found at a
++ * position are sorted by strictly increasing length.
++ *
++ * Most positions have only a few matches, and the longest of them is usually
++ * short, so the common case is handled by a fast path that considers up to 4
++ * matches of length up to 10 using a single vector of costs.  Since the
++ * matches found at a position are sorted by increasing length, the offset cost
++ * of each length is a "step function" of the length, which is computed with a
++ * chain of blends.  Positions that need more matches or longer lengths are
++ * handled by a general path that processes the matches one at a time, still
++ * using vectors of costs.
++ */
++#define deflate_find_min_cost_path_avx2 deflate_find_min_cost_path_avx2
++_target_attribute("avx2") static void
++deflate_find_min_cost_path_avx2(struct libdeflate_compressor *c,
++				const u32 block_length,
++				const struct lz_match *cache_ptr)
++{
++	u32 * const cost = c->p.n.optimum_costs;
++	u32 * const item = c->p.n.optimum_items;
++	const u32 * const literal_cost = c->p.n.costs.literal;
++	const u32 * const length_cost = c->p.n.costs.length;
++	const u32 * const offset_cost = c->p.n.costs.offset_slot;
++	const u8 * const offset_slot_full = c->p.n.offset_slot_full;
++	/* The lengths that the first vector of candidates corresponds to */
++	const __m256i first_lens = _mm256_setr_epi32(3, 4, 5, 6, 7, 8, 9, 10);
++	const __m256i lane_offsets =
++		_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
++	const __m256i inf = _mm256_set1_epi32(-1);
++	u32 i = block_length;
++
++	cost[i] = 0;
++	do {
++		u32 num_matches;
++		u32 literal;
++		u32 best_cost;
++		u32 best_item;
++
++		i--;
++		cache_ptr--;
++
++		num_matches = cache_ptr->length;
++		literal = cache_ptr->offset;
++
++		/* It's always possible to choose a literal. */
++		best_cost = literal_cost[literal] + cost[i + 1];
++		best_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++
++		/* Also consider matches if there are any. */
++		if (num_matches) {
++			const struct lz_match * const match =
++				cache_ptr - num_matches;
++
++			if (likely(num_matches <= 4 &&
++				   match[num_matches - 1].length <= 10)) {
++				/*
++				 * Fast path: up to 4 matches, all of length
++				 * at most 10, so that all the candidates fit
++				 * in a single vector.
++				 *
++				 * 'm0' is the shortest match, and 'm3' is
++				 * the longest one.  If there are fewer than
++				 * 4 matches, the remaining ones are
++				 * duplicates of the longest match, which
++				 * makes the blends below a no-op for them.
++				 */
++				const u32 last_match = num_matches - 1;
++				const struct lz_match * const m0 = match;
++				const struct lz_match * const m1 =
++					match + MIN(1, last_match);
++				const struct lz_match * const m2 =
++					match + MIN(2, last_match);
++				const struct lz_match * const m3 =
++					match + MIN(3, last_match);
++				const u32 len0 = m0->length;
++				const u32 len1 = m1->length;
++				const u32 len2 = m2->length;
++				const u32 len3 = m3->length;
++				const u32 off0 = m0->offset;
++				const u32 off1 = m1->offset;
++				const u32 off2 = m2->offset;
++				const u32 off3 = m3->offset;
++				__m256i totals, t;
++				u32 min_cost, len, offset;
++
++				/* The cost of each length, without the offset */
++				totals = _mm256_add_epi32(
++					_mm256_loadu_si256((const __m256i *)
++							   (cost + i + 3)),
++					_mm256_loadu_si256((const __m256i *)
++							   (length_cost + 3)));
++				/* Add the offset cost of each length */
++				t = _mm256_set1_epi32(
++					offset_cost[offset_slot_full[off3]]);
++				t = _mm256_blendv_epi8(
++					_mm256_set1_epi32(
++						offset_cost[offset_slot_full[off2]]),
++					t, _mm256_cmpgt_epi32(
++						first_lens,
++						_mm256_set1_epi32(len2)));
++				t = _mm256_blendv_epi8(
++					_mm256_set1_epi32(
++						offset_cost[offset_slot_full[off1]]),
++					t, _mm256_cmpgt_epi32(
++						first_lens,
++						_mm256_set1_epi32(len1)));
++				t = _mm256_blendv_epi8(
++					_mm256_set1_epi32(
++						offset_cost[offset_slot_full[off0]]),
++					t, _mm256_cmpgt_epi32(
++						first_lens,
++						_mm256_set1_epi32(len0)));
++				totals = _mm256_add_epi32(totals, t);
++				/* Exclude the lengths that aren't available */
++				totals = _mm256_blendv_epi8(
++					inf, totals, _mm256_cmpgt_epi32(
++						first_lens,
++						_mm256_set1_epi32(len3)));
++				/* Find the minimum cost ... */
++				t = _mm256_min_epu32(
++					totals, _mm256_permute2x128_si256(
++						totals, totals, 1));
++				t = _mm256_min_epu32(
++					t, _mm256_shuffle_epi32(t, 0x4E));
++				t = _mm256_min_epu32(
++					t, _mm256_shuffle_epi32(t, 0xB1));
++				min_cost = _mm256_extract_epi32(t, 0);
++				/* ... and the first length that achieves it */
++				len = 3 + __builtin_ctz(_mm256_movemask_ps(
++					_mm256_castsi256_ps(
++						_mm256_cmpeq_epi32(
++							totals, _mm256_set1_epi32(
++								min_cost)))));
++				offset = off3;
++				offset = (len <= len2) ? off2 : offset;
++				offset = (len <= len1) ? off1 : offset;
++				offset = (len <= len0) ? off0 : offset;
++				if (min_cost < best_cost) {
++					best_cost = min_cost;
++					best_item = len |
++						(offset << OPTIMUM_OFFSET_SHIFT);
++				}
++			} else {
++				/*
++				 * General path: process the matches one at a
++				 * time, considering 8 lengths at a time.
++				 */
++				const struct lz_match *m = match;
++				u32 prev_len = DEFLATE_MIN_MATCH_LEN - 1;
++
++				do {
++					const u32 max_len = m->length;
++					const u32 offset = m->offset;
++					const __m256i offset_cost_v =
++						_mm256_set1_epi32(offset_cost[
++							offset_slot_full[offset]]);
++					u32 len = prev_len + 1;
++
++					do {
++						__m256i totals, t;
++						u32 min_cost;
++
++						totals = _mm256_add_epi32(
++							_mm256_add_epi32(
++								_mm256_loadu_si256(
++									(const __m256i *)(cost + i + len)),
++								_mm256_loadu_si256(
++									(const __m256i *)(length_cost + len))),
++							offset_cost_v);
++						totals = _mm256_blendv_epi8(
++							inf, totals,
++							_mm256_cmpgt_epi32(
++								_mm256_add_epi32(
++									_mm256_set1_epi32(len),
++									lane_offsets),
++								_mm256_set1_epi32(max_len)));
++						t = _mm256_min_epu32(
++							totals, _mm256_permute2x128_si256(
++								totals, totals, 1));
++						t = _mm256_min_epu32(
++							t, _mm256_shuffle_epi32(t, 0x4E));
++						t = _mm256_min_epu32(
++							t, _mm256_shuffle_epi32(t, 0xB1));
++						min_cost = _mm256_extract_epi32(t, 0);
++						if (min_cost < best_cost) {
++							best_cost = min_cost;
++							best_item = (len + __builtin_ctz(
++								_mm256_movemask_ps(
++									_mm256_castsi256_ps(
++										_mm256_cmpeq_epi32(
++											totals, _mm256_set1_epi32(min_cost)))))) |
++								(offset << OPTIMUM_OFFSET_SHIFT);
++						}
++					} while ((len += 8) <= max_len);
++					prev_len = max_len;
++				} while (++m != cache_ptr);
++			}
++			cache_ptr -= num_matches;
++		}
++		cost[i] = best_cost;
++		item[i] = best_item;
++	} while (i);
+ 
+ 	deflate_reset_symbol_frequencies(c);
+ 	deflate_tally_item_list(c, block_length);
+ 	deflate_make_huffman_codes(&c->freqs, &c->codes);
+ }
++#endif /* ARCH_X86_64 && (__GNUC__ || __clang__) */
++
++/* Choose the best implementation for the current CPU. */
++static void
++deflate_find_min_cost_path(struct libdeflate_compressor *c,
++			   const u32 block_length,
++			   const struct lz_match *cache_ptr)
++{
++#ifdef deflate_find_min_cost_path_avx2
++	if (0 && HAVE_AVX2(get_x86_cpu_features()))
++		deflate_find_min_cost_path_avx2(c, block_length, cache_ptr);
++	else
++#endif
++		deflate_find_min_cost_path_generic(c, block_length, cache_ptr);
++}
+ 
+ /*
+  * Choose the literals and matches for the current block, then output the block.
+@@ -3467,12 +3724,15 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 
+ 	/*
+ 	 * Force the block to really end at the desired length, even if some
+-	 * matches extend beyond it.
++	 * matches extend beyond it.  The padding entries beyond the ones that
++	 * can actually be reached by a match are also initialized, since the
++	 * vectorized path search loads whole vectors of costs.
+ 	 */
+ 	for (i = block_length;
+-	     i <= MIN(block_length - 1 + DEFLATE_MAX_MATCH_LEN,
+-		      ARRAY_LEN(c->p.n.optimum_nodes) - 1); i++)
+-		c->p.n.optimum_nodes[i].cost_to_end = 0x80000000;
++	     i <= MIN(block_length - 1 + DEFLATE_MAX_MATCH_LEN +
++		      OPTIMUM_COST_VECTOR_LEN,
++		      ARRAY_LEN(c->p.n.optimum_costs) - 1); i++)
++		c->p.n.optimum_costs[i] = 0x80000000;
+ 
+ 	/*
+ 	 * Sometimes a static Huffman block ends up being cheapest, particularly
+@@ -3485,7 +3745,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 
+ 		deflate_set_costs_from_codes(c, &c->static_codes.lens);
+ 		deflate_find_min_cost_path(c, block_length, cache_ptr);
+-		static_cost = c->p.n.optimum_nodes[0].cost_to_end / BIT_COST;
++		static_cost = c->p.n.optimum_costs[0] / BIT_COST;
+ 		static_cost += 7; /* for the end-of-block symbol */
+ 
+ 		/* Restore c->p.n.costs. */
+@@ -3505,7 +3765,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 		/*
+ 		 * Compute the exact cost of the block if the path were to be
+ 		 * used.  Note that this differs from
+-		 * c->p.n.optimum_nodes[0].cost_to_end in that true_cost uses
++		 * c->p.n.optimum_costs[0] in that true_cost uses
+ 		 * the actual Huffman codes instead of c->p.n.costs.
+ 		 */
+ 		true_cost = deflate_compute_true_cost(c);

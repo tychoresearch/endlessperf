@@ -1,0 +1,797 @@
+diff --git a/h2/src/main/org/h2/command/query/Select.java b/h2/src/main/org/h2/command/query/Select.java
+index eaab6c7..c37778a 100644
+--- a/h2/src/main/org/h2/command/query/Select.java
++++ b/h2/src/main/org/h2/command/query/Select.java
+@@ -22,6 +22,7 @@
+ import org.h2.api.Trigger;
+ import org.h2.engine.Constants;
+ import org.h2.engine.Database;
++import org.h2.engine.IsolationLevel;
+ import org.h2.engine.Mode.ExpressionNames;
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Alias;
+@@ -806,7 +807,24 @@ private void queryQuick(int columnCount, ResultTarget result, boolean skipResult
+ 
+     @Override
+     protected ResultInterface queryWithoutCache(long maxRows, ResultTarget target) {
+-        disableLazyForJoinSubqueries(topTableFilter);
++        TableFilter join = topTableFilter.getJoin();
++        if (join != null || topTableFilter.getNestedJoin() != null) {
++            disableLazyForJoinSubqueries(topTableFilter);
++        }
++        if (join != null && forUpdate == null && getDatabase().getOptimizeReuseResults()
++                && session.getCurrentCommand() != null && session.getCurrentCommand().isReadOnly()
++                && session.getTransaction().getIsolationLevel() != IsolationLevel.READ_UNCOMMITTED) {
++            try {
++                join.visit(filter -> filter.setJoinLookup(true));
++                return executeSelect(maxRows, target);
++            } finally {
++                join.visit(filter -> filter.setJoinLookup(false));
++            }
++        }
++        return executeSelect(maxRows, target);
++    }
++
++    private ResultInterface executeSelect(long maxRows, ResultTarget target) {
+         OffsetFetch offsetFetch = getOffsetFetch(maxRows);
+         long offset = offsetFetch.offset;
+         long fetch = offsetFetch.fetch;
+diff --git a/h2/src/main/org/h2/command/query/SelectGroups.java b/h2/src/main/org/h2/command/query/SelectGroups.java
+index 61b3cb3..858a7dc 100644
+--- a/h2/src/main/org/h2/command/query/SelectGroups.java
++++ b/h2/src/main/org/h2/command/query/SelectGroups.java
+@@ -72,15 +72,27 @@ private static final class Grouped extends SelectGroups {
+         @Override
+         public void reset() {
+             super.reset();
+-            groupByData = new TreeMap<>(session);
++            groupByData = null;
+             currentGroupsKey = null;
+             cursor = null;
+         }
+ 
+         @Override
+         public void nextSource() {
++            ValueRow nextKey;
+             if (groupIndex == null) {
+-                currentGroupsKey = ValueRow.EMPTY;
++                if (currentGroupsKey != null) {
++                    currentGroupRowId++;
++                    return;
++                }
++                nextKey = ValueRow.EMPTY;
++            } else if (groupIndex.length == 1) {
++                Value key = expressions.get(groupIndex[0]).getValue(session);
++                if (currentGroupsKey != null && session.compare(key, currentGroupsKey.getList()[0]) == 0) {
++                    currentGroupRowId++;
++                    return;
++                }
++                nextKey = ValueRow.get(new Value[] { key });
+             } else {
+                 Value[] keyValues = new Value[groupIndex.length];
+                 // update group
+@@ -89,21 +101,30 @@ public void nextSource() {
+                     Expression expr = expressions.get(idx);
+                     keyValues[i] = expr.getValue(session);
+                 }
+-                currentGroupsKey = ValueRow.get(keyValues);
++                nextKey = ValueRow.get(keyValues);
+             }
+-            Object[] values = groupByData.get(currentGroupsKey);
+-            if (values == null) {
+-                values = createRow();
+-                groupByData.put(currentGroupsKey, values);
++            if (currentGroupsKey == null) {
++                currentGroupByExprData = createRow();
++            } else {
++                if (groupByData == null) {
++                    groupByData = new TreeMap<>(session);
++                    groupByData.put(currentGroupsKey, currentGroupByExprData);
++                }
++                Object[] values = groupByData.get(nextKey);
++                if (values == null) {
++                    values = createRow();
++                    groupByData.put(nextKey, values);
++                }
++                currentGroupByExprData = values;
+             }
+-            currentGroupByExprData = values;
++            currentGroupsKey = nextKey;
+             currentGroupRowId++;
+         }
+ 
+         @Override
+         void updateCurrentGroupExprData() {
+             // this can be null in lazy mode
+-            if (currentGroupsKey != null) {
++            if (groupByData != null) {
+                 // since we changed the size of the array, update the object in
+                 // the groups map
+                 groupByData.put(currentGroupsKey, currentGroupByExprData);
+@@ -113,14 +134,23 @@ void updateCurrentGroupExprData() {
+         @Override
+         public void done() {
+             super.done();
+-            if (groupIndex == null && groupByData.size() == 0) {
+-                groupByData.put(ValueRow.EMPTY, createRow());
++            if (groupByData != null) {
++                cursor = groupByData.entrySet().iterator();
++            } else if (groupIndex == null && currentGroupsKey == null) {
++                currentGroupsKey = ValueRow.EMPTY;
++                currentGroupByExprData = createRow();
+             }
+-            cursor = groupByData.entrySet().iterator();
+         }
+ 
+         @Override
+         public ValueRow next() {
++            if (cursor == null) {
++                if (currentGroupsKey == null || currentGroupRowId != 0) {
++                    return null;
++                }
++                currentGroupRowId++;
++                return currentGroupsKey;
++            }
+             if (cursor.hasNext()) {
+                 Map.Entry<ValueRow, Object[]> entry = cursor.next();
+                 currentGroupByExprData = entry.getValue();
+@@ -132,7 +162,11 @@ public ValueRow next() {
+ 
+         @Override
+         public void remove() {
+-            cursor.remove();
++            if (cursor == null) {
++                currentGroupsKey = null;
++            } else {
++                cursor.remove();
++            }
+             currentGroupByExprData = null;
+             currentGroupRowId--;
+         }
+diff --git a/h2/src/main/org/h2/expression/ExpressionColumn.java b/h2/src/main/org/h2/expression/ExpressionColumn.java
+index efecaef..19fa79f 100644
+--- a/h2/src/main/org/h2/expression/ExpressionColumn.java
++++ b/h2/src/main/org/h2/expression/ExpressionColumn.java
+@@ -50,6 +50,7 @@ public final class ExpressionColumn extends Expression {
+     private ColumnResolver columnResolver;
+     private int queryLevel;
+     private Column column;
++    private boolean storedInGroup;
+ 
+     /**
+      * Creates a new column reference for metadata of queries; should not be
+@@ -260,6 +261,7 @@ public void updateAggregate(SessionLocal session, int stage) {
+         }
+         Value v = (Value) groupData.getCurrentGroupExprData(this);
+         if (v == null) {
++            storedInGroup = true;
+             groupData.setCurrentGroupExprData(this, columnResolver.getValue(column));
+         } else if (!select.isGroupWindowStage2()) {
+             if (!session.areEqual(columnResolver.getValue(column), v)) {
+@@ -271,7 +273,7 @@ public void updateAggregate(SessionLocal session, int stage) {
+     @Override
+     public Value getValue(SessionLocal session) {
+         Select select = columnResolver.getSelect();
+-        if (select != null) {
++        if (select != null && (storedInGroup || select.isGroupWindowStage2())) {
+             SelectGroups groupData = select.getGroupDataIfCurrent(false);
+             if (groupData != null) {
+                 Value v = (Value) groupData.getCurrentGroupExprData(this);
+diff --git a/h2/src/main/org/h2/expression/aggregate/Aggregate.java b/h2/src/main/org/h2/expression/aggregate/Aggregate.java
+index f42dc75..4e763f9 100644
+--- a/h2/src/main/org/h2/expression/aggregate/Aggregate.java
++++ b/h2/src/main/org/h2/expression/aggregate/Aggregate.java
+@@ -442,6 +442,9 @@ protected Object createAggregateData() {
+             if (distinct) {
+                 break;
+             }
++            if (aggregateType == AggregateType.SUM && type.getValueType() == Value.BIGINT) {
++                return new LongSum();
++            }
+             //$FALL-THROUGH$
+         case MIN:
+         case MAX:
+@@ -511,6 +514,28 @@ protected Object createAggregateData() {
+         return new AggregateDataCollecting(distinct, false, NullCollectionMode.IGNORED);
+     }
+ 
++    private static final class LongSum extends AggregateData {
++        private long sum;
++        private boolean hasValue;
++
++        @Override
++        void add(SessionLocal session, Value value) {
++            if (value != ValueNull.INSTANCE) {
++                try {
++                    sum = Math.addExact(sum, value.getLong());
++                } catch (ArithmeticException ex) {
++                    throw DbException.get(ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_1, Long.toString(sum));
++                }
++                hasValue = true;
++            }
++        }
++
++        @Override
++        Value getValue(SessionLocal session) {
++            return hasValue ? ValueBigint.get(sum) : ValueNull.INSTANCE;
++        }
++    }
++
+     @Override
+     public Value getValue(SessionLocal session) {
+         return select.isQuickAggregateQuery() ? getValueQuick(session) : super.getValue(session);
+diff --git a/h2/src/main/org/h2/index/IndexCursor.java b/h2/src/main/org/h2/index/IndexCursor.java
+index ff1a516..808ddc4 100644
+--- a/h2/src/main/org/h2/index/IndexCursor.java
++++ b/h2/src/main/org/h2/index/IndexCursor.java
+@@ -6,17 +6,30 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
+ 
++import org.h2.command.query.Query;
++import org.h2.engine.DbObject;
+ import org.h2.engine.SessionLocal;
++import org.h2.expression.Expression;
++import org.h2.expression.ExpressionColumn;
++import org.h2.expression.ExpressionList;
++import org.h2.expression.ExpressionVisitor;
++import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
+ import org.h2.message.DbException;
++import org.h2.mvstore.db.MVPrimaryIndex;
++import org.h2.mvstore.db.MVTable;
+ import org.h2.result.ResultInterface;
+ import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
++import org.h2.table.DerivedTable;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.Table;
++import org.h2.value.DataType;
+ import org.h2.value.Value;
+ import org.h2.value.ValueGeometry;
+ import org.h2.value.ValueNull;
+@@ -41,6 +54,9 @@ public class IndexCursor implements Cursor {
+ 
+     private SearchRow start, end, intersects;
+     private Cursor cursor;
++    private IndexCondition scanLookup;
++    private boolean scanned;
++    private JoinLookup joinLookup;
+     /**
+      * Contains a {@link Column} or {@code Column[]} depending on the condition type.
+      * @see IndexCondition#isCompoundColumns()
+@@ -64,6 +80,8 @@ public boolean isReverse() {
+ 
+     public void setIndex(Index index, boolean reverse) {
+         this.index = index;
++        scanLookup = null;
++        scanned = false;
+         this.reverse = reverse;
+         this.table = index.getTable();
+         Column[] columns = table.getColumns();
+@@ -79,6 +97,123 @@ public void setIndex(Index index, boolean reverse) {
+         }
+     }
+ 
++    public void setScanLookup(IndexCondition condition) {
++        scanLookup = condition;
++    }
++
++    public void setJoinLookup(SessionLocal session, ArrayList<IndexCondition> conditions) {
++        if (cursor == joinLookup) {
++            cursor = null;
++        }
++        joinLookup = null;
++        if (session == null || !(index instanceof RegularQueryExpressionIndex)) {
++            return;
++        }
++        ArrayList<Expression> keys = new ArrayList<>(conditions.size());
++        for (IndexCondition condition : conditions) {
++            if (!condition.isStart() && !condition.isEnd()) {
++                return;
++            }
++            Expression expression = condition.getExpression();
++            if (expression instanceof ExpressionColumn) {
++                int type = expression.getType().getValueType();
++                if (type == Value.VARCHAR_IGNORECASE || type >= Value.ARRAY || !DataType.isIndexable(expression.getType())) {
++                    return;
++                }
++                keys.add(expression);
++            } else if (!(expression instanceof Parameter || expression.isConstant())) {
++                return;
++            }
++        }
++        if (keys.isEmpty()) {
++            return;
++        }
++        Query query = ((DerivedTable) table).getQuery();
++        if (!query.allowGlobalConditions() || !query.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)
++                || !query.isEverything(ExpressionVisitor.INDEPENDENT_VISITOR) || !query.isReadOnly()
++                || query.getFetch() != null || query.getOffset() != null) {
++            return;
++        }
++        HashSet<DbObject> dependencies = new HashSet<>();
++        query.collectDependencies(dependencies);
++        for (DbObject dependency : dependencies) {
++            if (dependency instanceof Table) {
++                Table source = (Table) dependency;
++                if (!(source instanceof MVTable) || source.hasSelectTrigger()
++                        || session.isUpdatedInCurrentTransaction(source)) {
++                    return;
++                }
++            }
++        }
++        Expression key = keys.size() == 1 ? keys.get(0) : new ExpressionList(keys.toArray(new Expression[0]), false);
++        joinLookup = new JoinLookup(key, session.getDatabase().getMaxMemoryRows());
++    }
++
++    private static final class JoinLookup implements Cursor {
++        final HashMap<Value, ArrayList<Row>> matches = new HashMap<>();
++        final Expression expression;
++        int remaining, position;
++        Value key;
++        ArrayList<Row> rows;
++        Cursor source;
++        Row current;
++
++        JoinLookup(Expression expression, int remaining) {
++            this.expression = expression;
++            this.remaining = remaining;
++        }
++
++        boolean find(SessionLocal session) {
++            key = expression.getValue(session);
++            rows = matches.get(key);
++            if (rows != null) {
++                source = null;
++                position = 0;
++                return true;
++            }
++            return false;
++        }
++
++        @Override
++        public Row get() {
++            return current;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return current;
++        }
++
++        @Override
++        public boolean next() {
++            if (source == null) {
++                current = position < rows.size() ? rows.get(position++) : null;
++            } else if (source.next()) {
++                current = source.get();
++                if (remaining > 0) {
++                    remaining--;
++                    rows.add(current);
++                } else {
++                    rows = null;
++                }
++            } else {
++                if (rows != null) {
++                    if (rows.isEmpty()) {
++                        remaining--;
++                    }
++                    matches.put(key, rows);
++                }
++                current = null;
++            }
++            return current != null;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getInternalError(toString());
++        }
++    }
++
+     /**
+      * Prepare this index cursor to make a lookup in index.
+      *
+@@ -93,7 +228,8 @@ public void prepare(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+         inColumn = null;
+         inResult = null;
+         intersects = null;
+-        for (IndexCondition condition : indexConditions) {
++        for (int position = 0, size = indexConditions.size(); position < size; position++) {
++            IndexCondition condition = indexConditions.get(position);
+             if (condition.isAlwaysFalse()) {
+                 alwaysFalse = true;
+                 break;
+@@ -159,7 +295,8 @@ public void prepare(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+                     start = getSearchRow(start, columnId, v, true);
+                 }
+                 if (isEnd) {
+-                    end = getSearchRow(end, columnId, v, false);
++                    end = isStart && size == 1 && index instanceof QueryExpressionIndex ? start
++                            : getSearchRow(end, columnId, v, false);
+                 }
+                 if (isIntersects) {
+                     intersects = getSpatialSearchRow(intersects, columnId, v);
+@@ -197,6 +334,17 @@ private int[] buildSortTypes(Column[] columns) {
+      * @param indexConditions the index conditions
+      */
+     public void find(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
++        if (joinLookup != null && joinLookup.find(s)) {
++            cursor = joinLookup;
++            return;
++        }
++        if (scanLookup != null && !reverse) {
++            cursor = ((MVPrimaryIndex) index).findByColumn(s, scanLookup.getColumn(), scanLookup.getCurrentValue(s),
++                    scanned);
++            if (cursor != null) {
++                return;
++            }
++        }
+         prepare(s, indexConditions);
+         if (inColumn != null) {
+             return;
+@@ -215,6 +363,11 @@ public void find(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+             } else if (index != null) {
+                 cursor = index.find(session, first, last, reverse);
+             }
++            if (joinLookup != null && joinLookup.remaining > 0) {
++                joinLookup.source = cursor;
++                joinLookup.rows = new ArrayList<>(1);
++                cursor = joinLookup;
++            }
+         }
+     }
+ 
+@@ -370,6 +523,7 @@ public boolean next() {
+             if (cursor.next()) {
+                 return true;
+             }
++            scanned = true;
+             cursor = null;
+         }
+     }
+diff --git a/h2/src/main/org/h2/index/QueryExpressionCursor.java b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+index 43afaf8..ae72ee6 100644
+--- a/h2/src/main/org/h2/index/QueryExpressionCursor.java
++++ b/h2/src/main/org/h2/index/QueryExpressionCursor.java
+@@ -64,11 +64,11 @@ public boolean next() {
+             int comp;
+             if (first != null) {
+                 comp = index.compareRows(current, first);
+-                if (comp < 0) {
++                if (comp < 0 || first == last && comp != 0) {
+                     continue;
+                 }
+             }
+-            if (last != null) {
++            if (last != null && last != first) {
+                 comp = index.compareRows(current, last);
+                 if (comp > 0) {
+                     continue;
+diff --git a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+index 0b97298..c110819 100644
+--- a/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
++++ b/h2/src/main/org/h2/mvstore/db/MVPrimaryIndex.java
+@@ -5,10 +5,12 @@
+  */
+ package org.h2.mvstore.db;
+ 
++import java.lang.ref.SoftReference;
+ import java.math.BigDecimal;
+ import java.util.List;
+ import java.util.Map.Entry;
+ import java.util.concurrent.atomic.AtomicLong;
++import java.util.concurrent.atomic.AtomicReferenceArray;
+ import org.h2.api.ErrorCode;
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.engine.Database;
+@@ -19,6 +21,8 @@
+ import org.h2.message.DbException;
+ import org.h2.mvstore.MVMap;
+ import org.h2.mvstore.MVStoreException;
++import org.h2.mvstore.Page;
++import org.h2.mvstore.RootReference;
+ import org.h2.mvstore.tx.Transaction;
+ import org.h2.mvstore.tx.TransactionMap;
+ import org.h2.mvstore.tx.TransactionMap.TMIterator;
+@@ -29,9 +33,12 @@
+ import org.h2.table.Column;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.TableFilter;
++import org.h2.util.MathUtils;
++import org.h2.value.CompareMode;
+ import org.h2.value.Value;
+ import org.h2.value.ValueDecfloat;
+ import org.h2.value.ValueLob;
++import org.h2.value.ValueNull;
+ import org.h2.value.VersionedValue;
+ 
+ /**
+@@ -44,6 +51,7 @@ public final class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
+     private final TransactionMap<Long, SearchRow> dataMap;
+     private final AtomicLong lastKey = new AtomicLong();
+     private int mainIndexColumn = SearchRow.ROWID_INDEX;
++    private volatile SoftReference<SnapshotRows> snapshotRows;
+ 
+     public MVPrimaryIndex(Database db, MVTable table, int id, IndexColumn[] columns, IndexType indexType) {
+         super(table, id, table.getName() + "_DATA", columns, 0, indexType);
+@@ -319,6 +327,16 @@ public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolea
+         if (min != null && max != null && min.longValue() == max.longValue()) {
+             return new SingleRowCursor(setRowKey((Row) map.getFromSnapshot(min), min));
+         }
++        if (min == null && max == null && !reverse) {
++            SoftReference<SnapshotRows> reference = snapshotRows;
++            SnapshotRows snapshot = reference == null ? null : reference.get();
++            if (snapshot != null && snapshot.rows != null) {
++                RootReference<Long, VersionedValue<SearchRow>> root = map.getReadOnlySnapshotRoot();
++                if (root != null && snapshot.root == root.root) {
++                    return new LookupCursor(snapshot.rows, null, null);
++                }
++            }
++        }
+         return new MVStoreCursor(map.entryIterator(min, max, reverse));
+     }
+ 
+@@ -327,6 +345,174 @@ public MVTable getTable() {
+         return mvTable;
+     }
+ 
++    public boolean supportsLookup(Column column) {
++        int columnId = column.getColumnId();
++        if (database.isPersistent() || columnId < 0 || columnId >= mvTable.getColumns().length
++                || column != mvTable.getColumn(columnId)) {
++            return false;
++        }
++        switch (column.getType().getValueType()) {
++        case Value.VARCHAR:
++            return CompareMode.OFF.equals(database.getCompareMode().getName());
++        case Value.TINYINT:
++        case Value.SMALLINT:
++        case Value.INTEGER:
++        case Value.BIGINT:
++        case Value.BOOLEAN:
++        case Value.DATE:
++        case Value.TIME:
++        case Value.TIMESTAMP:
++        case Value.UUID:
++        case Value.VARBINARY:
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    public Cursor findByColumn(SessionLocal session, Column column, Value key, boolean build) {
++        int type = column.getType().getValueType();
++        int keyType = key.getValueType();
++        if (keyType != type && key != ValueNull.INSTANCE && !(isInteger(type) && isInteger(keyType))) {
++            return null;
++        }
++        RootReference<Long, VersionedValue<SearchRow>> root = getMap(session).getReadOnlySnapshotRoot();
++        if (root == null || root.getTotalCount() > Math.min(database.getMaxMemoryRows(), 1 << 30)) {
++            return null;
++        }
++        SoftReference<SnapshotRows> reference = snapshotRows;
++        SnapshotRows snapshot = reference == null ? null : reference.get();
++        if (snapshot == null || snapshot.root != root.root) {
++            if (!build) {
++                return null;
++            }
++            snapshot = new SnapshotRows(root, mvTable.getColumns().length, session);
++            snapshotRows = new SoftReference<>(snapshot);
++        }
++        return snapshot.find(column.getColumnId(), key, build);
++    }
++
++    private static boolean isInteger(int type) {
++        return type >= Value.TINYINT && type <= Value.BIGINT;
++    }
++
++    private static final class SnapshotRows {
++        final Page<Long, VersionedValue<SearchRow>> root;
++        final Row[] rows;
++        final AtomicReferenceArray<Lookup> lookups;
++
++        SnapshotRows(RootReference<Long, VersionedValue<SearchRow>> snapshot, int columns, SessionLocal session) {
++            root = snapshot.root;
++            lookups = new AtomicReferenceArray<>(columns);
++            Row[] data = new Row[(int) snapshot.getTotalCount()];
++            org.h2.mvstore.Cursor<Long, VersionedValue<SearchRow>> cursor = new org.h2.mvstore.Cursor<>(snapshot,
++                    null, null);
++            int count = 0;
++            while (cursor.hasNext()) {
++                long key = cursor.next();
++                VersionedValue<SearchRow> value = cursor.getValue();
++                if (value == null || !value.isCommitted()) {
++                    rows = null;
++                    return;
++                }
++                data[count++] = setRowKey((Row) value.getCurrentValue(), key);
++                if ((count & 4095) == 0) {
++                    session.checkCanceled();
++                }
++            }
++            rows = data;
++        }
++
++        Cursor find(int columnId, Value key, boolean build) {
++            if (rows == null) {
++                return null;
++            }
++            Lookup lookup = lookups.get(columnId);
++            if (lookup == null) {
++                if (!build) {
++                    return null;
++                }
++                lookup = new Lookup(rows, columnId);
++                lookups.set(columnId, lookup);
++            }
++            return new LookupCursor(rows, lookup, key);
++        }
++    }
++
++    private static final class Lookup {
++        final int columnId;
++        final int[] buckets, next;
++
++        Lookup(Row[] rows, int columnId) {
++            this.columnId = columnId;
++            buckets = new int[MathUtils.nextPowerOf2(rows.length)];
++            next = new int[rows.length];
++            for (int index = rows.length; --index >= 0;) {
++                int bucket = bucket(rows[index].getValue(columnId));
++                next[index] = buckets[bucket];
++                buckets[bucket] = index + 1;
++            }
++        }
++
++        int bucket(Value key) {
++            int hash = isInteger(key.getValueType()) ? Long.hashCode(key.getLong()) : key.hashCode();
++            return (hash ^ (hash >>> 16)) & (buckets.length - 1);
++        }
++    }
++
++    private static final class LookupCursor implements Cursor {
++        private final Row[] rows;
++        private final Lookup lookup;
++        private final Value key;
++        private int position;
++        private Row row;
++
++        LookupCursor(Row[] rows, Lookup lookup, Value key) {
++            this.rows = rows;
++            this.lookup = lookup;
++            this.key = key;
++            if (lookup != null) {
++                position = lookup.buckets[lookup.bucket(key)];
++            }
++        }
++
++        @Override
++        public boolean next() {
++            if (lookup == null) {
++                row = position < rows.length ? rows[position++] : null;
++                return row != null;
++            }
++            while (position != 0) {
++                int index = position - 1;
++                position = lookup.next[index];
++                Row candidate = rows[index];
++                Value value = candidate.getValue(lookup.columnId);
++                if (key.equals(value) || isInteger(key.getValueType()) && isInteger(value.getValueType())
++                        && key.getLong() == value.getLong()) {
++                    row = candidate;
++                    return true;
++                }
++            }
++            row = null;
++            return false;
++        }
++
++        @Override
++        public Row get() {
++            return row;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return row;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getUnsupportedException("previous");
++        }
++    }
++
+     @Override
+     public Row getRow(SessionLocal session, long key) {
+         TransactionMap<Long,SearchRow> map = getMap(session);
+diff --git a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+index 47d105b..4f8f3e7 100644
+--- a/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
++++ b/h2/src/main/org/h2/mvstore/tx/TransactionMap.java
+@@ -524,6 +524,10 @@ Snapshot<K,VersionedValue<V>> getSnapshot() {
+         return snapshot == null ? createSnapshot() : snapshot;
+     }
+ 
++    public RootReference<K, VersionedValue<V>> getReadOnlySnapshotRoot() {
++        return !hasChanges && transaction.isolationLevel != IsolationLevel.READ_UNCOMMITTED ? getSnapshot().root : null;
++    }
++
+     Snapshot<K,VersionedValue<V>> getStatementSnapshot() {
+         return statementSnapshot == null ? createSnapshot() : statementSnapshot;
+     }
+diff --git a/h2/src/main/org/h2/table/TableFilter.java b/h2/src/main/org/h2/table/TableFilter.java
+index e8d52c0..d8ed2d2 100644
+--- a/h2/src/main/org/h2/table/TableFilter.java
++++ b/h2/src/main/org/h2/table/TableFilter.java
+@@ -18,12 +18,16 @@
+ import org.h2.engine.Right;
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.Expression;
++import org.h2.expression.ExpressionColumn;
++import org.h2.expression.ExpressionVisitor;
++import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
+ import org.h2.expression.condition.ConditionAndOr;
+ import org.h2.index.Index;
+ import org.h2.index.IndexCondition;
+ import org.h2.index.IndexCursor;
+ import org.h2.message.DbException;
++import org.h2.mvstore.db.MVPrimaryIndex;
+ import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+@@ -329,6 +333,7 @@ public void prepare() {
+         // forget all unused index conditions
+         // the indexConditions list may be modified here
+         boolean compoundIndexConditionFound = false;
++        IndexCondition lookup = null;
+         for (int i = 0; i < indexConditions.size(); i++) {
+             IndexCondition condition = indexConditions.get(i);
+             if (!condition.isAlwaysFalse()) {
+@@ -370,6 +375,14 @@ public void prepare() {
+                             continue;
+                         }
+                         if (columnIndex < 0 || condition.getCompareType() == Comparison.IN_LIST ) {
++                            if (select != null && index instanceof MVPrimaryIndex && condition.isStart()
++                                    && condition.isEnd() && ((MVPrimaryIndex) index).supportsLookup(col)) {
++                                Expression key = condition.getExpression();
++                                if (key instanceof ExpressionColumn || key instanceof Parameter
++                                        || lookup == null && key.isConstant()) {
++                                    lookup = condition;
++                                }
++                            }
+                             // The index does not contain the column, or this is an IN() condition which can be used
+                             // only if the first index column is the searched one.
+                             // See: IndexCursor#canUseIndexFor(column)
+@@ -380,6 +393,9 @@ public void prepare() {
+                 }
+             }
+         }
++        if (lookup != null && indexConditions.isEmpty() && select.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)) {
++            cursor.setScanLookup(lookup);
++        }
+         if (nestedJoin != null) {
+             if (nestedJoin == this) {
+                 throw DbException.getInternalError("self join");
+@@ -416,6 +432,12 @@ public void startQuery(SessionLocal s) {
+         }
+     }
+ 
++    public void setJoinLookup(boolean enabled) {
++        if (table instanceof DerivedTable) {
++            cursor.setJoinLookup(enabled ? session : null, indexConditions);
++        }
++    }
++
+     /**
+      * Reset to the current position.
+      */

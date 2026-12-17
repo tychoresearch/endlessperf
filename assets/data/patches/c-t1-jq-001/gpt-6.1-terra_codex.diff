@@ -1,0 +1,273 @@
+diff --git a/src/jv_parse.c b/src/jv_parse.c
+index fe78054..f2e2970 100644
+--- a/src/jv_parse.c
++++ b/src/jv_parse.c
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <limits.h>
++#include <stdint.h>
+ #include <assert.h>
+ #include "jv.h"
+ #include "jv_dtoa.h"
+@@ -446,11 +447,32 @@ static int unhex4(char* hex) {
+   return r;
+ }
+ 
++// Nonzero if any byte of x is zero (it may also mark a neighboring byte).
++static int has_zero_byte(uint64_t x) {
++  return ((x - UINT64_C(0x0101010101010101)) & ~x &
++          UINT64_C(0x8080808080808080)) != 0;
++}
++
+ static pfunc found_string(struct jv_parser* p) {
+   char* in = p->tokenbuf;
+   char* out = p->tokenbuf;
+   char* end = p->tokenbuf + p->tokenpos;
+ 
++  // Most strings contain no escapes or controls.  Skip such runs without
++  // copying them onto themselves; the slower loop handles the rest.
++  while (end - in >= (int)sizeof(uint64_t)) {
++    uint64_t word;
++    memcpy(&word, in, sizeof(word));
++    if (has_zero_byte(word ^ UINT64_C(0x5c5c5c5c5c5c5c5c)) ||
++        ((word - UINT64_C(0x2020202020202020)) & ~word &
++         UINT64_C(0x8080808080808080)))
++      break;
++    in += sizeof(word);
++  }
++  while (in < end && (unsigned char)*in >= 0x20 && *in != '\\')
++    in++;
++  out = in;
++
+   while (in < end) {
+     char c = *in++;
+     if (c == '\\') {
+@@ -765,6 +787,38 @@ jv jv_parser_next(struct jv_parser* p) {
+   char ch;
+   presult msg = 0;
+   while (!msg && p->curr_buf_pos < p->curr_buf_length) {
++    if (p->st == JV_PARSER_STRING && p->tokenpos < p->tokenlen - 1) {
++      // Copy a run of string bytes at once.  Leave special bytes to scan(),
++      // which handles escapes, line numbers and JSON sequence framing.
++      int available = p->tokenlen - 1 - p->tokenpos;
++      int remaining = p->curr_buf_length - p->curr_buf_pos;
++      if (available > remaining) available = remaining;
++      const char *start = p->curr_buf + p->curr_buf_pos;
++      int n = 0;
++      while (available - n >= (int)sizeof(uint64_t)) {
++        uint64_t word;
++        memcpy(&word, start + n, sizeof(word));
++        if (has_zero_byte(word ^ UINT64_C(0x2222222222222222)) ||
++            has_zero_byte(word ^ UINT64_C(0x5c5c5c5c5c5c5c5c)) ||
++            has_zero_byte(word ^ UINT64_C(0x0a0a0a0a0a0a0a0a)) ||
++            ((p->flags & JV_PARSE_SEQ) &&
++             has_zero_byte(word ^ UINT64_C(0x1e1e1e1e1e1e1e1e))))
++          break;
++        n += sizeof(word);
++      }
++      while (n < available && start[n] != '"' && start[n] != '\\' &&
++             start[n] != '\n' &&
++             (!(p->flags & JV_PARSE_SEQ) || start[n] != '\036'))
++        n++;
++      if (n) {
++        memcpy(p->tokenbuf + p->tokenpos, start, n);
++        p->tokenpos += n;
++        p->curr_buf_pos += n;
++        p->column += n;
++        p->last_ch_was_ws = 0;
++        continue;
++      }
++    }
+     ch = p->curr_buf[p->curr_buf_pos++];
+     if (p->st == JV_PARSER_WAITING_FOR_RS) {
+       if (ch == '\n') {
+diff --git a/src/jv_print.c b/src/jv_print.c
+index 9492420..ff9cc41 100644
+--- a/src/jv_print.c
++++ b/src/jv_print.c
+@@ -2,6 +2,7 @@
+ #include <stdio.h>
+ #include <float.h>
+ #include <string.h>
++#include <stdint.h>
+ 
+ #include "jv.h"
+ #include "jv_dtoa.h"
+@@ -118,70 +119,94 @@ static void put_indent(int n, int flags, FILE* fout, jv* strout, int T) {
+   }
+ }
+ 
++static int has_zero_byte(uint64_t x) {
++  return ((x - UINT64_C(0x0101010101010101)) & ~x &
++          UINT64_C(0x8080808080808080)) != 0;
++}
++
+ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+   assert(jv_get_kind(str) == JV_KIND_STRING);
+   const char* i = jv_string_value(str);
+   const char* end = i + jv_string_length_bytes(jv_copy(str));
+-  const char* cstart;
+-  int c = 0;
+-  char buf[32];
++  static const char hex[] = "0123456789abcdef";
+   put_char('"', F, S, T);
+-  while ((i = jvp_utf8_next((cstart = i), end, &c))) {
+-    assert(c != -1);
+-    int unicode_escape = 0;
+-    if (0x20 <= c && c <= 0x7E) {
+-      // printable ASCII
+-      if (c == '"' || c == '\\') {
+-        put_char('\\', F, S, T);
+-      }
+-      put_char(c, F, S, T);
+-    } else if (c < 0x20 || c == 0x7F) {
+-      // ASCII control character
+-      switch (c) {
+-      case '\b':
+-        put_char('\\', F, S, T);
+-        put_char('b', F, S, T);
+-        break;
+-      case '\t':
+-        put_char('\\', F, S, T);
+-        put_char('t', F, S, T);
+-        break;
+-      case '\r':
+-        put_char('\\', F, S, T);
+-        put_char('r', F, S, T);
++  while (i < end) {
++    // Strings are valid UTF-8.  Non-ASCII bytes can therefore be copied
++    // directly when ASCII-only output is not requested.
++    const char *start = i;
++    while (end - i >= (int)sizeof(uint64_t)) {
++      uint64_t word;
++      memcpy(&word, i, sizeof(word));
++      if (((word - UINT64_C(0x2020202020202020)) & ~word &
++           UINT64_C(0x8080808080808080)) ||
++          has_zero_byte(word ^ UINT64_C(0x7f7f7f7f7f7f7f7f)) ||
++          has_zero_byte(word ^ UINT64_C(0x2222222222222222)) ||
++          has_zero_byte(word ^ UINT64_C(0x5c5c5c5c5c5c5c5c)) ||
++          (ascii_only && (word & UINT64_C(0x8080808080808080))))
+         break;
+-      case '\n':
+-        put_char('\\', F, S, T);
+-        put_char('n', F, S, T);
+-        break;
+-      case '\f':
+-        put_char('\\', F, S, T);
+-        put_char('f', F, S, T);
+-        break;
+-      default:
+-        unicode_escape = 1;
++      i += sizeof(word);
++    }
++    while (i < end) {
++      unsigned char c = (unsigned char)*i;
++      if (c < 0x20 || c == 0x7f || c == '"' || c == '\\' ||
++          (ascii_only && c >= 0x80))
+         break;
++      i++;
++    }
++    if (i > start) {
++#ifdef WIN32
++      // The Windows console conversion in priv_fwrite has an int-sized
++      // length limit.  Keep large writes bounded and split only at UTF-8
++      // character boundaries.
++      if (T && !S) {
++        while (i - start > 16384) {
++          const char *split = start + 16384;
++          while (((unsigned char)*split & 0xc0) == 0x80)
++            split--;
++          put_buf(start, split - start, F, S, T);
++          start = split;
++        }
+       }
++#endif
++      put_buf(start, i - start, F, S, T);
++    }
++    if (i == end)
++      break;
++
++    int c = (unsigned char)*i++;
++    const char *escape = NULL;
++    switch (c) {
++    case '"': escape = "\\\""; break;
++    case '\\': escape = "\\\\"; break;
++    case '\b': escape = "\\b"; break;
++    case '\t': escape = "\\t"; break;
++    case '\r': escape = "\\r"; break;
++    case '\n': escape = "\\n"; break;
++    case '\f': escape = "\\f"; break;
++    }
++    if (escape) {
++      put_buf(escape, 2, F, S, T);
+     } else {
+-      if (ascii_only) {
+-        unicode_escape = 1;
+-      } else {
+-        put_buf(cstart, i - cstart, F, S, T);
++      if (c >= 0x80) {
++        i = jvp_utf8_next(i - 1, end, &c);
++        assert(i && c != -1);
+       }
+-    }
+-    if (unicode_escape) {
+-      if (c <= 0xffff) {
+-        snprintf(buf, sizeof(buf), "\\u%04x", c);
+-      } else {
++      char buf[12] = {'\\', 'u'};
++      int n = 6;
++      if (c > 0xffff) {
+         c -= 0x10000;
+-        snprintf(buf, sizeof(buf), "\\u%04x\\u%04x",
+-                0xD800 | ((c & 0xffc00) >> 10),
+-                0xDC00 | (c & 0x003ff));
++        int low = 0xdc00 | (c & 0x3ff);
++        c = 0xd800 | (c >> 10);
++        buf[6] = '\\'; buf[7] = 'u';
++        for (int k = 0; k < 4; k++)
++          buf[8 + k] = hex[(low >> (12 - 4 * k)) & 15];
++        n = 12;
+       }
+-      put_str(buf, F, S, T);
++      for (int k = 0; k < 4; k++)
++        buf[2 + k] = hex[(c >> (12 - 4 * k)) & 15];
++      put_buf(buf, n, F, S, T);
+     }
+   }
+-  assert(c != -1);
+   put_char('"', F, S, T);
+ }
+ 
+diff --git a/src/jv_unicode.c b/src/jv_unicode.c
+index 89d90ea..60ef86d 100644
+--- a/src/jv_unicode.c
++++ b/src/jv_unicode.c
+@@ -1,5 +1,8 @@
+ #include <stdio.h>
+ #include <assert.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
+ #include "jv_unicode.h"
+ #include "jv_utf8_tables.h"
+ 
+@@ -77,7 +80,17 @@ const char* jvp_utf8_next(const char* in, const char* end, int* codepoint_ret) {
+ 
+ int jvp_utf8_is_valid(const char* in, const char* end) {
+   int codepoint;
+-  while ((in = jvp_utf8_next(in, end, &codepoint))) {
++  while (in < end) {
++    // Skip whole words of ASCII, without imposing alignment requirements.
++    while (end - in >= (ptrdiff_t)sizeof(uint64_t)) {
++      uint64_t word;
++      memcpy(&word, in, sizeof(word));
++      if (word & UINT64_C(0x8080808080808080))
++        break;
++      in += sizeof(word);
++    }
++    if (in == end) break;
++    in = jvp_utf8_next(in, end, &codepoint);
+     if (codepoint == -1) return 0;
+   }
+   return 1;

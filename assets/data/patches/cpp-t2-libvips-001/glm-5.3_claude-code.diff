@@ -1,0 +1,928 @@
+diff --git a/libvips/iofuncs/window.c b/libvips/iofuncs/window.c
+index 6bd2ce4..b68315b 100644
+--- a/libvips/iofuncs/window.c
++++ b/libvips/iofuncs/window.c
+@@ -355,10 +355,19 @@ vips_window_take(VipsWindow *window, VipsImage *im, int top, int height)
+ 
+ 	g_mutex_lock(im->sslock);
+ 
+-	/* We have a window and we are the only ref to it ... scroll.
++	/* We have a window and we are the only ref to it ... scroll. Add a
++	 * margin, as we do for new windows, so that a sequential reader
++	 * doesn't have to remap for every few lines.
+ 	 */
+ 	if (window &&
+ 		window->ref_count == 1) {
++		margin = VIPS_MIN(vips__window_margin_pixels,
++			vips__window_margin_bytes / VIPS_IMAGE_SIZEOF_LINE(im));
++		top -= margin;
++		height += margin * 2;
++		top = VIPS_CLIP(0, top, im->Ysize - 1);
++		height = VIPS_CLIP(0, height, im->Ysize - top);
++
+ 		if (vips_window_set(window, top, height)) {
+ 			g_mutex_unlock(im->sslock);
+ 			vips_window_unref(window);
+diff --git a/libvips/resample/shrink.c b/libvips/resample/shrink.c
+index 7b0e139..926b8d8 100644
+--- a/libvips/resample/shrink.c
++++ b/libvips/resample/shrink.c
+@@ -67,15 +67,441 @@ typedef struct _VipsShrink {
+ 	double vshrink;
+ 	gboolean ceil; /* Round operation */
+ 
++	/* Integer factors, set in build. The fused path uses these.
++	 */
++	int ihshrink;
++	int ivshrink;
++
+ } VipsShrink;
+ 
+ typedef VipsResampleClass VipsShrinkClass;
+ 
+ G_DEFINE_TYPE(VipsShrink, vips_shrink, VIPS_TYPE_RESAMPLE);
+ 
++/* Fused horizontal + vertical shrink for integer factors.
++ *
++ * The usual shrinkv -> shrinkh pipeline (with the seq linecache that keeps
++ * the two stages in order) copies the whole image twice through the cache
++ * on top of the kernel work. When both shrink factors are integers we can
++ * do both passes in one generate instead: for each output line, average
++ * the vshrink input lines into a temporary line buffer (with exactly the
++ * rounding shrinkv uses), then average hshrink pixels across that buffer
++ * (with exactly the rounding shrinkh uses). The rounding order matches the
++ * two-stage pipeline, so the output is bit-identical, but the intermediate
++ * line stays in L1 and no cache copies are needed.
++ *
++ * Edge handling mirrors the embeds the two stages make: the vertical pass
++ * clamps line numbers to the last input line (shrinkv embeds with COPY to
++ * a multiple of vshrink), and the horizontal pass clamps column numbers
++ * to the last input column (shrinkh embeds with COPY to a multiple of
++ * hshrink).
++ */
++
++/* Number of output elements the vertical pass accumulates in one go.
++ */
++#define CH (64)
++
++/* The vertical pass: average the vshrink input lines into the temporary
++ * line @trow, a chunk of CH elements at a time, in memory order.
++ *
++ * @V_FINALISE turns an accumulator into a temporary-line element; it must
++ * match shrinkv (integer division, or the uchar fixed-point path). @ACC is
++ * the accumulator type.
++ */
++#define VSTEP(TYPE, BANDS, ACC, V_FINALISE) \
++	{ \
++		TYPE *restrict q = (TYPE *) trow; \
++		ACC sum[CH * BANDS]; \
++		int v_i, v_y, v_z; \
++		\
++		for (v_i = 0; v_i < n_elements; v_i += CH * BANDS) { \
++			const int n = VIPS_MIN(CH * BANDS, n_elements - v_i); \
++			\
++			for (v_z = 0; v_z < n; v_z++) \
++				sum[v_z] = v_amend; \
++			\
++			for (v_y = 0; v_y < vshrink; v_y++) { \
++				const TYPE *restrict p = \
++					(TYPE *) vline[v_y] + v_i; \
++				\
++				for (v_z = 0; v_z < n; v_z++) \
++					sum[v_z] += p[v_z]; \
++			} \
++			\
++			for (v_z = 0; v_z < n; v_z++) \
++				q[v_i + v_z] = V_FINALISE; \
++		} \
++	}
++
++/* The vshrink == 2 case of the vertical pass for the small integer types
++ * (where amend + p0 + p1 cannot overflow an int): a single vectorisable
++ * expression over two lines, no accumulator array. The sum is built as
++ * ((amend + p0) + p1), exactly the order VSTEP() uses, so the result is
++ * bit-identical.
++ */
++#define VSTEP_PAIR(TYPE, BANDS, V_FINALISE) \
++	{ \
++		const TYPE *restrict p0 = (TYPE *) vline[0]; \
++		const TYPE *restrict p1 = (TYPE *) vline[1]; \
++		TYPE *restrict q = (TYPE *) trow; \
++		int v_z; \
++		\
++		for (v_z = 0; v_z < n_elements; v_z++) { \
++			const int s = v_amend + p0[v_z] + p1[v_z]; \
++			\
++			q[v_z] = V_FINALISE; \
++		} \
++	}
++
++/* The horizontal pass: average hshrink pixels across the temporary line.
++ * The line is padded past the last input column with copies of it, exactly
++ * as the COPY width-embed of the two-stage pipeline would supply them, so
++ * the sum needs no clamping.
++ *
++ * @H_FINALISE turns an accumulator into an output element; it must match
++ * shrinkh.
++ */
++#define HSTEP(TYPE, BANDS, ACC, H_FINALISE) \
++	{ \
++		const TYPE *restrict p = (TYPE *) trow; \
++		TYPE *restrict q = (TYPE *) qout; \
++		int h_x, h_b, h_k; \
++		\
++		for (h_x = 0; h_x < out_width; h_x++) { \
++			const int column = (r->left + h_x) * hshrink; \
++			\
++			for (h_b = 0; h_b < BANDS; h_b++) { \
++				ACC sum = h_amend; \
++				\
++				for (h_k = 0; h_k < hshrink; h_k++) \
++					sum += p[(column + h_k) * BANDS + h_b]; \
++				q[h_b] = H_FINALISE; \
++			} \
++			q += BANDS; \
++		} \
++	}
++
++/* Pad the temporary line past the last column with copies of the last
++ * column, standing in for the COPY embed shrinkh reads its right edge
++ * from.
++ */
++#define PAD_STEP(TYPE, BANDS) \
++	{ \
++		const TYPE *restrict last = \
++			(TYPE *) trow + (size_t) (trow_width - 1) * BANDS; \
++		int h_z; \
++		\
++		for (h_z = 1; h_z < hshrink; h_z++) \
++			memcpy((TYPE *) trow + \
++					(size_t) (trow_width - 1 + h_z) * BANDS, \
++				last, BANDS * sizeof(TYPE)); \
++	}
++
++/* One output line: vertical pass into the temporary line, pad the right
++ * edge, horizontal pass out of it. The vertical rounding always happens
++ * first, as in the two-stage pipeline.
++ */
++#define SHRINK_LINE(TYPE, BANDS, ACC, V_FINALISE, H_FINALISE) \
++	{ \
++		VSTEP(TYPE, BANDS, ACC, V_FINALISE); \
++		PAD_STEP(TYPE, BANDS); \
++		HSTEP(TYPE, BANDS, ACC, H_FINALISE); \
++	}
++
++/* As SHRINK_LINE(), but with the vshrink == 2 vertical pass of
++ * VSTEP_PAIR(). The sum is built in the same order, so the result is
++ * bit-identical; it just avoids the accumulator array round-trip, which
++ * dominates the runtime for small factors.
++ */
++#define SHRINK_LINE_PAIR(TYPE, BANDS, V_FINALISE, H_FINALISE) \
++	{ \
++		VSTEP_PAIR(TYPE, BANDS, V_FINALISE); \
++		PAD_STEP(TYPE, BANDS); \
++		HSTEP(TYPE, BANDS, int, H_FINALISE); \
++	}
++
++/* The per-format line kernels. These take a literal band count so the
++ * compiler can unroll and vectorise the band loops, as shrinkh does.
++ *
++ * UCHAR_LINE() also picks between the fixed-point multiply and the
++ * power-of-two shift, and uses the accumulator-free pair pass for
++ * vshrink == 2.
++ */
++#define UCHAR_LINE(BANDS) \
++	{ \
++		const unsigned int v_multiplier = \
++			(1LL << 32) / ((1 << 8) * vshrink); \
++		const unsigned int h_multiplier = \
++			(1LL << 32) / ((1 << 8) * hshrink); \
++		\
++		int v_shift = 0; \
++		while ((1 << v_shift) < vshrink) \
++			v_shift++; \
++		int h_shift = 0; \
++		while ((1 << h_shift) < hshrink) \
++			h_shift++; \
++		const gboolean v_pow2 = (1 << v_shift) == vshrink; \
++		const gboolean h_pow2 = (1 << h_shift) == hshrink; \
++		\
++		if (vshrink == 2) { \
++			if (h_pow2) { \
++				SHRINK_LINE_PAIR(unsigned char, BANDS, \
++					((unsigned int) s >> v_shift), \
++					((unsigned int) sum >> h_shift)); \
++			} \
++			else { \
++				SHRINK_LINE_PAIR(unsigned char, BANDS, \
++					((s * v_multiplier) >> 24), \
++					((sum * h_multiplier) >> 24)); \
++			} \
++		} \
++		else if (v_pow2 && h_pow2) { \
++			SHRINK_LINE(unsigned char, BANDS, int, \
++				((unsigned int) sum[v_z] >> v_shift), \
++				((unsigned int) sum >> h_shift)); \
++		} \
++		else if (v_pow2) { \
++			SHRINK_LINE(unsigned char, BANDS, int, \
++				((unsigned int) sum[v_z] >> v_shift), \
++				((sum * h_multiplier) >> 24)); \
++		} \
++		else if (h_pow2) { \
++			SHRINK_LINE(unsigned char, BANDS, int, \
++				((sum[v_z] * v_multiplier) >> 24), \
++				((unsigned int) sum >> h_shift)); \
++		} \
++		else { \
++			SHRINK_LINE(unsigned char, BANDS, int, \
++				((sum[v_z] * v_multiplier) >> 24), \
++				((sum * h_multiplier) >> 24)); \
++		} \
++	}
++
++#define INT_LINE(TYPE, BANDS) \
++	{ \
++		if (vshrink == 2) { \
++			SHRINK_LINE_PAIR(TYPE, BANDS, \
++				(s / vshrink), (sum / hshrink)); \
++		} \
++		else { \
++			SHRINK_LINE(TYPE, BANDS, int, \
++				(sum[v_z] / vshrink), (sum / hshrink)); \
++		} \
++	}
++
++#define BIGINT_LINE(TYPE, BANDS) \
++	{ \
++		SHRINK_LINE(TYPE, BANDS, gint64, \
++			(sum[v_z] / vshrink), (sum / hshrink)); \
++	}
++
++#define CHAR_LINE(BANDS) INT_LINE(char, BANDS)
++#define USHORT_LINE(BANDS) INT_LINE(unsigned short, BANDS)
++#define SHORT_LINE(BANDS) INT_LINE(short, BANDS)
++#define UINT_LINE(BANDS) BIGINT_LINE(unsigned int, BANDS)
++#define INT_LINE_INT(BANDS) BIGINT_LINE(int, BANDS)
++#define FLOAT_LINE_F(BANDS) FLOAT_LINE(float, BANDS)
++#define DOUBLE_LINE(BANDS) FLOAT_LINE(double, BANDS)
++
++#define FLOAT_LINE(TYPE, BANDS) \
++	{ \
++		const int v_amend = 0; \
++		const int h_amend = 0; \
++		\
++		SHRINK_LINE(TYPE, BANDS, double, \
++			(sum[v_z] / vshrink), (sum / hshrink)); \
++	}
++
++/* Switch on the band count: 1, 3 and 4 bands get their own compiled
++ * copies of the line kernel, everything else takes the general one.
++ * COMPLEX counts double, so 2-band complex images also hit the 4 path.
++ */
++#define SWITCH_BANDS(DISPATCH) \
++	switch (bands) { \
++	case 1: \
++		DISPATCH(1); \
++		break; \
++	case 3: \
++		DISPATCH(3); \
++		break; \
++	case 4: \
++		DISPATCH(4); \
++		break; \
++	default: \
++		DISPATCH(bands); \
++		break; \
++	}
++
++typedef struct _VipsShrinkFusedSeq {
++	VipsRegion *ir;
++
++	/* The temporary line the vertical pass fills, and the input lines
++	 * for the output line being generated.
++	 */
++	VipsPel *trow;
++	VipsPel **vline;
++} VipsShrinkFusedSeq;
++
++static int
++vips_shrink_fused_stop(void *seq, void *a, void *b)
++{
++	VipsShrinkFusedSeq *fused_seq = (VipsShrinkFusedSeq *) seq;
++
++	VIPS_UNREF(fused_seq->ir);
++	VIPS_FREEF(g_free, fused_seq->trow);
++	VIPS_FREEF(g_free, fused_seq->vline);
++	g_free(fused_seq);
++
++	return 0;
++}
++
++static void *
++vips_shrink_fused_start(VipsImage *out, void *a, void *b)
++{
++	VipsImage *in = (VipsImage *) a;
++	VipsShrink *shrink = (VipsShrink *) b;
++	VipsShrinkFusedSeq *seq;
++
++	if (!(seq = VIPS_NEW(NULL, VipsShrinkFusedSeq)))
++		return NULL;
++
++	seq->ir = NULL;
++	seq->trow = NULL;
++	seq->vline = NULL;
++
++	/* The temporary line holds an input line plus the right-edge padding
++	 * the horizontal pass reads.
++	 */
++	if (!(seq->ir = vips_region_new(in)) ||
++		!(seq->trow = VIPS_ARRAY(NULL,
++			VIPS_IMAGE_SIZEOF_LINE(in) +
++				shrink->ihshrink * VIPS_IMAGE_SIZEOF_PEL(in),
++			VipsPel))) {
++		vips_shrink_fused_stop(seq, a, b);
++		return NULL;
++	}
++
++	return seq;
++}
++
++/* Generate an area of @out_region. @seq holds the input region, the
++ * temporary line and the line pointers.
++ */
++static int
++vips_shrink_fused_gen(VipsRegion *out_region,
++	void *seq, void *a, void *b, gboolean *stop)
++{
++	VipsShrinkFusedSeq *fused_seq = (VipsShrinkFusedSeq *) seq;
++	VipsShrink *shrink = (VipsShrink *) b;
++	VipsRegion *ir = fused_seq->ir;
++	VipsImage *in = ir->im;
++	VipsRect *r = &out_region->valid;
++
++	const int vshrink = shrink->ivshrink;
++	const int hshrink = shrink->ihshrink;
++	const int bands = in->Bands *
++		(vips_band_format_iscomplex(in->BandFmt) ? 2 : 1);
++	const int v_amend = vshrink / 2;
++	const int h_amend = hshrink / 2;
++	const int trow_width = in->Xsize;
++	const int n_elements = trow_width * bands;
++	const int out_width = r->width;
++
++	/* How many output lines do we prepare at a time? As shrinkv does:
++	 * aim for at least vshrink input lines.
++	 */
++	int dy = VIPS_MAX(vshrink, r->height) / vshrink;
++
++	int y, z;
++
++#ifdef DEBUG
++	printf("vips_shrink_fused_gen: generating %d x %d at %d x %d\n",
++		r->width, r->height, r->left, r->top);
++#endif /*DEBUG*/
++
++	if (!fused_seq->vline &&
++		!(fused_seq->vline = VIPS_ARRAY(NULL, vshrink, VipsPel *)))
++		return -1;
++
++	for (y = 0; y < r->height; y += dy) {
++		const int chunk_height = VIPS_MIN(dy, r->height - y);
++
++		VipsRect s;
++
++		s.left = 0;
++		s.top = (r->top + y) * vshrink;
++		s.width = in->Xsize;
++		s.height = VIPS_MIN(chunk_height * vshrink,
++			in->Ysize - s.top);
++		if (s.height < 1)
++			s.height = 1;
++		if (vips_region_prepare(ir, &s))
++			return -1;
++
++		for (z = 0; z < chunk_height; z++) {
++			const int top = (r->top + y + z) * vshrink;
++
++			/* Input lines for this output line, clamped to the
++			 * last line of the image (the COPY height-embed).
++			 */
++			VipsPel *trow = fused_seq->trow;
++			VipsPel **vline = fused_seq->vline;
++			VipsPel *qout = VIPS_REGION_ADDR(out_region,
++				r->left, r->top + y + z);
++
++			int y1;
++
++			for (y1 = 0; y1 < vshrink; y1++)
++				vline[y1] = VIPS_REGION_ADDR(ir, 0,
++					VIPS_MIN(top + y1, in->Ysize - 1));
++
++			switch (in->BandFmt) {
++			case VIPS_FORMAT_UCHAR:
++				SWITCH_BANDS(UCHAR_LINE);
++				break;
++
++			case VIPS_FORMAT_CHAR:
++				SWITCH_BANDS(CHAR_LINE);
++				break;
++			case VIPS_FORMAT_USHORT:
++				SWITCH_BANDS(USHORT_LINE);
++				break;
++			case VIPS_FORMAT_SHORT:
++				SWITCH_BANDS(SHORT_LINE);
++				break;
++			case VIPS_FORMAT_UINT:
++				SWITCH_BANDS(UINT_LINE);
++				break;
++			case VIPS_FORMAT_INT:
++				SWITCH_BANDS(INT_LINE_INT);
++				break;
++
++			case VIPS_FORMAT_FLOAT:
++				/* The float paths don't use the +0.5 rounding
++				 * amend of the int paths.
++				 */
++				SWITCH_BANDS(FLOAT_LINE_F);
++				break;
++			case VIPS_FORMAT_DOUBLE:
++				SWITCH_BANDS(DOUBLE_LINE);
++				break;
++
++			default:
++				g_assert_not_reached();
++			}
++		}
++	}
++
++	VIPS_COUNT_PIXELS(out_region, "vips_shrink_fused_gen");
++
++	return 0;
++}
++
++
+ static int
+ vips_shrink_build(VipsObject *object)
+ {
++	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(object);
+ 	VipsResample *resample = VIPS_RESAMPLE(object);
+ 	VipsShrink *shrink = (VipsShrink *) object;
+ 	VipsImage **t = (VipsImage **)
+@@ -89,6 +515,76 @@ vips_shrink_build(VipsObject *object)
+ 
+ 	hshrink_int = (int) shrink->hshrink;
+ 	vshrink_int = (int) shrink->vshrink;
++	shrink->ihshrink = hshrink_int;
++	shrink->ivshrink = vshrink_int;
++
++	/* We fuse the two passes for every non-complex format. Complex needs
++	 * the two-stage pipeline: shrinkv's float kernel walks the input in
++	 * units of the input element, so a complex line stride steps half a
++	 * line and the two-stage result differs from a true box average. We
++	 * must reproduce that exactly, so complex keeps the shrinkv ->
++	 * shrinkh path.
++	 */
++	if (hshrink_int > 1 &&
++		vshrink_int > 1 &&
++		hshrink_int == shrink->hshrink &&
++		vshrink_int == shrink->vshrink &&
++		!vips_band_format_iscomplex(resample->in->BandFmt)) {
++		/* Both factors are integers above one: we can fuse the two
++		 * shrink passes into a single generate and skip the seq
++		 * linecache (and the embed copies) the two-stage pipeline
++		 * needs. See vips_shrink_fused_gen().
++		 */
++		VipsImage *in = resample->in;
++		VipsImage **t = (VipsImage **)
++			vips_object_local_array(object, 1);
++
++		/* Keep upstream access sequential, as the shrinkv stage
++		 * would. A file-backed image (mmap) is its own buffer: a
++		 * linecache would just copy it, so only wrap inputs that are
++		 * generated on demand.
++		 */
++		if (vips_image_is_sequential(in) &&
++			in->generate_fn) {
++			if (vips_sequential(in, &t[0],
++					"tile_height", 10,
++					NULL))
++				return -1;
++
++			in = t[0];
++		}
++
++		if (vips_image_pipelinev(resample->out,
++				VIPS_DEMAND_STYLE_THINSTRIP, in, NULL))
++			return -1;
++
++		/* Size output. Both stages round independently, so this
++		 * matches the two-stage result: height as shrinkv computes
++		 * it, width as shrinkh computes it.
++		 */
++		resample->out->Ysize = shrink->ceil
++			? VIPS_CEIL((double) resample->in->Ysize / vshrink_int)
++			: VIPS_ROUND_UINT((double) resample->in->Ysize / vshrink_int);
++		resample->out->Xsize = shrink->ceil
++			? VIPS_CEIL((double) resample->in->Xsize / hshrink_int)
++			: VIPS_ROUND_UINT((double) resample->in->Xsize / hshrink_int);
++
++		if (resample->out->Xsize <= 0 ||
++			resample->out->Ysize <= 0) {
++			vips_error(class->nickname,
++				"%s", _("image has shrunk to nothing"));
++			return -1;
++		}
++
++		if (vips_image_generate(resample->out,
++				vips_shrink_fused_start,
++				vips_shrink_fused_gen,
++				vips_shrink_fused_stop,
++				in, shrink))
++			return -1;
++
++		return 0;
++	}
+ 
+ 	if (hshrink_int != shrink->hshrink ||
+ 		vshrink_int != shrink->vshrink) {
+diff --git a/libvips/resample/shrinkh.c b/libvips/resample/shrinkh.c
+index 574a44c..8c6a83c 100644
+--- a/libvips/resample/shrinkh.c
++++ b/libvips/resample/shrinkh.c
+@@ -73,8 +73,12 @@ typedef VipsResampleClass VipsShrinkhClass;
+ G_DEFINE_TYPE(VipsShrinkh, vips_shrinkh, VIPS_TYPE_RESAMPLE);
+ 
+ /* Fixed-point arithmetic path for uchar images.
++ *
++ * @FINALISE is the expression that turns the sum for one output element
++ * into a pixel value. We have two versions: the general fixed-point
++ * multiply, and a shift for power-of-two shrinks (see below).
+  */
+-#define UCHAR_SHRINK(BANDS) \
++#define UCHAR_SHRINK(BANDS, FINALISE) \
+ 	{ \
+ 		unsigned char *restrict p = (unsigned char *) in; \
+ 		unsigned char *restrict q = (unsigned char *) out; \
+@@ -84,13 +88,25 @@ G_DEFINE_TYPE(VipsShrinkh, vips_shrinkh, VIPS_TYPE_RESAMPLE);
+ 				int sum = amend; \
+ 				for (x1 = b; x1 < ne; x1 += BANDS) \
+ 					sum += p[x1]; \
+-				q[b] = (sum * multiplier) >> 24; \
++				q[b] = FINALISE; \
+ 			} \
+ 			p += ne; \
+ 			q += BANDS; \
+ 		} \
+ 	}
+ 
++/* The general case: (sum * multiplier) >> 24.
++ */
++#define UCHAR_GENERAL(BANDS) UCHAR_SHRINK(BANDS, \
++	((sum * multiplier) >> 24))
++
++/* If hshrink is a power of two, multiplier is exactly 2^(24 - log2(hshrink)),
++ * so (sum * multiplier) >> 24 == sum >> log2(hshrink), and we can skip the
++ * multiply.
++ */
++#define UCHAR_SHIFT(BANDS) UCHAR_SHRINK(BANDS, \
++	((unsigned int) sum >> shift))
++
+ /* Integer shrink.
+  */
+ #define ISHRINK(ACC_TYPE, TYPE, BANDS) \
+@@ -151,6 +167,14 @@ vips_shrinkh_gen2(VipsShrinkh *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 	case VIPS_FORMAT_UCHAR: {
+ 		unsigned int multiplier = (1LL << 32) / ((1 << 8) * shrink->hshrink);
+ 
++		/* Power-of-two shrinks can use a shift instead of a multiply,
++		 * see UCHAR_SHIFT() above. shift is only set for those cases.
++		 */
++		int shift = 0;
++		while ((1 << shift) < shrink->hshrink)
++			shift++;
++		const gboolean power_of_two = (1 << shift) == shrink->hshrink;
++
+ 		/* Generate a special path for 1, 3 and 4 band uchar data. The
+ 		 * compiler will be able to vectorise these.
+ 		 *
+@@ -159,16 +183,36 @@ vips_shrinkh_gen2(VipsShrinkh *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 		 */
+ 		switch (bands) {
+ 		case 1:
+-			UCHAR_SHRINK(1);
++			if (power_of_two) {
++				UCHAR_SHIFT(1);
++			}
++			else {
++				UCHAR_GENERAL(1);
++			}
+ 			break;
+ 		case 3:
+-			UCHAR_SHRINK(3);
++			if (power_of_two) {
++				UCHAR_SHIFT(3);
++			}
++			else {
++				UCHAR_GENERAL(3);
++			}
+ 			break;
+ 		case 4:
+-			UCHAR_SHRINK(4);
++			if (power_of_two) {
++				UCHAR_SHIFT(4);
++			}
++			else {
++				UCHAR_GENERAL(4);
++			}
+ 			break;
+ 		default:
+-			UCHAR_SHRINK(bands);
++			if (power_of_two) {
++				UCHAR_SHIFT(bands);
++			}
++			else {
++				UCHAR_GENERAL(bands);
++			}
+ 			break;
+ 		}
+ 		break;
+@@ -289,14 +333,19 @@ vips_shrinkh_build(VipsObject *object)
+ 
+ 	/* We need new pixels at the right so that we don't have small chunks
+ 	 * to average down the right edge.
++	 *
++	 * If the image width is a multiple of hshrink we'll never read the
++	 * extra pixels, so skip the embed and save a copy of the image.
+ 	 */
+-	if (vips_embed(in, &t[1],
+-			0, 0,
+-			in->Xsize + shrink->hshrink, in->Ysize,
+-			"extend", VIPS_EXTEND_COPY,
+-			NULL))
+-		return -1;
+-	in = t[1];
++	if (in->Xsize % shrink->hshrink != 0) {
++		if (vips_embed(in, &t[1],
++				0, 0,
++				in->Xsize + shrink->hshrink, in->Ysize,
++				"extend", VIPS_EXTEND_COPY,
++				NULL))
++			return -1;
++		in = t[1];
++	}
+ 
+ 	if (vips_image_pipelinev(resample->out,
+ 			VIPS_DEMAND_STYLE_THINSTRIP, in, NULL))
+diff --git a/libvips/resample/shrinkv.c b/libvips/resample/shrinkv.c
+index a6691cd..6511fbf 100644
+--- a/libvips/resample/shrinkv.c
++++ b/libvips/resample/shrinkv.c
+@@ -112,65 +112,112 @@ typedef VipsResampleClass VipsShrinkvClass;
+ G_DEFINE_TYPE(VipsShrinkv, vips_shrinkv, VIPS_TYPE_RESAMPLE);
+ 
+ /* Fixed-point arithmetic path for uchar images.
++ *
++ * The old code looped over bands within each pixel and walked the input
++ * vertically, one band at a time. That touches memory in band-sized chunks
++ * and the compiler cannot vectorise it, so it runs at a fraction of peak
++ * bandwidth.
++ *
++ * Instead, we process a run of CH output pixels at once and accumulate
++ * every band of those pixels into a small int array in memory order. The
++ * inner loops are then simple contiguous reads and adds, and gcc can
++ * vectorise them.
++ *
++ * CH*16 ints of accumulator is 1KB, comfortably in L1.
+  */
+-#define UCHAR_SHRINK(BANDS) \
++#define CH (64)
++
++#define UCHAR_SHRINK(BANDS, FINALISE) \
+ 	{ \
+ 		unsigned char *restrict p = (unsigned char *) in; \
+ 		unsigned char *restrict q = (unsigned char *) out; \
+-\
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < BANDS; b++) { \
+-				int sum = amend; \
+-				unsigned char *restrict ptr = p + b; \
+-				unsigned char *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = (sum * multiplier) >> 24; \
++		const int ls = ls_bytes; \
++		const int n_elements = width * BANDS; \
++		int sum[CH * BANDS]; \
++		\
++		for (i = 0; i < n_elements; i += CH * BANDS) { \
++			const int n = VIPS_MIN(CH * BANDS, n_elements - i); \
++			\
++			for (z = 0; z < n; z++) \
++				sum[z] = amend; \
++			\
++			for (y = 0; y < shrink->vshrink; y++) { \
++				const unsigned char *restrict line = p + (size_t) i + \
++					(size_t) y * ls; \
++				\
++				for (z = 0; z < n; z++) \
++					sum[z] += line[z]; \
+ 			} \
+-			p += BANDS; \
+-			q += BANDS; \
++			\
++			for (z = 0; z < n; z++) \
++				q[i + z] = FINALISE; \
+ 		} \
+ 	}
+ 
++/* The general case: (sum[z] * multiplier) >> 24.
++ */
++#define UCHAR_GENERAL(BANDS) UCHAR_SHRINK(BANDS, \
++	((sum[z] * multiplier) >> 24))
++
++/* If vshrink is a power of two, multiplier is exactly 2^(24 - log2(vshrink)),
++ * so (sum[z] * multiplier) >> 24 == sum[z] >> log2(vshrink), and we can skip
++ * the multiply.
++ */
++#define UCHAR_SHIFT(BANDS) UCHAR_SHRINK(BANDS, \
++	((unsigned int) sum[z] >> shift))
++
+ /* Integer shrink.
+  */
+ #define ISHRINK(ACC_TYPE, TYPE, BANDS) \
+ 	{ \
+ 		TYPE *restrict p = (TYPE *) in; \
+ 		TYPE *restrict q = (TYPE *) out; \
+-\
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < BANDS; b++) { \
+-				ACC_TYPE sum = amend; \
+-				TYPE *restrict ptr = p + b; \
+-				TYPE *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = sum / shrink->vshrink; \
++		const int ls = ls_elements; \
++		const int n_elements = width * BANDS; \
++		ACC_TYPE sum[CH * BANDS]; \
++		\
++		for (i = 0; i < n_elements; i += CH * BANDS) { \
++			const int n = VIPS_MIN(CH * BANDS, n_elements - i); \
++			\
++			for (z = 0; z < n; z++) \
++				sum[z] = amend; \
++			\
++			for (y = 0; y < shrink->vshrink; y++) { \
++				const TYPE *restrict line = p + i + (size_t) y * ls; \
++				\
++				for (z = 0; z < n; z++) \
++					sum[z] += line[z]; \
+ 			} \
+-			p += BANDS; \
+-			q += BANDS; \
++			\
++			for (z = 0; z < n; z++) \
++				q[i + z] = sum[z] / shrink->vshrink; \
+ 		} \
+ 	}
+ 
+-/* Float shrink.
+- */
++/* Float shrink. Accumulate into a double buffer in memory order. */
+ #define FSHRINK(TYPE) \
+ 	{ \
+ 		TYPE *restrict p = (TYPE *) in; \
+ 		TYPE *restrict q = (TYPE *) out; \
+-\
+-		for (x = 0; x < width; x++) { \
+-			for (b = 0; b < bands; b++) { \
+-				double sum = 0.0; \
+-				TYPE *restrict ptr = p + b; \
+-				TYPE *restrict end = ptr + (shrink->vshrink * ls); \
+-				for (; ptr < end; ptr += ls) \
+-					sum += *ptr; \
+-				q[b] = sum / shrink->vshrink; \
++		const int ls = ls_elements; \
++		const int n_elements = width * bands; \
++		\
++		for (i = 0; i < n_elements; i += CH) { \
++			const int n = VIPS_MIN(CH, n_elements - i); \
++			double sum[CH]; \
++			\
++			for (z = 0; z < n; z++) \
++				sum[z] = 0.0; \
++			\
++			for (y = 0; y < shrink->vshrink; y++) { \
++				const TYPE *restrict line = p + i + (size_t) y * ls; \
++				\
++				for (z = 0; z < n; z++) \
++					sum[z] += line[z]; \
+ 			} \
+-			p += bands; \
+-			q += bands; \
++			\
++			for (z = 0; z < n; z++) \
++				q[i + z] = sum[z] / shrink->vshrink; \
+ 		} \
+ 	}
+ 
+@@ -183,19 +230,28 @@ vips_shrinkv_gen2(VipsShrinkv *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 	VipsResample *resample = VIPS_RESAMPLE(shrink);
+ 	const int bands = resample->in->Bands *
+ 		(vips_band_format_iscomplex(resample->in->BandFmt) ? 2 : 1);
+-	const int ls = VIPS_REGION_LSKIP(ir) /
++	const int ls_elements = VIPS_REGION_LSKIP(ir) /
+ 		VIPS_IMAGE_SIZEOF_ELEMENT(resample->in);
+ 	VipsPel *out = VIPS_REGION_ADDR(out_region, left, top);
+ 	VipsPel *in = VIPS_REGION_ADDR(ir, left, top * shrink->vshrink);
+ 
+ 	int amend = shrink->vshrink / 2;
+ 
+-	int x, b;
++	int i, y, z;
+ 
+ 	switch (resample->in->BandFmt) {
+ 	case VIPS_FORMAT_UCHAR: {
++		const int ls_bytes = VIPS_REGION_LSKIP(ir);
+ 		unsigned int multiplier = (1LL << 32) / ((1 << 8) * shrink->vshrink);
+ 
++		/* Power-of-two shrinks can use a shift instead of a multiply,
++		 * see UCHAR_SHIFT() above. shift is only set for those cases.
++		 */
++		int shift = 0;
++		while ((1 << shift) < shrink->vshrink)
++			shift++;
++		const gboolean power_of_two = (1 << shift) == shrink->vshrink;
++
+ 		/* Generate a special path for 1, 3 and 4 band uchar data. The
+ 		 * compiler will be able to vectorise these.
+ 		 *
+@@ -204,16 +260,36 @@ vips_shrinkv_gen2(VipsShrinkv *shrink, VipsRegion *out_region, VipsRegion *ir,
+ 		 */
+ 		switch (bands) {
+ 		case 1:
+-			UCHAR_SHRINK(1);
++			if (power_of_two) {
++				UCHAR_SHIFT(1);
++			}
++			else {
++				UCHAR_GENERAL(1);
++			}
+ 			break;
+ 		case 3:
+-			UCHAR_SHRINK(3);
++			if (power_of_two) {
++				UCHAR_SHIFT(3);
++			}
++			else {
++				UCHAR_GENERAL(3);
++			}
+ 			break;
+ 		case 4:
+-			UCHAR_SHRINK(4);
++			if (power_of_two) {
++				UCHAR_SHIFT(4);
++			}
++			else {
++				UCHAR_GENERAL(4);
++			}
+ 			break;
+ 		default:
+-			UCHAR_SHRINK(bands);
++			if (power_of_two) {
++				UCHAR_SHIFT(bands);
++			}
++			else {
++				UCHAR_GENERAL(bands);
++			}
+ 			break;
+ 		}
+ 		break;
+@@ -333,14 +409,19 @@ vips_shrinkv_build(VipsObject *object)
+ 
+ 	/* Make the height a multiple of the shrink factor so we don't need to
+ 	 * average half pixels.
++	 *
++	 * If the height already is a multiple we'll never read the extra
++	 * lines, so skip the embed and save a copy of the image.
+ 	 */
+-	if (vips_embed(in, &t[1],
+-			0, 0,
+-			in->Xsize, VIPS_ROUND_UP(in->Ysize, shrink->vshrink),
+-			"extend", VIPS_EXTEND_COPY,
+-			NULL))
+-		return -1;
+-	in = t[1];
++	if (in->Ysize % shrink->vshrink != 0) {
++		if (vips_embed(in, &t[1],
++				0, 0,
++				in->Xsize, VIPS_ROUND_UP(in->Ysize, shrink->vshrink),
++				"extend", VIPS_EXTEND_COPY,
++				NULL))
++			return -1;
++		in = t[1];
++	}
+ 
+ 	/* SMALLTILE or we'll need huge input areas for our output. In seq
+ 	 * mode, the linecache above will keep us sequential.

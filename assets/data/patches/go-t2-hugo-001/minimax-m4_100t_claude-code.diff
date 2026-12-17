@@ -1,0 +1,202 @@
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..d228109 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -104,6 +104,10 @@ type pageMap struct {
+ 
+ 	contentDataFileSeenItems *maps.Cache[string, map[uint64]bool]
+ 
++	// A lazily created reverse index of treeTaxonomyEntries, see getTaxonomyEntriesIndex.
++	taxonomyEntriesIndex   atomic.Pointer[taxonomyEntriesIndex]
++	taxonomyEntriesIndexMu sync.Mutex
++
+ 	cfg contentMapConfig
+ }
+ 
+@@ -451,18 +455,10 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+ 		var pas page.Pages
+ 
+-		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+-			paths.AddTrailingSlash(prefix),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
+-				return false, nil
+-			},
+-		)
+-		if err != nil {
+-			return nil, err
++		for _, e := range m.getTaxonomyEntriesIndex().byPage[path] {
++			if e.taxonomy == prefix {
++				pas = append(pas, e.n.term)
++			}
+ 		}
+ 
+ 		page.SortByDefault(pas)
+@@ -476,6 +472,75 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	return v
+ }
+ 
++// taxonomyEntry is a taxonomy entry in treeTaxonomyEntries (e.g. "/tags/blue/page1")
++// with the tree key of the taxonomy it belongs to (e.g. "/tags").
++type taxonomyEntry struct {
++	taxonomy string
++	n        *weightedContentNode
++}
++
++// taxonomyEntriesIndex is a reverse index of treeTaxonomyEntries keyed by the path of
++// the page the entries belong to. It's a snapshot of the tree, valid for one version of it.
++type taxonomyEntriesIndex struct {
++	version uint64
++	byPage  map[string][]taxonomyEntry
++}
++
++// getTaxonomyEntriesIndex returns the reverse index of the taxonomy entries for the current
++// version of the treeTaxonomyEntries tree, creating it if needed.
++//
++// The tree is keyed by taxonomy, term and page (e.g. "/tags/blue/page1"), so looking up
++// the terms for a page without this index would need to walk all entries in the taxonomy.
++func (m *pageMap) getTaxonomyEntriesIndex() *taxonomyEntriesIndex {
++	tree := m.treeTaxonomyEntries
++	version := tree.Version()
++	if idx := m.taxonomyEntriesIndex.Load(); idx != nil && idx.version == version {
++		return idx
++	}
++
++	m.taxonomyEntriesIndexMu.Lock()
++	defer m.taxonomyEntriesIndexMu.Unlock()
++
++	for {
++		version = tree.Version()
++		if idx := m.taxonomyEntriesIndex.Load(); idx != nil && idx.version == version {
++			return idx
++		}
++
++		idx := &taxonomyEntriesIndex{version: version, byPage: make(map[string][]taxonomyEntry)}
++		for _, viewName := range m.cfg.taxonomyConfig.views {
++			w := &doctree.NodeShiftTreeWalker[contentNodeI]{
++				Tree:   m.treePages,
++				Prefix: paths.AddTrailingSlash(viewName.pluralTreeKey),
++				Handle: func(s string, n contentNodeI, match doctree.DimensionFlag) (bool, error) {
++					if n.(*pageState).Kind() != kinds.KindTerm {
++						return false, nil
++					}
++					// The keys of the entries below a term are the term's key + the page's path.
++					return false, tree.WalkPrefix(
++						doctree.LockTypeRead,
++						paths.AddTrailingSlash(s),
++						func(ss string, wn *weightedContentNode) (bool, error) {
++							pagePath := ss[len(s):]
++							idx.byPage[pagePath] = append(idx.byPage[pagePath], taxonomyEntry{taxonomy: viewName.pluralTreeKey, n: wn})
++							return false, nil
++						},
++					)
++				},
++			}
++			if err := w.Walk(context.Background()); err != nil {
++				panic(err)
++			}
++		}
++
++		if tree.Version() == version {
++			m.taxonomyEntriesIndex.Store(idx)
++			return idx
++		}
++		// The tree was modified while we were building the index, try again.
++	}
++}
++
+ func (m *pageMap) forEachResourceInPage(
+ 	ps *pageState,
+ 	lockType doctree.LockType,
+diff --git a/hugolib/doctree/simpletree.go b/hugolib/doctree/simpletree.go
+index 2193c08..9cdc9ac 100644
+--- a/hugolib/doctree/simpletree.go
++++ b/hugolib/doctree/simpletree.go
+@@ -15,6 +15,7 @@ package doctree
+ 
+ import (
+ 	"sync"
++	"sync/atomic"
+ 
+ 	radix "github.com/armon/go-radix"
+ )
+@@ -37,6 +38,11 @@ type SimpleTree[T comparable] struct {
+ 	mu   sync.RWMutex
+ 	tree *radix.Tree
+ 	zero T
++
++	// Incremented on every modification of the tree.
++	// This allows derived data structures (e.g. lookup indexes) to detect
++	// that they need to be rebuilt.
++	version atomic.Uint64
+ }
+ 
+ func (tree *SimpleTree[T]) Get(s string) T {
+@@ -64,9 +70,28 @@ func (tree *SimpleTree[T]) Insert(s string, v T) T {
+ 	defer tree.mu.Unlock()
+ 
+ 	tree.tree.Insert(s, v)
++	tree.version.Add(1)
+ 	return v
+ }
+ 
++// Version returns a counter that is incremented every time the tree is modified.
++func (tree *SimpleTree[T]) Version() uint64 {
++	return tree.version.Load()
++}
++
++// delete removes s from the tree.
++func (tree *SimpleTree[T]) delete(s string) {
++	tree.tree.Delete(s)
++	tree.version.Add(1)
++}
++
++// deletePrefix removes all keys with the given prefix from the tree.
++func (tree *SimpleTree[T]) deletePrefix(prefix string) int {
++	n := tree.tree.DeletePrefix(prefix)
++	tree.version.Add(1)
++	return n
++}
++
+ func (tree *SimpleTree[T]) Lock(lockType LockType) func() {
+ 	switch lockType {
+ 	case LockTypeNone:
+diff --git a/hugolib/doctree/treeshifttree.go b/hugolib/doctree/treeshifttree.go
+index cd13b9f..3821c98 100644
+--- a/hugolib/doctree/treeshifttree.go
++++ b/hugolib/doctree/treeshifttree.go
+@@ -60,7 +60,7 @@ func (t *TreeShiftTree[T]) DeleteAllFunc(s string, f func(s string, v T) bool) {
+ 		if v := tt.Get(s); v != t.zero {
+ 			if f(s, v) {
+ 				// Delete.
+-				tt.tree.Delete(s)
++				tt.delete(s)
+ 			}
+ 		}
+ 	}
+@@ -101,14 +101,19 @@ func (t *TreeShiftTree[T]) LenRaw() int {
+ 
+ func (t *TreeShiftTree[T]) Delete(key string) {
+ 	for _, tt := range t.trees {
+-		tt.tree.Delete(key)
++		tt.delete(key)
+ 	}
+ }
+ 
+ func (t *TreeShiftTree[T]) DeletePrefix(prefix string) int {
+ 	var count int
+ 	for _, tt := range t.trees {
+-		count += tt.tree.DeletePrefix(prefix)
++		count += tt.deletePrefix(prefix)
+ 	}
+ 	return count
+ }
++
++// Version returns a counter that is incremented every time the tree in the current dimension is modified.
++func (t *TreeShiftTree[T]) Version() uint64 {
++	return t.trees[t.v].Version()
++}

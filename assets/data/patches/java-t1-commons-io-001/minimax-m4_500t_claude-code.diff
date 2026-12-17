@@ -1,0 +1,786 @@
+diff --git a/src/main/java/org/apache/commons/io/FileContentComparer.java b/src/main/java/org/apache/commons/io/FileContentComparer.java
+new file mode 100644
+index 0000000..6a9e0d2
+--- /dev/null
++++ b/src/main/java/org/apache/commons/io/FileContentComparer.java
+@@ -0,0 +1,553 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.commons.io;
++
++import java.io.IOException;
++import java.io.InterruptedIOException;
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.reflect.Field;
++import java.nio.ByteBuffer;
++import java.nio.MappedByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.file.Path;
++import java.nio.file.StandardOpenOption;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.BlockingQueue;
++import java.util.concurrent.Callable;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Future;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.ThreadFactory;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * Compares the contents of two files known to be regular files of the same length.
++ * <p>
++ * Comparing the bytes one by one in Java is slow, the JVM and the operating system can do much better:
++ * </p>
++ * <ul>
++ * <li>Small files are read in one piece and compared with {@link Arrays#equals(byte[], byte[])}, a JVM intrinsic that
++ * compares whole machine words at a time.</li>
++ * <li>Large files start with a plain read of their first bytes, so that files that differ from the start are told
++ * apart without further ado, and are then memory-mapped and compared in place, which spares copying the page cache
++ * into the Java heap. The mapping is split into ranges that are compared concurrently by a small pool of daemon
++ * threads, and released as soon as the comparison is done.</li>
++ * </ul>
++ * <p>
++ * This class is for internal use only, it may change or disappear at any time.
++ * </p>
++ */
++final class FileContentComparer {
++
++    /**
++     * Creates the daemon threads used to compare large files.
++     */
++    private static final class ComparerThreadFactory implements ThreadFactory {
++
++        private final AtomicInteger counter = new AtomicInteger();
++
++        @Override
++        public Thread newThread(final Runnable runnable) {
++            final Thread thread = new Thread(runnable, "commons-io-file-content-comparer-" + counter.incrementAndGet());
++            thread.setDaemon(true);
++            return thread;
++        }
++    }
++
++    /**
++     * Releases memory mappings on a background thread, so that the threads comparing files do not wait for the
++     * kernel to tear down the page tables of a mapping they are done with.
++     */
++    private static final class Unmapper {
++
++        private final BlockingQueue<ByteBuffer> queue = new LinkedBlockingQueue<>();
++        private final AtomicLong queued = new AtomicLong();
++        private final Thread thread;
++
++        Unmapper() {
++            thread = new Thread(this::run, "commons-io-file-content-unmapper");
++            thread.setDaemon(true);
++            thread.start();
++        }
++
++        /**
++         * Releases a mapping, now or as soon as the background thread gets to it.
++         *
++         * @param buffer the buffer to release, which must not be used afterwards.
++         */
++        void release(final MappedByteBuffer buffer) {
++            final long size = buffer.capacity();
++            if (queued.addAndGet(size) > MAX_QUEUED_BYTES || !queue.offer(buffer)) {
++                // The background thread is behind, do not pile up mappings.
++                queued.addAndGet(-size);
++                unmap(buffer);
++            }
++        }
++
++        private void run() {
++            while (true) {
++                try {
++                    final ByteBuffer buffer = queue.take();
++                    queued.addAndGet(-buffer.capacity());
++                    unmap(buffer);
++                } catch (final InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                    return;
++                } catch (final Throwable e) {
++                    // Keep releasing the mappings that are still queued.
++                }
++            }
++        }
++    }
++
++    /**
++     * Compares one range of two mappings on a pool thread.
++     */
++    private static final class RangeComparer implements Callable<Boolean> {
++
++        private final ByteBuffer buffer1;
++        private final ByteBuffer buffer2;
++        private final int offset;
++        private final int length;
++        private final AtomicBoolean difference;
++
++        RangeComparer(final ByteBuffer buffer1, final ByteBuffer buffer2, final int offset, final int length, final AtomicBoolean difference) {
++            this.buffer1 = buffer1;
++            this.buffer2 = buffer2;
++            this.offset = offset;
++            this.length = length;
++            this.difference = difference;
++        }
++
++        @Override
++        public Boolean call() {
++            return compareRanges(buffer1, buffer2, offset, length, difference);
++        }
++    }
++
++    /** Size of the byte arrays used when a file is read instead of mapped. */
++    private static final int BUFFER_SIZE = 64 * 1024;
++
++    /** Granularity at which a running comparison checks whether a difference was found in another range. */
++    private static final int CHECK_RANGE_SIZE = 1024 * 1024;
++
++    /** Number of leading bytes compared with plain reads before anything is memory-mapped. */
++    private static final int HEAD_SIZE = 64 * 1024;
++
++    /** Largest mapping created by one call to {@link FileChannel#map(FileChannel.MapMode, long, long)}. */
++    private static final int MAX_MAP_SIZE = 1 << 30;
++
++    /** Upper bound for the number of threads comparing one pair of files, the calling thread included. */
++    private static final int MAX_PARALLELISM = 4;
++
++    /** Files of at least this size are memory-mapped, smaller files are read. */
++    private static final long MIN_MAP_SIZE = 512 * 1024L;
++
++    /** Mapped files are split into concurrently compared ranges of at least this size. */
++    private static final int MIN_RANGE_SIZE = 512 * 1024;
++
++    /** Comparison result: the files differ. */
++    private static final int DIFFERENT = 0;
++
++    /** Comparison result: the files are equal. */
++    private static final int EQUAL = 1;
++
++    /** Comparison result: the contents could not be memory-mapped. */
++    private static final int UNMAPPABLE = -1;
++
++    /**
++     * Releases a memory-mapped buffer on demand, {@code null} when the platform does not allow it.
++     */
++    private static final MethodHandle UNMAP = findUnmap();
++
++    /** Upper bound for the bytes of the mappings waiting for the background thread to release them. */
++    private static final long MAX_QUEUED_BYTES = 256L * 1024 * 1024;
++
++    /** Lazily created pool of daemon threads shared by all comparisons. */
++    private static volatile ExecutorService executor;
++
++    /** Lazily created background thread releasing memory mappings. */
++    private static volatile Unmapper unmapper;
++
++    /**
++     * Compares the contents of two files of the given length.
++     *
++     * @param path1 the first file.
++     * @param path2 the second file.
++     * @param size  the length of both files.
++     * @return true if both files have the same content.
++     * @throws IOException if an I/O error occurs.
++     */
++    static boolean contentEquals(final Path path1, final Path path2, final long size) throws IOException {
++        try (FileChannel channel1 = FileChannel.open(path1, StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(path2, StandardOpenOption.READ)) {
++            if (UNMAP != null && size >= MIN_MAP_SIZE) {
++                // Files that differ from the start are told apart without mapping anything.
++                final int headSize = (int) Math.min(size, HEAD_SIZE);
++                if (!compareHead(channel1, channel2, headSize)) {
++                    return false;
++                }
++                final int result = compareMapped(channel1, channel2, headSize, size - headSize);
++                if (result == DIFFERENT) {
++                    return false;
++                }
++                if (result == EQUAL) {
++                    // A file may have grown while it was mapped: compare what is left, normally nothing.
++                    return compareRead(channel1, channel2, size, 0);
++                }
++                // The file system does not support memory mapping, read the files instead.
++            }
++            return compareRead(channel1, channel2, 0, size);
++        }
++    }
++
++    /**
++     * Compares the first bytes of two channels with plain reads.
++     *
++     * @param channel1 the first channel.
++     * @param channel2 the second channel.
++     * @param length   the number of bytes to compare.
++     * @return true if both channels hold the same first bytes.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean compareHead(final FileChannel channel1, final FileChannel channel2, final int length) throws IOException {
++        final byte[] array1 = IOUtils.byteArray(length);
++        final byte[] array2 = IOUtils.byteArray(length);
++        final int count1 = read(channel1, array1, 0, length);
++        final int count2 = read(channel2, array2, 0, length);
++        return count1 == count2 && Arrays.equals(array1, array2);
++    }
++
++    /**
++     * Compares the contents of two channels by memory-mapping them.
++     *
++     * @param channel1 the first channel.
++     * @param channel2 the second channel.
++     * @param offset   the position to start comparing at.
++     * @param length   the number of bytes to compare.
++     * @return {@link #EQUAL} or {@link #DIFFERENT}, or {@link #UNMAPPABLE} if the contents could not be mapped.
++     */
++    private static int compareMapped(final FileChannel channel1, final FileChannel channel2, final long offset, final long length) {
++        try {
++            long position = offset;
++            long remaining = length;
++            while (remaining > 0) {
++                final int mapSize = (int) Math.min(remaining, MAX_MAP_SIZE);
++                final int parallelism = Math.max(1, Math.min(MAX_PARALLELISM, Math.min(Runtime.getRuntime().availableProcessors(), mapSize / MIN_RANGE_SIZE)));
++                if (!compareMapped(channel1, channel2, position, mapSize, parallelism)) {
++                    return DIFFERENT;
++                }
++                position += mapSize;
++                remaining -= mapSize;
++            }
++            return EQUAL;
++        } catch (final IOException e) {
++            return UNMAPPABLE;
++        }
++    }
++
++    /**
++     * Maps one range of two channels and compares it, in concurrently compared sub-ranges when it is large enough.
++     *
++     * @param channel1    the first channel.
++     * @param channel2    the second channel.
++     * @param offset      the position of the range.
++     * @param length      the length of the range.
++     * @param parallelism the number of threads comparing the range, at least 1.
++     * @return true if both channels hold the same content in the given range.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean compareMapped(final FileChannel channel1, final FileChannel channel2, final long offset, final int length,
++            final int parallelism) throws IOException {
++        final AtomicBoolean difference = new AtomicBoolean();
++        MappedByteBuffer buffer1 = null;
++        MappedByteBuffer buffer2 = null;
++        // The mappings are only released here when every pool thread is known to be done with them: a thread that is
++        // still reading a released mapping would crash the virtual machine.
++        boolean released = false;
++        try {
++            buffer1 = channel1.map(FileChannel.MapMode.READ_ONLY, offset, length);
++            buffer2 = channel2.map(FileChannel.MapMode.READ_ONLY, offset, length);
++            final int rangeSize = length / parallelism;
++            final List<Future<Boolean>> futures = new ArrayList<>(parallelism - 1);
++            for (int index = 1; index < parallelism; index++) {
++                final int rangeOffset = index * rangeSize;
++                final int rangeLength = index == parallelism - 1 ? length - rangeOffset : rangeSize;
++                futures.add(executor().submit(new RangeComparer(buffer1, buffer2, rangeOffset, rangeLength, difference)));
++            }
++            // The calling thread compares the first range itself.
++            boolean equal = compareRanges(buffer1, buffer2, 0, rangeSize, difference);
++            for (final Future<Boolean> future : futures) {
++                // Always wait for every range, also after a difference was found.
++                equal &= future.get();
++            }
++            released = true;
++            return equal;
++        } catch (final InterruptedException e) {
++            difference.set(true);
++            Thread.currentThread().interrupt();
++            throw new InterruptedIOException("Interrupted while comparing file contents");
++        } catch (final ExecutionException e) {
++            difference.set(true);
++            throw toIOException(e.getCause());
++        } finally {
++            if (released) {
++                release(buffer1);
++                release(buffer2);
++            }
++        }
++    }
++
++    /**
++     * Compares one range of two mappings, stopping early when a difference was found elsewhere.
++     *
++     * @param buffer1    the first mapping.
++     * @param buffer2    the second mapping.
++     * @param offset     the offset of the range.
++     * @param length     the length of the range.
++     * @param difference set when a difference is found, in this or in another range.
++     * @return true if both mappings hold the same content in the given range.
++     */
++    private static boolean compareRanges(final ByteBuffer buffer1, final ByteBuffer buffer2, final int offset, final int length,
++            final AtomicBoolean difference) {
++        final int end = offset + length;
++        for (int index = offset; index < end; index += CHECK_RANGE_SIZE) {
++            if (difference.get()) {
++                return false;
++            }
++            final int checkSize = Math.min(CHECK_RANGE_SIZE, end - index);
++            if (!slice(buffer1, index, checkSize).equals(slice(buffer2, index, checkSize))) {
++                difference.set(true);
++                return false;
++            }
++        }
++        return true;
++    }
++
++    /**
++     * Compares the contents of two channels from a given position until both reach their end of stream.
++     *
++     * @param channel1  the first channel.
++     * @param channel2  the second channel.
++     * @param position  the position to start reading at.
++     * @param remaining the number of bytes expected from the given position.
++     * @return true if both channels hold the same content from the given position to their end of stream.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean compareRead(final FileChannel channel1, final FileChannel channel2, final long position, final long remaining)
++            throws IOException {
++        // Ask for one byte more than expected to notice a file that is longer than its attributes said.
++        int capacity = (int) Math.min(remaining + 1, BUFFER_SIZE);
++        byte[] array1 = IOUtils.byteArray(capacity);
++        byte[] array2 = IOUtils.byteArray(capacity);
++        long offset = position;
++        while (true) {
++            final int count1 = read(channel1, array1, offset, capacity);
++            final int count2 = read(channel2, array2, offset, capacity);
++            // Comparing the whole arrays is safe although only the first count1 bytes were read: the bytes past
++            // count1 are equal in both arrays, either because they were never written, or because the previous
++            // iteration compared them successfully.
++            if (count1 != count2 || !Arrays.equals(array1, array2)) {
++                return false;
++            }
++            if (count1 < capacity) {
++                // Both channels reported their end of stream after the same number of bytes.
++                return true;
++            }
++            offset += count1;
++            if (capacity < BUFFER_SIZE) {
++                // A file is longer than expected, continue with full-sized buffers.
++                capacity = BUFFER_SIZE;
++                array1 = IOUtils.byteArray(capacity);
++                array2 = IOUtils.byteArray(capacity);
++            }
++        }
++    }
++
++    /**
++     * Gets the pool of daemon threads used to compare large files, creating it on first use.
++     *
++     * @return the shared executor service.
++     */
++    private static ExecutorService executor() {
++        ExecutorService service = executor;
++        if (service == null) {
++            synchronized (FileContentComparer.class) {
++                service = executor;
++                if (service == null) {
++                    // The calling thread compares one range itself, the pool handles the others.
++                    final int threads = Math.max(1, Math.min(MAX_PARALLELISM, Runtime.getRuntime().availableProcessors()) - 1);
++                    final ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
++                        new ComparerThreadFactory());
++                    // Do not keep idle threads around.
++                    pool.allowCoreThreadTimeOut(true);
++                    executor = service = pool;
++                }
++            }
++        }
++        return service;
++    }
++
++    /**
++     * Looks up a way to release a memory-mapped buffer without waiting for the garbage collector.
++     * <p>
++     * A mapping is not part of the Java heap: a program that compares many large files in a loop would otherwise keep
++     * all of them mapped until the next garbage collection, which is rare in a program that allocates little. Mapping
++     * files is therefore only worthwhile when the mapping can be released right away.
++     * </p>
++     *
++     * @return a method handle taking a {@link ByteBuffer}, or null if the platform does not offer one.
++     */
++    private static MethodHandle findUnmap() {
++        try {
++            // Java 9 and above.
++            final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
++            final Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
++            theUnsafe.setAccessible(true);
++            return MethodHandles.publicLookup().unreflect(unsafeClass.getMethod("invokeCleaner", ByteBuffer.class)).bindTo(theUnsafe.get(null));
++        } catch (final ReflectiveOperationException | RuntimeException | LinkageError e) {
++            try {
++                // Java 8: sun.nio.ch.DirectBuffer.cleaner().clean().
++                final MethodHandle cleaner = MethodHandles.publicLookup().unreflect(Class.forName("sun.nio.ch.DirectBuffer").getMethod("cleaner"));
++                return MethodHandles.filterReturnValue(cleaner, MethodHandles.publicLookup().unreflect(Class.forName("sun.misc.Cleaner").getMethod("clean")));
++            } catch (final ReflectiveOperationException | RuntimeException | LinkageError e2) {
++                return null;
++            }
++        }
++    }
++
++    /**
++     * Reads up to {@code length} bytes from a channel at a given position, until the array is full or the end of the
++     * file is reached. The position of the channel is left untouched.
++     *
++     * @param channel  the channel to read.
++     * @param array    the destination array.
++     * @param position the position to read at.
++     * @param length   the number of bytes to read.
++     * @return the number of bytes read, less than {@code length} at the end of the file.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static int read(final FileChannel channel, final byte[] array, final long position, final int length) throws IOException {
++        final ByteBuffer buffer = ByteBuffer.wrap(array, 0, length);
++        int count = 0;
++        while (buffer.hasRemaining()) {
++            final int read = channel.read(buffer, position + count);
++            if (read == IOUtils.EOF) {
++                break;
++            }
++            count += read;
++        }
++        return count;
++    }
++
++    /**
++     * Gets a view of a range of a buffer, without copying its content.
++     *
++     * @param buffer the buffer to slice.
++     * @param offset the offset of the range.
++     * @param length the length of the range.
++     * @return a new buffer sharing the content of the given range.
++     */
++    private static ByteBuffer slice(final ByteBuffer buffer, final int offset, final int length) {
++        final ByteBuffer slice = buffer.duplicate();
++        slice.position(offset);
++        slice.limit(offset + length);
++        return slice;
++    }
++
++    /**
++     * Wraps the cause of a failed comparison in an I/O exception, unless it already is one.
++     *
++     * @param cause the cause of the failure.
++     * @return the exception to throw.
++     */
++    private static IOException toIOException(final Throwable cause) {
++        if (cause instanceof IOException) {
++            return (IOException) cause;
++        }
++        if (cause instanceof RuntimeException) {
++            throw (RuntimeException) cause;
++        }
++        if (cause instanceof Error) {
++            throw (Error) cause;
++        }
++        return new IOException(cause);
++    }
++
++    /**
++     * Releases a memory mapping, on the background thread when there is one.
++     *
++     * @param buffer the buffer to release, which must not be used afterwards.
++     */
++    private static void release(final MappedByteBuffer buffer) {
++        final Unmapper instance = unmapper();
++        if (instance != null) {
++            instance.release(buffer);
++        } else {
++            unmap(buffer);
++        }
++    }
++
++    /**
++     * Gets the background thread releasing memory mappings, creating it on first use.
++     *
++     * @return the shared unmapper, or null if no background thread could be created.
++     */
++    private static Unmapper unmapper() {
++        Unmapper instance = unmapper;
++        if (instance == null) {
++            synchronized (FileContentComparer.class) {
++                instance = unmapper;
++                if (instance == null) {
++                    try {
++                        unmapper = instance = new Unmapper();
++                    } catch (final Throwable e) {
++                        // The thread that compared the files releases the mappings itself.
++                        return null;
++                    }
++                }
++            }
++        }
++        return instance;
++    }
++
++    /**
++     * Releases a memory-mapped buffer, instead of leaving it to the garbage collector.
++     *
++     * @param buffer the buffer to release, which must not be used afterwards.
++     */
++    private static void unmap(final ByteBuffer buffer) {
++        try {
++            UNMAP.invoke(buffer);
++        } catch (final Throwable e) {
++            // Nothing else can be done here, the mapping is released when the buffer is garbage collected.
++        }
++    }
++
++    private FileContentComparer() {
++        // no instances
++    }
++}
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..11df4b3 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -40,6 +40,7 @@
+ import java.nio.file.FileVisitOption;
+ import java.nio.file.FileVisitResult;
+ import java.nio.file.Files;
++import java.nio.file.InvalidPathException;
+ import java.nio.file.LinkOption;
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+@@ -371,32 +372,28 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+         if (file1 == null || file2 == null) {
+             return false;
+         }
+-        final boolean file1Exists = file1.exists();
+-        if (file1Exists != file2.exists()) {
+-            return false;
+-        }
+-
+-        if (!file1Exists) {
++        // One file system lookup per file provides existence, file type, length and file identity.
++        final BasicFileAttributes attributes1 = readAttributes(file1);
++        final BasicFileAttributes attributes2 = readAttributes(file2);
++        if (attributes1 == null || attributes2 == null) {
+             // two not existing files are equal
+-            return true;
++            return attributes1 == null && attributes2 == null;
+         }
+ 
+-        requireFile(file1, "file1");
+-        requireFile(file2, "file2");
++        requireFile(file1, attributes1, "file1");
++        requireFile(file2, attributes2, "file2");
+ 
+-        if (file1.length() != file2.length()) {
++        if (attributes1.size() != attributes2.size()) {
+             // lengths differ, cannot be equal
+             return false;
+         }
+ 
+-        if (file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
++        if (isSameFile(file1, attributes1, file2, attributes2)) {
+             // same file
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
+-        }
++        return FileContentComparer.contentEquals(file1.toPath(), file2.toPath(), attributes1.size());
+     }
+ 
+     /**
+@@ -1942,6 +1939,28 @@ public static boolean isRegularFile(final File file, final LinkOption... options
+         return file != null && Files.isRegularFile(file.toPath(), options);
+     }
+ 
++    /**
++     * Tests whether two files are the same file, based on attributes already read from the file system.
++     *
++     * @param file1       The first file.
++     * @param attributes1 The attributes of the first file.
++     * @param file2       The second file.
++     * @param attributes2 The attributes of the second file.
++     * @return true if both files refer to the same file.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean isSameFile(final File file1, final BasicFileAttributes attributes1, final File file2,
++        final BasicFileAttributes attributes2) throws IOException {
++        final Object key1 = attributes1.fileKey();
++        final Object key2 = attributes2.fileKey();
++        if (key1 != null && key2 != null) {
++            // Hard links and symbolic links to the same file have the same key, and so does the same file under two names.
++            return key1.equals(key2);
++        }
++        // Not all file systems provide a file key, compare the canonical paths instead.
++        return file1.getCanonicalFile().equals(file2.getCanonicalFile());
++    }
++
+     /**
+      * Tests whether the specified file is a symbolic link rather than an actual file.
+      * <p>
+@@ -2566,6 +2585,21 @@ public static FileOutputStream openOutputStream(final File file, final boolean a
+         return new FileOutputStream(file, append);
+     }
+ 
++    /**
++     * Reads the attributes of a file, in a single file system lookup.
++     *
++     * @param file the file to read the attributes of.
++     * @return the attributes of the given file, or null if the file does not exist or cannot be accessed, like
++     *         {@link File#exists()}.
++     */
++    private static BasicFileAttributes readAttributes(final File file) {
++        try {
++            return Files.readAttributes(file.toPath(), BasicFileAttributes.class);
++        } catch (final IOException | InvalidPathException e) {
++            return null;
++        }
++    }
++
+     /**
+      * Reads the contents of a file into a byte array.
+      * The file is always closed.
+@@ -2821,6 +2855,22 @@ private static File requireFile(final File file, final String name) {
+         return file;
+     }
+ 
++    /**
++     * Requires that the given {@link File} is a file, based on attributes already read from the file system.
++     *
++     * @param file       The {@link File} to check.
++     * @param attributes The attributes of the file to check.
++     * @param name       The parameter name to use in the exception message.
++     * @return the given file.
++     * @throws IllegalArgumentException if the given {@link File} is not a file.
++     */
++    private static File requireFile(final File file, final BasicFileAttributes attributes, final String name) {
++        if (!attributes.isRegularFile()) {
++            throw new IllegalArgumentException("Parameter '" + name + "' is not a file: " + file);
++        }
++        return file;
++    }
++
+     /**
+      * Requires parameter attributes for a file copy operation.
+      *
+diff --git a/src/main/java/org/apache/commons/io/IOUtils.java b/src/main/java/org/apache/commons/io/IOUtils.java
+index 8c8a915..7527635 100644
+--- a/src/main/java/org/apache/commons/io/IOUtils.java
++++ b/src/main/java/org/apache/commons/io/IOUtils.java
+@@ -911,35 +911,18 @@ public static boolean contentEquals(final InputStream input1, final InputStream
+         final byte[] array1 = getScratchByteArray();
+         // allocate another
+         final byte[] array2 = byteArray();
+-        int pos1;
+-        int pos2;
+-        int count1;
+-        int count2;
+         while (true) {
+-            pos1 = 0;
+-            pos2 = 0;
+-            for (int index = 0; index < DEFAULT_BUFFER_SIZE; index++) {
+-                if (pos1 == index) {
+-                    do {
+-                        count1 = input1.read(array1, pos1, DEFAULT_BUFFER_SIZE - pos1);
+-                    } while (count1 == 0);
+-                    if (count1 == EOF) {
+-                        return pos2 == index && input2.read() == EOF;
+-                    }
+-                    pos1 += count1;
+-                }
+-                if (pos2 == index) {
+-                    do {
+-                        count2 = input2.read(array2, pos2, DEFAULT_BUFFER_SIZE - pos2);
+-                    } while (count2 == 0);
+-                    if (count2 == EOF) {
+-                        return pos1 == index && input1.read() == EOF;
+-                    }
+-                    pos2 += count2;
+-                }
+-                if (array1[index] != array2[index]) {
+-                    return false;
+-                }
++            final int count1 = read(input1, array1);
++            final int count2 = read(input2, array2);
++            // Comparing the whole arrays is safe although only the first count1 bytes were read: the bytes past
++            // count1 are equal in both arrays, either because they were never written, or because the previous
++            // iteration compared them successfully. Arrays.equals is a JVM intrinsic comparing machine words.
++            if (count1 != count2 || !Arrays.equals(array1, array2)) {
++                return false;
++            }
++            if (count1 < DEFAULT_BUFFER_SIZE) {
++                // Both streams reported their end of stream after the same number of bytes.
++                return true;
+             }
+         }
+     }
+@@ -982,35 +965,18 @@ public static boolean contentEquals(final Reader input1, final Reader input2) th
+         final char[] array1 = getScratchCharArray();
+         // but allocate another
+         final char[] array2 = charArray();
+-        int pos1;
+-        int pos2;
+-        int count1;
+-        int count2;
+         while (true) {
+-            pos1 = 0;
+-            pos2 = 0;
+-            for (int index = 0; index < DEFAULT_BUFFER_SIZE; index++) {
+-                if (pos1 == index) {
+-                    do {
+-                        count1 = input1.read(array1, pos1, DEFAULT_BUFFER_SIZE - pos1);
+-                    } while (count1 == 0);
+-                    if (count1 == EOF) {
+-                        return pos2 == index && input2.read() == EOF;
+-                    }
+-                    pos1 += count1;
+-                }
+-                if (pos2 == index) {
+-                    do {
+-                        count2 = input2.read(array2, pos2, DEFAULT_BUFFER_SIZE - pos2);
+-                    } while (count2 == 0);
+-                    if (count2 == EOF) {
+-                        return pos1 == index && input1.read() == EOF;
+-                    }
+-                    pos2 += count2;
+-                }
+-                if (array1[index] != array2[index]) {
+-                    return false;
+-                }
++            final int count1 = read(input1, array1);
++            final int count2 = read(input2, array2);
++            // Comparing the whole arrays is safe although only the first count1 characters were read: the characters
++            // past count1 are equal in both arrays, either because they were never written, or because the previous
++            // iteration compared them successfully. Arrays.equals is a JVM intrinsic comparing machine words.
++            if (count1 != count2 || !Arrays.equals(array1, array2)) {
++                return false;
++            }
++            if (count1 < DEFAULT_BUFFER_SIZE) {
++                // Both readers reported their end of stream after the same number of characters.
++                return true;
+             }
+         }
+     }

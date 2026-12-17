@@ -1,0 +1,618 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index d686a37..36346b3 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -366,66 +366,457 @@ public suspend fun ByteReadChannel.discard(max: Long = Long.MAX_VALUE): Long {
+  * @return `true` if a new line separator was found or max bytes appended. `false` if no new line separator and no bytes read.
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+-@OptIn(InternalAPI::class, InternalIoApi::class)
+-public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
++public suspend inline fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = Int.MAX_VALUE): Boolean {
++    // Inline so a caller that pulls a line at a time does not allocate a continuation per line.
++    // [max] is unused once a delimiter is already buffered, which is the case this handles.
++    if (max == Int.MAX_VALUE && out is StringBuilder && tryConsumeLine(out) > 0) return true
++    return readUTF8LineToSlow(out, max)
++}
++
++@PublishedApi
++@OptIn(InternalAPI::class)
++internal fun ByteReadChannel.tryConsumeLine(out: StringBuilder): Int {
++    val src = readBuffer
++    if (src.exhausted()) return 0
++    return src.buffer.consumeDelimitedLine(out)
++}
++
++@PublishedApi
++@OptIn(InternalAPI::class)
++internal suspend fun ByteReadChannel.readUTF8LineToSlow(out: Appendable, max: Int): Boolean {
+     if (readBuffer.exhausted()) awaitContent()
+-    if (isClosedForRead) return false
++    if (isClosedForRead && readBuffer.exhausted()) return false
+ 
+     var consumed = 0
+-    while (!isClosedForRead) {
+-        awaitContent()
++    while (true) {
++        val src = readBuffer
++        if (src.exhausted()) {
++            if (isClosedForRead) break
++            if (!awaitContent() && readBuffer.exhausted()) break
++            continue
++        }
++        val step = src.drainLine(out, consumed, max)
++        when (step and LINE_STEP_MASK) {
++            LINE_STEP_DONE -> return true
++            LINE_STEP_NEED_LF -> {
++                if (src.exhausted() && !isClosedForRead) awaitContent()
++                val next = readBuffer
++                if (!next.exhausted() && next.buffer[0] == BYTE_LF) next.discard(1)
++                return true
++            }
++            LINE_STEP_NEED_DATA -> {
++                // The buffered tail is an incomplete UTF-8 sequence. `awaitContent(1)` would
++                // return immediately because those bytes are already buffered, so wait until
++                // at least one more byte arrives (or the channel closes).
++                val keep = ((step ushr LINE_STEP_KEEP_SHIFT) and LINE_STEP_KEEP_MASK).toInt()
++                consumed = (step and LINE_STEP_CONSUMED_MASK).toInt()
++                if (!awaitContent(keep + 1)) {
++                    val rest = readBuffer
++                    if (!rest.exhausted()) appendUtf8Line(out, rest, rest.remaining)
++                    return true
++                }
++            }
++            else -> consumed = (step and LINE_STEP_CONSUMED_MASK).toInt()
++        }
++    }
++    return true
++}
+ 
+-        val cr = readBuffer.indexOf('\r'.code.toByte())
+-        val lf = readBuffer.indexOf('\n'.code.toByte())
++// Packed result of a single forward scan that stops at the first CR or LF.
++// Scanning the whole buffer (indexOf('\r') on an LF-only payload) is quadratic in the
++// number of lines when many lines share one read buffer.
++private const val LINE_NOT_FOUND = -1L
++private const val CR_AT_END_MASK = 1L shl 62
++private const val CRLF_MASK = 1L shl 63
++private const val INDEX_MASK = (1L shl 62) - 1
++private const val BYTE_CR: Byte = 13
++private const val BYTE_LF: Byte = 10
++
++// drainLine result: bits 62-63 are the status, low 32 bits the updated byte count when continuing.
++// NEED_DATA also stores the number of buffered trailing bytes (1..3) at bits 32-33.
++private const val LINE_STEP_DONE = 0L
++private const val LINE_STEP_CONTINUE = 1L shl 62
++private const val LINE_STEP_NEED_LF = 2L shl 62
++private const val LINE_STEP_NEED_DATA = 3L shl 62
++private const val LINE_STEP_MASK = 3L shl 62
++private const val LINE_STEP_KEEP_SHIFT = 32
++private const val LINE_STEP_KEEP_MASK = 3L
++private const val LINE_STEP_CONSUMED_MASK = 0xffffffffL
+ 
+-        // No new line separator
+-        if (cr == -1L && lf == -1L) {
+-            if (max == Int.MAX_VALUE) {
+-                val value = readBuffer.readString()
+-                out.append(value)
+-            } else {
+-                val count = minOf(max - consumed, readBuffer.remaining.toInt())
+-                consumed += count
+-                out.append(readBuffer.readString(count.toLong()))
++/**
++ * Bytes to copy out of the buffer before the delimiter.
++ *
++ * Preserves historical behaviour: when [max] is not [Int.MAX_VALUE] and a delimiter is
++ * already buffered, the limit is not applied (the whole line is returned). The limit is
++ * only enforced while no delimiter is present. When [max] is [Int.MAX_VALUE], [consumed]
++ * stays 0, so this is just [index].
++ */
++private fun lineByteCount(index: Long, consumed: Int, max: Int): Long =
++    if (max != Int.MAX_VALUE) index else minOf(max - consumed, index.toInt()).toLong()
+ 
+-                if (consumed == max) throw TooLongLineException("Line exceeds limit of $max characters")
+-            }
++/**
++ * If the head segment holds a full CR/LF/CRLF-terminated line, append it and return the
++ * number of bytes consumed, including the delimiter. Returns 0 when the line is incomplete,
++ * malformed UTF-8, or the segment ends on a bare CR (the caller distinguishes CR from CRLF).
++ *
++ * A delimiter already in the buffer means [max] does not apply, so this is safe for every limit.
++ */
++@OptIn(UnsafeIoApi::class, InternalIoApi::class)
++@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
++private fun Buffer.consumeDelimitedLine(out: StringBuilder): Int {
++    // readFromHead takes a capturing lambda and boxes the segment bounds, which allocates
++    // once per line. The head segment is the same view that call would expose.
++    val seg = head ?: return 0
++    val start = seg.pos
++    val end = seg.limit
++    if (start >= end) return 0
++    val n = copyDelimitedLine(out, seg.dataAsByteArray(true), start, end)
++    if (n <= 0) return 0
++    advanceWithinHead(n)
++    return n
++}
+ 
+-            continue
++@PublishedApi
++@OptIn(UnsafeIoApi::class, InternalIoApi::class)
++@Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
++internal fun Buffer.advanceWithinHead(n: Int) {
++    val seg = head
++    if (seg != null) {
++        val next = seg.pos + n
++        // Stay on this segment. Crossing the limit recycles it, which [skip] already does.
++        if (next >= 0 && next < seg.limit) {
++            seg.pos = next
++            sizeMut -= n.toLong()
++            return
+         }
++    }
++    skip(n.toLong())
++}
+ 
+-        // CRLF fully in buffer
+-        if (cr >= 0 && lf == cr + 1) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(2)
+-            return true
++private fun copyDelimitedLine(out: StringBuilder, data: ByteArray, start: Int, end: Int): Int {
++    // Bound the loop by the array length so the per-byte load does not re-check it.
++    // CR and CRLF stay in this loop; only a non-ASCII byte takes the slower decoder.
++    val limit = if (end < data.size) end else data.size
++    var i = start
++    while (i < limit) {
++        val b = data[i]
++        if (b == BYTE_LF) {
++            if (i > start) out.appendTrustedAscii(data, start, i)
++            return i - start + 1
++        }
++        if (b == BYTE_CR) {
++            // A CR at the end of the segment may be the first half of a CRLF. The caller
++            // reads one more byte before deciding.
++            if (i + 1 >= limit) return 0
++            if (i > start) out.appendTrustedAscii(data, start, i)
++            return if (data[i + 1] == BYTE_LF) i - start + 2 else i - start + 1
+         }
++        if (b < 0) return finishSpecialLine(out, data, start, i, end)
++        i++
++    }
++    return 0
++}
+ 
+-        // CR in buffer before LF
+-        if (cr >= 0 && (lf == -1L || cr < lf)) {
+-            val count = if (max != Int.MAX_VALUE) cr else minOf(max - consumed, cr.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == cr) readBuffer.discard(1)
++private fun finishSpecialLine(out: StringBuilder, data: ByteArray, content: Int, at: Int, end: Int): Int {
++    var i = at
++    var nonAscii = data[at] < 0
++    while (i < end) {
++        val b = data[i]
++        if (b == BYTE_LF || b == BYTE_CR) {
++            if (b == BYTE_CR && i + 1 >= end) return 0
++            if (nonAscii && !isValidUtf8(data, content, i)) return 0
++            if (i > content) {
++                if (nonAscii) out.append(data.decodeToString(content, i, false))
++                else out.appendTrustedAscii(data, content, i)
++            }
++            val delim = if (b == BYTE_CR && data[i + 1] == BYTE_LF) 2 else 1
++            return i - content + delim
++        }
++        if (b < 0) nonAscii = true
++        i++
++    }
++    return 0
++}
+ 
+-            // Check if LF follows CR after awaiting
+-            if (readBuffer.exhausted()) awaitContent()
+-            if (readBuffer.buffer[0] == '\n'.code.toByte()) {
+-                readBuffer.discard(1)
++/**
++ * Bytes at the end of [this] that start a UTF-8 sequence but do not finish it (1..3), or 0 when
++ * the buffer ends on a character boundary or the tail cannot be a well-formed prefix.
++ * Only the last four bytes matter; a longer run of continuation bytes is already ill-formed.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.incompleteUtf8Tail(): Int {
++    var count = 0
++    var b0 = 0
++    var b1 = 0
++    var b2 = 0
++    var b3 = 0
++    UnsafeBufferOperations.forEachSegment(this) { ctx, segment ->
++        ctx.withData(segment) { data, pos, limit ->
++            var i = pos
++            while (i < limit) {
++                b0 = b1
++                b1 = b2
++                b2 = b3
++                b3 = data[i].toInt() and 0xFF
++                i++
+             }
++            count += limit - pos
++        }
++    }
++    if (count == 0 || (b3 and 0x80) == 0) return 0
++    val window = if (count < 4) count else 4
++    var cont = 0
++    var idx = 0
++    while (idx < window) {
++        val byte = when (idx) {
++            0 -> b3
++            1 -> b2
++            2 -> b1
++            else -> b0
++        }
++        if ((byte and 0xC0) != 0x80) break
++        cont++
++        idx++
++    }
++    if (idx >= window) return 0
++    val lead = when (idx) {
++        0 -> b3
++        1 -> b2
++        2 -> b1
++        else -> b0
++    }
++    val need = when {
++        (lead and 0xE0) == 0xC0 -> 2
++        (lead and 0xF0) == 0xE0 -> 3
++        (lead and 0xF8) == 0xF0 -> 4
++        else -> return 0
++    }
++    val have = cont + 1
++    return if (have < need) have else 0
++}
+ 
+-            return true
++/**
++ * Consume one line, or the currently buffered part of one, without suspending.
++ * Returns [LINE_STEP_DONE], [LINE_STEP_NEED_LF], or [LINE_STEP_CONTINUE] or-ed with the
++ * updated consumed count.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Source.drainLine(out: Appendable, consumed: Int, max: Int): Long {
++    // A delimiter already buffered completes the line and ignores [max] (historical behaviour).
++    if (out is StringBuilder && buffer.consumeDelimitedLine(out) > 0) return LINE_STEP_DONE
++
++    val buf = buffer
++    val packed = buf.findLineEnd()
++    if (packed == LINE_NOT_FOUND) {
++        // No delimiter in the bytes currently buffered. A streaming source may still have
++        // more bytes upstream; pull those before treating this as the tail of a line.
++        // A plain Buffer (ByteChannel's read buffer) cannot pull, matching indexOf.
++        val size = buf.size
++        if (size > 0 && request(size + 1) && buffer.size > size) {
++            return LINE_STEP_CONTINUE or consumed.toLong()
++        }
++        if (max == Int.MAX_VALUE) {
++            // A multibyte character may straddle this buffer and the next read. Decoding the
++            // incomplete tail now would emit a replacement character and then decode the
++            // continuation bytes as extra characters once they arrive.
++            val keep = if (size > 0L) buf.incompleteUtf8Tail() else 0
++            val take = size - keep
++            if (take > 0L) appendUtf8Line(out, this, take)
++            if (keep > 0) {
++                return LINE_STEP_NEED_DATA or (keep.toLong() shl LINE_STEP_KEEP_SHIFT) or consumed.toLong()
++            }
++            return LINE_STEP_CONTINUE or consumed.toLong()
+         }
++        val count = minOf(max - consumed, size.toInt())
++        if (count > 0) {
++            appendUtf8Line(out, this, count.toLong())
++        }
++        val updated = consumed + count
++        if (updated == max) throw TooLongLineException("Line exceeds limit of $max characters")
++        return LINE_STEP_CONTINUE or updated.toLong()
++    }
++
++    val crAtEnd = (packed and CR_AT_END_MASK) != 0L
++    val delimiter = if ((packed and CRLF_MASK) != 0L) 2 else 1
++    val index = packed and INDEX_MASK
++
++    // CR is the last buffered byte. More bytes may already be queued upstream; the caller
++    // suspends to tell CR from CRLF when they are not buffered yet.
++    if (crAtEnd) {
++        val size = buf.size
++        if (request(size + 1) && buffer.size > size) return LINE_STEP_CONTINUE or consumed.toLong()
++        val count = lineByteCount(index, consumed, max)
++        if (count > 0) appendUtf8Line(out, this, count)
++        if (count == index) {
++            discard(1)
++            return LINE_STEP_NEED_LF
++        }
++        return LINE_STEP_DONE
++    }
+ 
+-        // LF in buffer before CR
+-        if (lf >= 0) {
+-            val count = if (max != Int.MAX_VALUE) lf else minOf(max - consumed, lf.toInt()).toLong()
+-            out.append(readBuffer.readString(count))
+-            if (count == lf) readBuffer.discard(1)
+-            return true
++    val count = lineByteCount(index, consumed, max)
++    if (count > 0) appendUtf8Line(out, this, count)
++    if (count == index) discard(delimiter.toLong())
++    return LINE_STEP_DONE
++}
++
++/**
++ * Index of the first CR or LF in the bytes already buffered, or [LINE_NOT_FOUND].
++ * Does not read past [Buffer.size]. Bit 63 set means the break is a CRLF pair; bit 62 set
++ * means the break is a CR that is the last buffered byte (the following byte is not yet visible).
++ */
++@OptIn(UnsafeIoApi::class)
++private fun Buffer.findLineEnd(): Long {
++    if (exhausted()) return LINE_NOT_FOUND
++    var offset = 0L
++    // Index of a CR that ended its segment; the next segment decides CR vs CRLF.
++    var crAtSegmentEnd = -1L
++    UnsafeBufferOperations.forEachSegment(this) { ctx, segment ->
++        ctx.withData(segment) { data, pos, limit ->
++            if (crAtSegmentEnd >= 0L) {
++                if (pos < limit) {
++                    return if (data[pos] == BYTE_LF) crAtSegmentEnd or CRLF_MASK else crAtSegmentEnd
++                }
++            } else {
++                var i = pos
++                while (i < limit) {
++                    val b = data[i]
++                    if (b == BYTE_LF) return offset + (i - pos)
++                    if (b == BYTE_CR) {
++                        val index = offset + (i - pos)
++                        if (i + 1 < limit) {
++                            return if (data[i + 1] == BYTE_LF) index or CRLF_MASK else index
++                        }
++                        crAtSegmentEnd = index
++                        break
++                    }
++                    i++
++                }
++                if (crAtSegmentEnd < 0L) offset += (limit - pos).toLong()
++            }
+         }
+     }
++    if (crAtSegmentEnd >= 0L) return crAtSegmentEnd or CR_AT_END_MASK
++    return LINE_NOT_FOUND
++}
+ 
++/**
++ * Decode [byteCount] buffered UTF-8 bytes into [out] and consume them.
++ * ASCII lines written to a [StringBuilder] are appended directly (no intermediate String).
++ * Well-formed UTF-8 uses the platform decoder, which matches kotlinx-io on valid input;
++ * malformed sequences fall back to kotlinx-io so replacement characters stay identical.
++ */
++@OptIn(UnsafeIoApi::class)
++private fun appendUtf8Line(out: Appendable, src: Source, byteCount: Long) {
++    if (byteCount <= 0L) return
++    val buf = src.buffer
++    if (byteCount <= Int.MAX_VALUE && !buf.exhausted()) {
++        val taken = UnsafeBufferOperations.readFromHead(buf) { data, start, end ->
++            if (byteCount > (end - start).toLong()) return@readFromHead 0
++            val last = start + byteCount.toInt()
++            if (out is StringBuilder && appendAsciiTo(out, data, start, last)) {
++                byteCount.toInt()
++            } else if (isValidUtf8(data, start, last)) {
++                out.append(data.decodeToString(start, last))
++                byteCount.toInt()
++            } else {
++                0
++            }
++        }
++        if (taken > 0) return
++    }
++    out.append(src.readString(byteCount))
++}
++
++/**
++ * @return false if a non-ASCII byte was found (nothing was appended).
++ * ASCII is appended as one Latin-1/UTF-8 string. Per-character [StringBuilder.append]
++ * grows and bounds-checks every byte, which dominated profiles.
++ */
++private fun appendAsciiTo(out: StringBuilder, data: ByteArray, start: Int, end: Int): Boolean {
++    var i = start
++    while (i < end) {
++        if (data[i] < 0) return false
++        i++
++    }
++    out.appendTrustedAscii(data, start, end)
++    return true
++}
++
++/**
++ * Append [data] in `[start, end)` to this builder. Every byte is ASCII (0..127), so the
++ * characters match in Latin-1 and UTF-8. The JVM copies them into a compact [StringBuilder];
++ * other platforms decode UTF-8.
++ */
++@PublishedApi
++internal expect fun StringBuilder.appendTrustedAscii(data: ByteArray, start: Int, end: Int)
++
++private fun isValidUtf8(data: ByteArray, start: Int, end: Int): Boolean {
++    var i = start
++    while (i < end) {
++        val b = data[i].toInt() and 0xFF
++        when {
++            b <= 0x7F -> i++
++            b in 0xC2..0xDF -> {
++                if (i + 1 >= end || (data[i + 1].toInt() and 0xC0) != 0x80) return false
++                i += 2
++            }
++            b == 0xE0 -> {
++                if (i + 2 >= end) return false
++                val b1 = data[i + 1].toInt() and 0xFF
++                if (b1 !in 0xA0..0xBF || (data[i + 2].toInt() and 0xC0) != 0x80) return false
++                i += 3
++            }
++            b in 0xE1..0xEC || b == 0xEE || b == 0xEF -> {
++                if (i + 2 >= end ||
++                    (data[i + 1].toInt() and 0xC0) != 0x80 ||
++                    (data[i + 2].toInt() and 0xC0) != 0x80
++                ) {
++                    return false
++                }
++                i += 3
++            }
++            b == 0xED -> {
++                if (i + 2 >= end) return false
++                val b1 = data[i + 1].toInt() and 0xFF
++                if (b1 !in 0x80..0x9F || (data[i + 2].toInt() and 0xC0) != 0x80) return false
++                i += 3
++            }
++            b == 0xF0 -> {
++                if (i + 3 >= end) return false
++                val b1 = data[i + 1].toInt() and 0xFF
++                if (b1 !in 0x90..0xBF ||
++                    (data[i + 2].toInt() and 0xC0) != 0x80 ||
++                    (data[i + 3].toInt() and 0xC0) != 0x80
++                ) {
++                    return false
++                }
++                i += 4
++            }
++            b in 0xF1..0xF3 -> {
++                if (i + 3 >= end ||
++                    (data[i + 1].toInt() and 0xC0) != 0x80 ||
++                    (data[i + 2].toInt() and 0xC0) != 0x80 ||
++                    (data[i + 3].toInt() and 0xC0) != 0x80
++                ) {
++                    return false
++                }
++                i += 4
++            }
++            b == 0xF4 -> {
++                if (i + 3 >= end) return false
++                val b1 = data[i + 1].toInt() and 0xFF
++                if (b1 !in 0x80..0x8F ||
++                    (data[i + 2].toInt() and 0xC0) != 0x80 ||
++                    (data[i + 3].toInt() and 0xC0) != 0x80
++                ) {
++                    return false
++                }
++                i += 4
++            }
++            else -> return false
++        }
++    }
+     return true
+ }
+ 
+diff --git a/ktor-io/jvm/src/io/ktor/utils/io/AsciiAppend.jvm.kt b/ktor-io/jvm/src/io/ktor/utils/io/AsciiAppend.jvm.kt
+new file mode 100644
+index 0000000..c2f1478
+--- /dev/null
++++ b/ktor-io/jvm/src/io/ktor/utils/io/AsciiAppend.jvm.kt
+@@ -0,0 +1,77 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++import java.lang.reflect.Field
++
++/**
++ * Compact [StringBuilder]s store Latin-1 bytes in [java.lang.AbstractStringBuilder]. ASCII is
++ * Latin-1, so a line can be copied in directly. [String] decoding would scan the bytes again,
++ * allocate a copy, and copy them a second time into the builder. The builder the caller hashes
++ * is still produced by [StringBuilder.toString].
++ *
++ * Field offsets are resolved by name. If the JDK layout is unfamiliar, appending falls back to
++ * the UTF-8 decoder so the result stays identical.
++ */
++@PublishedApi
++internal actual fun StringBuilder.appendTrustedAscii(data: ByteArray, start: Int, end: Int) {
++    val length = end - start
++    if (length <= 0) return
++    if (!AsciiAppend.append(this, data, start, length)) {
++        append(data.decodeToString(start, end))
++    }
++}
++
++@PublishedApi
++internal object AsciiAppend {
++    private val unsafe: sun.misc.Unsafe?
++    private val valueOffset: Long
++    private val coderOffset: Long
++    private val countOffset: Long
++
++    init {
++        var resolved: sun.misc.Unsafe? = null
++        var value = 0L
++        var coder = 0L
++        var count = 0L
++        try {
++            val field: Field = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe")
++            field.isAccessible = true
++            val instance = field.get(null) as sun.misc.Unsafe
++            val builder = Class.forName("java.lang.AbstractStringBuilder")
++            value = instance.objectFieldOffset(builder.getDeclaredField("value"))
++            coder = instance.objectFieldOffset(builder.getDeclaredField("coder"))
++            count = instance.objectFieldOffset(builder.getDeclaredField("count"))
++            resolved = instance
++        } catch (_: Throwable) {
++            resolved = null
++        }
++        unsafe = resolved
++        valueOffset = value
++        coderOffset = coder
++        countOffset = count
++    }
++
++    fun append(sb: StringBuilder, data: ByteArray, start: Int, length: Int): Boolean {
++        val u = unsafe ?: return false
++        // Subclasses may override append(); poking the superclass fields would skip that.
++        if (sb.javaClass != StringBuilder::class.java) return false
++        if (u.getByte(sb, coderOffset) != LATIN1) return false
++        var count = u.getInt(sb, countOffset)
++        var value = u.getObject(sb, valueOffset) as ByteArray
++        if (value.size - count < length) {
++            sb.ensureCapacity(count + length)
++            if (u.getByte(sb, coderOffset) != LATIN1) return false
++            count = u.getInt(sb, countOffset)
++            value = u.getObject(sb, valueOffset) as ByteArray
++            if (value.size - count < length) return false
++        }
++        System.arraycopy(data, start, value, count, length)
++        u.putInt(sb, countOffset, count + length)
++        return true
++    }
++
++    private const val LATIN1: Byte = 0
++}
+diff --git a/ktor-io/posix/src/io/ktor/utils/io/AsciiAppend.posix.kt b/ktor-io/posix/src/io/ktor/utils/io/AsciiAppend.posix.kt
+new file mode 100644
+index 0000000..c14dc7b
+--- /dev/null
++++ b/ktor-io/posix/src/io/ktor/utils/io/AsciiAppend.posix.kt
+@@ -0,0 +1,10 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++@PublishedApi
++internal actual fun StringBuilder.appendTrustedAscii(data: ByteArray, start: Int, end: Int) {
++    if (end > start) append(data.decodeToString(start, end))
++}
+diff --git a/ktor-io/src/jsAndWasmSharedMain/kotlin/io/ktor/utils/io/AsciiAppend.jsAndWasmShared.kt b/ktor-io/src/jsAndWasmSharedMain/kotlin/io/ktor/utils/io/AsciiAppend.jsAndWasmShared.kt
+new file mode 100644
+index 0000000..c14dc7b
+--- /dev/null
++++ b/ktor-io/src/jsAndWasmSharedMain/kotlin/io/ktor/utils/io/AsciiAppend.jsAndWasmShared.kt
+@@ -0,0 +1,10 @@
++/*
++ * Copyright 2014-2024 JetBrains s.r.o and contributors. Use of this source code is governed by the Apache 2.0 license.
++ */
++
++package io.ktor.utils.io
++
++@PublishedApi
++internal actual fun StringBuilder.appendTrustedAscii(data: ByteArray, start: Int, end: Int) {
++    if (end > start) append(data.decodeToString(start, end))
++}

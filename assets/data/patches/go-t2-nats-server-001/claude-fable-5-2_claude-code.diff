@@ -1,0 +1,336 @@
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..6a706f5 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3016,6 +3016,15 @@ loop:
+ 	return seq
+ }
+ 
++// When looking for the first message matching a sublist we do not know upfront
++// whether walking the block or consulting the fss will be cheaper, so we alternate
++// between the two. This is how much work the first round is allowed to do, each
++// following round is allowed firstMatchingMultiGrowth times more than the last.
++const (
++	firstMatchingMultiBudget = 32
++	firstMatchingMultiGrowth = 4
++)
++
+ // Find the first matching message against a sublist.
+ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+ 	mb.mu.Lock()
+@@ -3045,51 +3054,35 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
+ 
+-	// If the FSS state has fewer entries than sequences in the linear scan,
+-	// then use intersection instead as likely going to be cheaper. This will
+-	// often be the case with high numbers of deletes, as well as a smaller
+-	// number of subjects in the block.
+-	if uint64(mb.fss.Size()) < lseq-start {
+-		// If there are no subject matches then this is effectively no-op.
+-		hseq := uint64(math.MaxUint64)
+-		var ierr error
+-		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
+-			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+-				// mb is already loaded into the cache so should be fast-ish.
+-				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+-					return false
+-				}
+-			}
+-			first := max(start, ss.First)
+-			if first > ss.Last || first >= hseq {
+-				// The start cutoff is after the last sequence for this subject,
+-				// or we think we already know of a subject with an earlier msg
+-				// than our first seq for this subject.
+-				return true
+-			}
++	// A linear scan costs as much as the distance to the next matching message,
++	// which is cheap when the filters match a fair share of the block but could
++	// mean walking all of it. Intersecting with the fss tells us where each of
++	// the matching subjects start, and costs as much as the part of the subject
++	// tree that the filters can not rule out, which can be next to nothing for
++	// selective filters or every subject in the block for others.
++	// Since we can not tell which it will be, alternate between a linear scan
++	// that resumes where it left off and an intersection that gives up early,
++	// allowing each to do more work every round. That way we never do much
++	// more work than the cheaper of the two would have needed on its own.
++	seq, budget, bounded := start, firstMatchingMultiBudget, true
++
++	// If the cache is not loaded then ask the fss first, without restrictions,
++	// since nothing matching means we can avoid loading the block altogether.
++	scan := mb.cacheAlreadyLoaded()
++
++	// Used to inspect messages without copying them out of the cache.
++	var smv StoreMsg
++
++	for {
++		if scan {
+ 			// Need messages loaded from here on out.
+ 			if mb.cacheNotLoaded() {
+-				if ierr = mb.loadMsgsWithLock(); ierr != nil {
+-					return false
++				if err := mb.loadMsgsWithLock(); err != nil {
++					return nil, false, err
+ 				}
+ 				didLoad = true
+ 			}
+-			if sm == nil {
+-				sm = new(StoreMsg)
+-			}
+-			if first == ss.First {
+-				// If the start floor is below where this subject starts then we can
+-				// short-circuit, avoiding needing to scan for the next message.
+-				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+-					sm = fsm
+-					hseq = ss.First
+-				}
+-				return true
+-			}
+-			for seq := first; seq <= ss.Last; seq++ {
+-				// Otherwise we have a start floor that intersects where this subject
+-				// has messages in the block, so we need to walk up until we find a
+-				// message matching the subject.
++			for n := 0; seq <= lseq && (!bounded || n < budget); seq, n = seq+1, n+1 {
+ 				if mb.dmap.Exists(seq) {
+ 					// Optimisation to avoid calling cacheLookup which hits time.Now().
+ 					// Instead we will update it only once in a defer.
+@@ -3097,64 +3090,95 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 					continue
+ 				}
+ 				llseq := mb.llseq
+-				fsm, err := mb.cacheLookup(seq, sm)
++				csm, err := mb.cacheLookupNoCopy(seq, &smv)
+ 				if err != nil {
+ 					continue
+ 				}
+ 				updateLLTS = false // cacheLookup already updated it.
+-				if sl.HasInterest(fsm.subj) {
+-					hseq = seq
+-					sm = fsm
+-					break
+-				}
+-				// If we are here we did not match, so put the llseq back.
++				// Either way put the llseq back. If we did not match it should not
++				// move, and if we did the lookup below takes care of it.
+ 				mb.llseq = llseq
++				if !sl.HasInterest(csm.subj) {
++					continue
++				}
++				// This is the one, so look it up again but copy this time, since
++				// the above only references the cache.
++				fsm, err := mb.cacheLookup(seq, sm)
++				if err != nil {
++					continue
++				}
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++				return fsm, expireOk, nil
+ 			}
+-			return true
+-		})
+-		if ierr != nil {
+-			return nil, false, ierr
+-		}
+-		if hseq < uint64(math.MaxUint64) && sm != nil {
+-			return sm, didLoad && start == lseq, nil
+-		}
+-	} else {
+-		// Need messages loaded from here on out.
+-		if mb.cacheNotLoaded() {
+-			if err := mb.loadMsgsWithLock(); err != nil {
+-				return nil, false, err
++			if seq > lseq {
++				break
+ 			}
+-			didLoad = true
+-		}
+-		if sm == nil {
+-			sm = new(StoreMsg)
+ 		}
+ 
+-		for seq := start; seq <= lseq; seq++ {
+-			if mb.dmap.Exists(seq) {
+-				// Optimisation to avoid calling cacheLookup which hits time.Now().
+-				// Instead we will update it only once in a defer.
+-				updateLLTS = true
+-				continue
+-			}
+-			llseq := mb.llseq
+-			fsm, err := mb.cacheLookup(seq, sm)
+-			if err != nil {
+-				continue
+-			}
+-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-			updateLLTS = false // cacheLookup already updated it.
+-			if sl.HasInterest(fsm.subj) {
+-				return fsm, expireOk, nil
++		// No match so far and seq is where the linear scan will resume, see
++		// what the fss knows about matching messages from there onwards.
++		limit := math.MaxInt
++		if scan {
++			limit, budget = budget, budget*firstMatchingMultiGrowth
++		}
++		first, pending, complete, err := mb.firstMatchingMultiFromFss(sl, seq, limit)
++		if err != nil {
++			return nil, false, err
++		}
++		if pending {
++			// We know there is a match but not where, only the scan can tell.
++			bounded = false
++		} else if complete {
++			if first > lseq {
++				// Nothing matches from here on.
++				break
+ 			}
+-			// If we are here we did not match, so put the llseq back.
+-			mb.llseq = llseq
++			// No matching messages before first, so we can skip straight to it.
++			seq, bounded = first, false
+ 		}
++		scan = true
+ 	}
+ 
+ 	return nil, didLoad, ErrStoreMsgNotFound
+ }
+ 
++// Works out from the fss where the first message at or after start that matches the
++// sublist could be, inspecting at most limit nodes of the fss in doing so.
++// If pending is true there is a matching message at or after start but we do not
++// know where, since a matching subject has messages on either side of start.
++// Otherwise if complete is true then first is the sequence of the first matching
++// message, or past the last sequence of the block if there are no matches at all.
++// If neither is true we ran into the limit and could not tell.
++// Lock should be held.
++func (mb *msgBlock) firstMatchingMultiFromFss(sl *gsl.SimpleSublist, start uint64, limit int) (first uint64, pending, complete bool, err error) {
++	first = math.MaxUint64
++	complete = stree.IntersectGSLBounded(mb.fss, sl, limit, func(subj []byte, ss *SimpleState) bool {
++		if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
++			if err = mb.recalculateForSubj(bytesToString(subj), ss); err != nil {
++				return false
++			}
++		}
++		if start > ss.Last {
++			// The start cutoff is after the last sequence for this subject.
++			return true
++		}
++		if start > ss.First {
++			// The start cutoff intersects where this subject has messages in the
++			// block, so it has at least one more for us, but no way to know which.
++			// No point carrying on since nothing else here can tell us either.
++			pending = true
++			return false
++		}
++		first = min(first, ss.First)
++		// Can stop if this is the start cutoff itself, will not find an earlier one.
++		return first > start
++	})
++	if first == start {
++		complete = true
++	}
++	return first, pending, complete, err
++}
++
+ // Find the first matching message.
+ // fs lock should be held.
+ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+@@ -3233,18 +3257,17 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
+ 		fseq = lseq + 1
+ 		if bfilter := stringToBytes(filter); wc {
+ 			var ierr error
+-			mb.fss.Match(bfilter, func(bsubj []byte, ss *SimpleState) {
+-				if ierr != nil {
+-					return
+-				}
++			mb.fss.MatchUntil(bfilter, func(bsubj []byte, ss *SimpleState) bool {
+ 				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+ 					if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+-						return
++						return false
+ 					}
+ 				}
+ 				if start <= ss.Last {
+ 					fseq = min(fseq, max(start, ss.First))
+ 				}
++				// Can stop once we are down to start, will not find anything earlier.
++				return fseq > start
+ 			})
+ 			if ierr != nil {
+ 				return nil, false, ierr
+@@ -9725,13 +9748,20 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
+ 	if start <= fs.state.FirstSeq {
+ 		var total uint64
+ 		blkStart := uint32(math.MaxUint32)
++		// Can not skip ahead once a subject is known to start in our first block.
++		var fblk uint32
++		if len(fs.blks) > 0 {
++			fblk = fs.blks[0].index
++		}
+ 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
+ 			total += psi.total
+ 			// Keep track of start index for this subject.
+ 			if psi.fblk < blkStart {
+ 				blkStart = psi.fblk
+ 			}
+-			return true
++			// We only need to know that total is not zero, so stop if nothing
++			// else can change the outcome.
++			return total == 0 || blkStart > fblk
+ 		})
+ 		// Nothing available.
+ 		if total == 0 {
+diff --git a/server/stree/stree.go b/server/stree/stree.go
+index c503adf..f1d819d 100644
+--- a/server/stree/stree.go
++++ b/server/stree/stree.go
+@@ -15,6 +15,7 @@ package stree
+ 
+ import (
+ 	"bytes"
++	"math"
+ 	"slices"
+ 	"strings"
+ 	"unsafe"
+@@ -485,14 +486,24 @@ func LazyIntersect[TL, TR any](tl *SubjectTree[TL], tr *SubjectTree[TR], cb func
+ // have interest expressed in the given sublist. The callback will only be called
+ // once for each subject, regardless of overlapping subscriptions in the sublist.
+ func IntersectGSL[T any, SL comparable](t *SubjectTree[T], sl *gsl.GenericSublist[SL], cb func(subject []byte, val *T) bool) {
++	IntersectGSLBounded(t, sl, math.MaxInt, cb)
++}
++
++// IntersectGSLBounded is the same as IntersectGSL, except that it will give up
++// once it would have to inspect more than limit nodes of the subject tree. How
++// many nodes need inspecting depends on how much of the tree the sublist can
++// rule out early, so this allows a caller with a cheaper alternative to cap the
++// amount of work done here. Returns true only if the intersection was complete,
++// meaning neither the limit was hit nor the callback asked to stop.
++func IntersectGSLBounded[T any, SL comparable](t *SubjectTree[T], sl *gsl.GenericSublist[SL], limit int, cb func(subject []byte, val *T) bool) bool {
+ 	if t == nil || t.root == nil || sl == nil {
+-		return
++		return true
+ 	}
+ 	var _pre [256]byte
+-	_intersectGSL(t.root, _pre[:0], sl, cb)
++	return _intersectGSL(t.root, _pre[:0], sl, &limit, cb)
+ }
+ 
+-func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSublist[SL], cb func(subject []byte, val *T) bool) bool {
++func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSublist[SL], limit *int, cb func(subject []byte, val *T) bool) bool {
+ 	if n.isLeaf() {
+ 		ln := n.(*leaf[T])
+ 		subj := append(pre, ln.suffix...)
+@@ -507,11 +518,15 @@ func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSubl
+ 		if cn == nil {
+ 			continue
+ 		}
++		if *limit <= 0 {
++			return false
++		}
++		*limit--
+ 		subj := append(pre, cn.path()...)
+ 		if !hasInterestForTokens(sl, subj, len(pre)) {
+ 			continue
+ 		}
+-		if !_intersectGSL(cn, pre, sl, cb) {
++		if !_intersectGSL(cn, pre, sl, limit, cb) {
+ 			return false
+ 		}
+ 	}

@@ -1,0 +1,964 @@
+diff --git a/zapcore/json_encoder.go b/zapcore/json_encoder.go
+index ce6838d..4bc80ac 100644
+--- a/zapcore/json_encoder.go
++++ b/zapcore/json_encoder.go
+@@ -23,6 +23,7 @@ package zapcore
+ import (
+ 	"encoding/base64"
+ 	"math"
++	"math/bits"
+ 	"time"
+ 	"unicode/utf8"
+ 
+@@ -193,8 +194,26 @@ func (enc *jsonEncoder) OpenNamespace(key string) {
+ }
+ 
+ func (enc *jsonEncoder) AddString(key, val string) {
+-	enc.addKey(key)
+-	enc.AppendString(val)
++	buf := enc.buf
++	enc.addElementSeparator()
++	buf.AppendByte('"')
++	if len(key) < 8 && plainShort(key) {
++		// Most keys are short and plain enough to skip the call.
++		buf.AppendString(key)
++	} else {
++		enc.safeAddString(key)
++	}
++	if enc.spaced {
++		buf.AppendString(`": "`)
++	} else {
++		buf.AppendString(`":"`)
++	}
++	if len(val) < 8 && plainShort(val) {
++		buf.AppendString(val)
++	} else {
++		enc.safeAddString(val)
++	}
++	buf.AppendByte('"')
+ }
+ 
+ func (enc *jsonEncoder) AddTime(key string, val time.Time) {
+@@ -290,10 +309,15 @@ func (enc *jsonEncoder) AppendReflected(val interface{}) error {
+ }
+ 
+ func (enc *jsonEncoder) AppendString(val string) {
++	buf := enc.buf
+ 	enc.addElementSeparator()
+-	enc.buf.AppendByte('"')
+-	enc.safeAddString(val)
+-	enc.buf.AppendByte('"')
++	buf.AppendByte('"')
++	if len(val) < 8 && plainShort(val) {
++		buf.AppendString(val)
++	} else {
++		enc.safeAddString(val)
++	}
++	buf.AppendByte('"')
+ }
+ 
+ func (enc *jsonEncoder) AppendTimeLayout(time time.Time, layout string) {
+@@ -442,11 +466,16 @@ func (enc *jsonEncoder) closeOpenNamespaces() {
+ }
+ 
+ func (enc *jsonEncoder) addKey(key string) {
++	buf := enc.buf
+ 	enc.addElementSeparator()
+-	enc.buf.AppendByte('"')
+-	enc.safeAddString(key)
+-	enc.buf.AppendByte('"')
+-	enc.buf.AppendByte(':')
++	buf.AppendByte('"')
++	if len(key) < 8 && plainShort(key) {
++		buf.AppendString(key)
++	} else {
++		enc.safeAddString(key)
++	}
++	buf.AppendByte('"')
++	buf.AppendByte(':')
+ 	if enc.spaced {
+ 		enc.buf.AppendByte(' ')
+ 	}
+@@ -486,73 +515,394 @@ func (enc *jsonEncoder) appendFloat(val float64, bitSize int) {
+ // Unlike the standard library's encoder, it doesn't attempt to protect the
+ // user from browser vulnerabilities or JSONP-related problems.
+ func (enc *jsonEncoder) safeAddString(s string) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
++	buf := enc.buf
++	scan := scanWide
++	for i := 0; ; {
++		// Find the next byte that can't be copied verbatim, with whichever
++		// of the three scans suits the run we're in: the assembly scan pays
++		// for its call only on long runs, and a string that needs escaping
++		// every few bytes is cheaper to walk byte by byte than to call out
++		// for.
++		j := i
++		if len(s)-i >= 8 && scan != scanInline {
++			if scan == scanWide {
++				j = indexJSONEscapeString(s, i)
++			} else {
++				j = indexJSONEscape(s, i)
++			}
++		} else {
++			for j < len(s) && jsonSafeByte[s[j]] {
++				j++
++			}
++		}
++		run := j - i
++		if run > 0 {
++			if scan == scanInline {
++				// Runs this short cost more to hand to memmove than to
++				// append a byte at a time.
++				for k := i; k < j; k++ {
++					buf.AppendByte(s[k])
++				}
++			} else {
++				buf.AppendString(s[i:j])
++			}
++		}
++		i = j
++		if i == len(s) {
++			return
++		}
++		scan = scanFor(run)
++		if c := s[i]; c < utf8.RuneSelf {
++			// Control characters, the double quote and the backslash get
++			// escape sequences of their own.
++			buf.AppendByte('\\')
++			switch c {
++			case '\\', '"':
++				buf.AppendByte(c)
++			case '\n':
++				buf.AppendByte('n')
++			case '\r':
++				buf.AppendByte('r')
++			case '\t':
++				buf.AppendByte('t')
++			default:
++				// Encode bytes < 0x20, except for the escape sequences above.
++				buf.AppendString(`u00`)
++				buf.AppendByte(_hex[c>>4])
++				buf.AppendByte(_hex[c&0xF])
++			}
+ 			i++
+ 			continue
+ 		}
+-		r, size := utf8.DecodeRuneInString(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++		// Valid multi-byte UTF-8 is copied verbatim; every byte of an
++		// invalid sequence is replaced on its own. Text that is mostly
++		// non-ASCII (CJK, emoji, ...) spends most of its time in this loop.
++		k := i
++		for k < len(s) && s[k] >= utf8.RuneSelf {
++			// Text tends to come in runs of sequences of the same length,
++			// so two of them are validated at a time when possible: that
++			// keeps the length of the next sequence off the critical path
++			// of the loop, which the sequence-by-sequence walk below can't
++			// do. Three-byte sequences (CJK, ...) come first because they
++			// are the most common by volume.
++			c := s[k]
++			if len(s)-k >= 7 && uint8(c-0xE1) < 0x0C && uint8(s[k+3]-0xE1) < 0x0C &&
++				load32(s, k)&0x00C0C000 == 0x00808000 && load32(s, k+3)&0x00C0C000 == 0x00808000 {
++				k += 6
++				continue
++			}
++			if len(s)-k >= 6 && uint8(c-0xC2) < 0x1E && uint8(s[k+2]-0xC2) < 0x1E &&
++				load32(s, k)&0x0000C000 == 0x00008000 && load32(s, k+2)&0x0000C000 == 0x00008000 {
++				k += 4
++				continue
++			}
++			if len(s)-k >= 8 && uint8(c-0xF0) < 0x05 && uint8(s[k+4]-0xF0) < 0x05 &&
++				load32(s, k)&0xC0C0C000 == 0x80808000 && load32(s, k+4)&0xC0C0C000 == 0x80808000 &&
++				uint8(s[k+1]-utf8Leads[c].lo) < utf8Leads[c].span &&
++				uint8(s[k+5]-utf8Leads[s[k+4]].lo) < utf8Leads[s[k+4]].span {
++				k += 8
++				continue
++			}
++			size := utf8SeqLen(s, k)
++			if size == 0 {
++				break
++			}
++			k += size
++		}
++		if k > i {
++			buf.AppendString(s[i:k])
++			i = k
++		}
++		if i < len(s) && s[i] >= utf8.RuneSelf {
++			buf.AppendString(`\ufffd`)
+ 			i++
+-			continue
+ 		}
+-		enc.buf.AppendString(s[i : i+size])
+-		i += size
+ 	}
+ }
+ 
+ // safeAddByteString is no-alloc equivalent of safeAddString(string(s)) for s []byte.
+ func (enc *jsonEncoder) safeAddByteString(s []byte) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
++	buf := enc.buf
++	scan := scanWide
++	for i := 0; ; {
++		j := i
++		if len(s)-i >= 8 && scan != scanInline {
++			if scan == scanWide {
++				j = indexJSONEscapeBytes(s, i)
++			} else {
++				j = indexJSONEscape(s, i)
++			}
++		} else {
++			for j < len(s) && jsonSafeByte[s[j]] {
++				j++
++			}
++		}
++		run := j - i
++		if run > 0 {
++			if scan == scanInline {
++				for k := i; k < j; k++ {
++					buf.AppendByte(s[k])
++				}
++			} else {
++				buf.Write(s[i:j])
++			}
++		}
++		i = j
++		if i == len(s) {
++			return
++		}
++		scan = scanFor(run)
++		if c := s[i]; c < utf8.RuneSelf {
++			buf.AppendByte('\\')
++			switch c {
++			case '\\', '"':
++				buf.AppendByte(c)
++			case '\n':
++				buf.AppendByte('n')
++			case '\r':
++				buf.AppendByte('r')
++			case '\t':
++				buf.AppendByte('t')
++			default:
++				buf.AppendString(`u00`)
++				buf.AppendByte(_hex[c>>4])
++				buf.AppendByte(_hex[c&0xF])
++			}
+ 			i++
+ 			continue
+ 		}
+-		r, size := utf8.DecodeRune(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++		k := i
++		for k < len(s) && s[k] >= utf8.RuneSelf {
++			// Text tends to come in runs of sequences of the same length,
++			// so two of them are validated at a time when possible: that
++			// keeps the length of the next sequence off the critical path
++			// of the loop, which the sequence-by-sequence walk below can't
++			// do. Three-byte sequences (CJK, ...) come first because they
++			// are the most common by volume.
++			c := s[k]
++			if len(s)-k >= 7 && uint8(c-0xE1) < 0x0C && uint8(s[k+3]-0xE1) < 0x0C &&
++				load32(s, k)&0x00C0C000 == 0x00808000 && load32(s, k+3)&0x00C0C000 == 0x00808000 {
++				k += 6
++				continue
++			}
++			if len(s)-k >= 6 && uint8(c-0xC2) < 0x1E && uint8(s[k+2]-0xC2) < 0x1E &&
++				load32(s, k)&0x0000C000 == 0x00008000 && load32(s, k+2)&0x0000C000 == 0x00008000 {
++				k += 4
++				continue
++			}
++			if len(s)-k >= 8 && uint8(c-0xF0) < 0x05 && uint8(s[k+4]-0xF0) < 0x05 &&
++				load32(s, k)&0xC0C0C000 == 0x80808000 && load32(s, k+4)&0xC0C0C000 == 0x80808000 &&
++				uint8(s[k+1]-utf8Leads[c].lo) < utf8Leads[c].span &&
++				uint8(s[k+5]-utf8Leads[s[k+4]].lo) < utf8Leads[s[k+4]].span {
++				k += 8
++				continue
++			}
++			size := utf8SeqLen(s, k)
++			if size == 0 {
++				break
++			}
++			k += size
++		}
++		if k > i {
++			buf.Write(s[i:k])
++			i = k
++		}
++		if i < len(s) && s[i] >= utf8.RuneSelf {
++			buf.AppendString(`\ufffd`)
+ 			i++
+-			continue
+ 		}
+-		enc.buf.Write(s[i : i+size])
+-		i += size
+-	}
+-}
+-
+-// tryAddRuneSelf appends b if it is valid UTF-8 character represented in a single byte.
+-func (enc *jsonEncoder) tryAddRuneSelf(b byte) bool {
+-	if b >= utf8.RuneSelf {
+-		return false
+-	}
+-	if b >= 0x20 && b != '\\' && b != '"' {
+-		enc.buf.AppendByte(b)
+-		return true
+-	}
+-	switch b {
+-	case '\\', '"':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte(b)
+-	case '\n':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('n')
+-	case '\r':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('r')
+-	case '\t':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('t')
+-	default:
+-		// Encode bytes < 0x20, except for the escape sequences above.
+-		enc.buf.AppendString(`\u00`)
+-		enc.buf.AppendByte(_hex[b>>4])
+-		enc.buf.AppendByte(_hex[b&0xF])
++	}
++}
++
++// The scans safeAddString and safeAddByteString choose between, by the length
++// of the run of plain bytes they ran into last.
++const (
++	scanInline = iota // byte by byte, in the caller's loop
++	scanWords         // indexJSONEscape: eight or sixteen bytes at a time
++	scanWide          // the assembly scan, where there is one
++)
++
++// scanFor returns the scan to use after a run of plain bytes of length run.
++func scanFor(run int) int {
++	switch {
++	case run >= 32:
++		return scanWide
++	case run >= 8:
++		return scanWords
++	}
++	return scanInline
++}
++
++// plainShort reports whether s, which must be shorter than a word, can be
++// copied verbatim into a JSON string.
++func plainShort(s string) bool {
++	for i := 0; i < len(s); i++ {
++		if !jsonSafeByte[s[i]] {
++			return false
++		}
+ 	}
+ 	return true
+ }
+ 
+-func (enc *jsonEncoder) tryAddRuneError(r rune, size int) bool {
+-	if r == utf8.RuneError && size == 1 {
+-		enc.buf.AppendString(`\ufffd`)
+-		return true
++// indexJSONEscapeString and indexJSONEscapeBytes are indexJSONEscape for a
++// string, using the assembly scan for the long runs it is good at. They are
++// the same as indexJSONEscape on platforms without that scan.
++func indexJSONEscapeString(s string, i int) int {
++	switch n := len(s) - i; {
++	case n >= 32 && hasAVX2:
++		return indexEscapeBlocksAVX2String(s, i)
++	case n >= 16:
++		return indexEscapeBlocksString(s, i)
++	}
++	return indexJSONEscape(s, i)
++}
++
++func indexJSONEscapeBytes(s []byte, i int) int {
++	switch n := len(s) - i; {
++	case n >= 32 && hasAVX2:
++		return indexEscapeBlocksAVX2Bytes(s, i)
++	case n >= 16:
++		return indexEscapeBlocksBytes(s, i)
++	}
++	return indexJSONEscape(s, i)
++}
++
++// indexJSONEscape returns the index of the first byte at or after s[i] that
++// can't be copied verbatim into a JSON string, or len(s) if there is none.
++func indexJSONEscape[T string | []byte](s T, i int) int {
++	// Most strings are plain printable ASCII, so look at sixteen bytes at a
++	// time and only fall back to byte-by-byte inspection when a word
++	// contains something interesting.
++	for ; i+16 <= len(s); i += 16 {
++		m0 := jsonEscapeMask(load64(s, i))
++		m1 := jsonEscapeMask(load64(s, i+8))
++		if m0|m1 != 0 {
++			if m0 != 0 {
++				return i + bits.TrailingZeros64(m0)>>3
++			}
++			return i + 8 + bits.TrailingZeros64(m1)>>3
++		}
++	}
++	if i+8 <= len(s) {
++		if m := jsonEscapeMask(load64(s, i)); m != 0 {
++			return i + bits.TrailingZeros64(m)>>3
++		}
++		i += 8
++	}
++	if i == len(s) {
++		return i
++	}
++	if len(s) >= 8 {
++		// Fewer than eight bytes are left. Read the last eight bytes of s,
++		// dropping the flags of the bytes the loop already handled. Raising
++		// those bytes to 0x7f first keeps them from borrowing into the bytes
++		// we still care about, which would flag them by accident.
++		skip := uint(i+8-len(s)) * 8
++		w := load64(s, len(s)-8) | (_byteSafe & (1<<skip - 1))
++		if m := jsonEscapeMask(w) >> skip; m != 0 {
++			return i + bits.TrailingZeros64(m)>>3
++		}
++		return len(s)
++	}
++	for ; i < len(s); i++ {
++		if !jsonSafeByte[s[i]] {
++			return i
++		}
++	}
++	return i
++}
++
++// load64 returns the eight bytes of s starting at i as a little-endian word.
++// The compiler merges the byte-wise loads into a single unaligned load; the
++// slice expression lets it prove that all eight are in bounds.
++func load64[T string | []byte](s T, i int) uint64 {
++	b := s[i : i+8]
++	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
++		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
++}
++
++// load32 returns the four bytes of s starting at i as a little-endian word.
++func load32[T string | []byte](s T, i int) uint32 {
++	b := s[i : i+4]
++	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
++}
++
++// Byte-wide masks for the word-at-a-time scan.
++const (
++	_byteLSB  = 0x0101010101010101
++	_byteMSB  = 0x8080808080808080
++	_byteSafe = 0x7F7F7F7F7F7F7F7F // OR-ing a byte with 0x7f makes it safe to copy
++)
++
++// jsonEscapeMask flags the bytes of w that can't be copied verbatim into a
++// JSON string: control characters, the double quote, the backslash, and
++// bytes that are part of a multi-byte UTF-8 sequence. A flagged byte has its
++// most significant bit set.
++//
++// Only the lowest flag is trustworthy: the subtractions borrow into the bytes
++// above a flagged byte, so callers must consume the flags bottom-up.
++func jsonEscapeMask(w uint64) uint64 {
++	// Subtracting 0x20 from a byte sets its top bit if the byte is below
++	// 0x20; subtracting one from x ^ c does the same for bytes equal to c.
++	// Bytes with their top bit already set are flagged separately.
++	quote := w ^ (_byteLSB * '"')
++	slash := w ^ (_byteLSB * '\\')
++	return (((w-_byteLSB*0x20)|(quote-_byteLSB)|(slash-_byteLSB))&^w | w) & _byteMSB
++}
++
++// jsonSafeByte reports for each byte value whether it can be copied verbatim
++// into a JSON string.
++var jsonSafeByte = func() (safe [256]bool) {
++	for c := 0x20; c < utf8.RuneSelf; c++ {
++		safe[c] = c != '"' && c != '\\'
++	}
++	return safe
++}()
++
++// utf8Lead describes the multi-byte UTF-8 sequence that starts with a given
++// first byte: its total length, and the range its second byte must be in.
++// Bytes that can't start a sequence get an empty range.
++type utf8Lead struct {
++	length uint8
++	lo     uint8 // lowest valid second byte
++	span   uint8 // number of valid second bytes, starting at lo
++}
++
++var utf8Leads = func() (leads [256]utf8Lead) {
++	for b := range leads {
++		// An empty range, so the second byte check always fails; the
++		// length keeps that check in bounds.
++		leads[b] = utf8Lead{2, 0, 0}
++	}
++	set := func(lo, hi byte, length, secondLo, secondHi uint8) {
++		for b := lo; b <= hi; b++ {
++			leads[b] = utf8Lead{length, secondLo, secondHi - secondLo + 1}
++		}
+ 	}
+-	return false
++	set(0xC2, 0xDF, 2, 0x80, 0xBF)
++	set(0xE0, 0xE0, 3, 0xA0, 0xBF)
++	set(0xE1, 0xEC, 3, 0x80, 0xBF)
++	set(0xED, 0xED, 3, 0x80, 0x9F)
++	set(0xEE, 0xEF, 3, 0x80, 0xBF)
++	set(0xF0, 0xF0, 4, 0x90, 0xBF)
++	set(0xF1, 0xF3, 4, 0x80, 0xBF)
++	set(0xF4, 0xF4, 4, 0x80, 0x8F)
++	return leads
++}()
++
++// utf8SeqLen returns the length of the valid multi-byte UTF-8 sequence at
++// s[i:], or 0 if s[i:] doesn't start with one.
++func utf8SeqLen[T string | []byte](s T, i int) int {
++	lead := utf8Leads[s[i]]
++	n := int(lead.length)
++	if n > len(s)-i || s[i+1]-lead.lo >= lead.span {
++		return 0
++	}
++	if n > 2 && s[i+2]&0xC0 != 0x80 {
++		return 0
++	}
++	if n > 3 && s[i+3]&0xC0 != 0x80 {
++		return 0
++	}
++	return n
+ }
+diff --git a/zapcore/json_escape_amd64.go b/zapcore/json_escape_amd64.go
+new file mode 100644
+index 0000000..9ae19e7
+--- /dev/null
++++ b/zapcore/json_escape_amd64.go
+@@ -0,0 +1,49 @@
++// Copyright (c) 2016 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++//go:build amd64 && !purego
++
++package zapcore
++
++// hasAVX2 reports whether the processor and the operating system support
++// 256-bit vector instructions.
++var hasAVX2 = cpuHasAVX2()
++
++// cpuHasAVX2 is implemented in json_escape_amd64.s.
++func cpuHasAVX2() bool
++
++// indexEscapeBlocksString returns the index of the first byte at or after
++// s[i] that can't be copied verbatim into a JSON string, or len(s) if there
++// is none. It looks at sixteen bytes at a time and needs at least that many
++// bytes after i.
++//
++// It is implemented in json_escape_amd64.s.
++func indexEscapeBlocksString(s string, i int) int
++
++// indexEscapeBlocksBytes is the []byte equivalent of indexEscapeBlocksString.
++func indexEscapeBlocksBytes(s []byte, i int) int
++
++// indexEscapeBlocksAVX2String is indexEscapeBlocksString, looking at
++// thirty-two bytes at a time. It needs at least that many bytes after i.
++func indexEscapeBlocksAVX2String(s string, i int) int
++
++// indexEscapeBlocksAVX2Bytes is the []byte equivalent of
++// indexEscapeBlocksAVX2String.
++func indexEscapeBlocksAVX2Bytes(s []byte, i int) int
+diff --git a/zapcore/json_escape_amd64.s b/zapcore/json_escape_amd64.s
+new file mode 100644
+index 0000000..5a62af4
+--- /dev/null
++++ b/zapcore/json_escape_amd64.s
+@@ -0,0 +1,334 @@
++// Copyright (c) 2016 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++//go:build amd64 && !purego
++
++#include "textflag.h"
++
++// The loops below find the first byte that can't be copied verbatim into a
++// JSON string: a control character, the double quote, the backslash, or a
++// byte that is part of a multi-byte UTF-8 sequence. A signed comparison
++// against 0x20 catches both the control characters and, because they are
++// negative as signed bytes, the bytes with their top bit set.
++//
++// Each scan covers whole blocks of sixteen (SSE2) or thirty-two (AVX2)
++// bytes. When fewer than a block is left, the last block of the string is
++// compared again and the flags of the bytes that were already scanned are
++// shifted out; the comparisons are per byte, so unlike the word-at-a-time
++// scan in json_encoder.go there is nothing to borrow from.
++
++// func indexEscapeBlocksString(s string, i int) int
++TEXT ·indexEscapeBlocksString(SB), NOSPLIT, $0-32
++	MOVQ s_base+0(FP), SI
++	MOVQ s_len+8(FP), R10
++	MOVQ i+16(FP), AX
++	LEAQ -16(R10), DX
++	CMPQ AX, DX
++	JGT  none
++
++	MOVOU jsonEscapeQuote<>+0(SB), X5
++	MOVOU jsonEscapeSlash<>+0(SB), X6
++	MOVOU jsonEscapeLow<>+0(SB), X7
++
++loop:
++	MOVOU (SI)(AX*1), X0
++	MOVOU X0, X1
++	PCMPEQB X5, X1	// X1 = b == '"'
++	MOVOU X0, X2
++	PCMPEQB X6, X2	// X2 = b == '\\'
++	POR   X2, X1
++	MOVOU X7, X2
++	PCMPGTB X0, X2	// X2 = 0x20 > b
++	POR   X2, X1
++	PMOVMSKB X1, R8
++	TESTL R8, R8
++	JNZ   found
++	ADDQ  $16, AX
++	CMPQ  AX, DX
++	JLE   loop
++
++	MOVOU (SI)(DX*1), X0
++	MOVOU X0, X1
++	PCMPEQB X5, X1
++	MOVOU X0, X2
++	PCMPEQB X6, X2
++	POR   X2, X1
++	MOVOU X7, X2
++	PCMPGTB X0, X2
++	POR   X2, X1
++	PMOVMSKB X1, R8
++	MOVQ  AX, CX
++	SUBQ  DX, CX
++	SHRL  CX, R8
++	TESTL R8, R8
++	JNZ   found
++
++none:
++	MOVQ R10, ret+24(FP)
++	RET
++
++found:
++	BSFL  R8, R8
++	ADDQ  R8, AX
++	MOVQ  AX, ret+24(FP)
++	RET
++
++// func indexEscapeBlocksBytes(s []byte, i int) int
++TEXT ·indexEscapeBlocksBytes(SB), NOSPLIT, $0-40
++	MOVQ s_base+0(FP), SI
++	MOVQ s_len+8(FP), R10
++	MOVQ i+24(FP), AX
++	LEAQ -16(R10), DX
++	CMPQ AX, DX
++	JGT  none
++
++	MOVOU jsonEscapeQuote<>+0(SB), X5
++	MOVOU jsonEscapeSlash<>+0(SB), X6
++	MOVOU jsonEscapeLow<>+0(SB), X7
++
++loop:
++	MOVOU (SI)(AX*1), X0
++	MOVOU X0, X1
++	PCMPEQB X5, X1	// X1 = b == '"'
++	MOVOU X0, X2
++	PCMPEQB X6, X2	// X2 = b == '\\'
++	POR   X2, X1
++	MOVOU X7, X2
++	PCMPGTB X0, X2	// X2 = 0x20 > b
++	POR   X2, X1
++	PMOVMSKB X1, R8
++	TESTL R8, R8
++	JNZ   found
++	ADDQ  $16, AX
++	CMPQ  AX, DX
++	JLE   loop
++
++	MOVOU (SI)(DX*1), X0
++	MOVOU X0, X1
++	PCMPEQB X5, X1
++	MOVOU X0, X2
++	PCMPEQB X6, X2
++	POR   X2, X1
++	MOVOU X7, X2
++	PCMPGTB X0, X2
++	POR   X2, X1
++	PMOVMSKB X1, R8
++	MOVQ  AX, CX
++	SUBQ  DX, CX
++	SHRL  CX, R8
++	TESTL R8, R8
++	JNZ   found
++
++none:
++	MOVQ R10, ret+32(FP)
++	RET
++
++found:
++	BSFL  R8, R8
++	ADDQ  R8, AX
++	MOVQ  AX, ret+32(FP)
++	RET
++
++// func indexEscapeBlocksAVX2String(s string, i int) int
++TEXT ·indexEscapeBlocksAVX2String(SB), NOSPLIT, $0-32
++	MOVQ s_base+0(FP), SI
++	MOVQ s_len+8(FP), R10
++	MOVQ i+16(FP), AX
++	LEAQ -32(R10), DX
++	CMPQ AX, DX
++	JGT  none
++
++	VMOVDQU jsonEscapeQuote32<>+0(SB), Y5
++	VMOVDQU jsonEscapeSlash32<>+0(SB), Y6
++	VMOVDQU jsonEscapeLow32<>+0(SB), Y7
++
++loop:
++	VMOVDQU (SI)(AX*1), Y0
++	VMOVDQA Y0, Y1
++	VPCMPEQB Y5, Y1, Y1	// Y1 = b == '"'
++	VMOVDQA Y0, Y2
++	VPCMPEQB Y6, Y2, Y2	// Y2 = b == '\\'
++	VPOR  Y2, Y1, Y1
++	VPCMPGTB Y0, Y7, Y2	// Y2 = 0x20 > b
++	VPOR  Y2, Y1, Y1
++	VPMOVMSKB Y1, R8
++	TESTL R8, R8
++	JNZ   found
++	ADDQ  $32, AX
++	CMPQ  AX, DX
++	JLE   loop
++
++	// A shift of thirty-two bits is a shift of none, so the last block is
++	// only looked at again when it isn't fully covered by the loop.
++	MOVQ  AX, CX
++	SUBQ  DX, CX
++	CMPL  CX, $32
++	JE    none
++
++	VMOVDQU (SI)(DX*1), Y0
++	VMOVDQA Y0, Y1
++	VPCMPEQB Y5, Y1, Y1
++	VMOVDQA Y0, Y2
++	VPCMPEQB Y6, Y2, Y2
++	VPOR  Y2, Y1, Y1
++	VPCMPGTB Y0, Y7, Y2
++	VPOR  Y2, Y1, Y1
++	VPMOVMSKB Y1, R8
++	SHRL  CX, R8
++	TESTL R8, R8
++	JNZ   found
++
++none:
++	VZEROUPPER
++	MOVQ  R10, ret+24(FP)
++	RET
++
++found:
++	BSFL  R8, R8
++	ADDQ  R8, AX
++	VZEROUPPER
++	MOVQ  AX, ret+24(FP)
++	RET
++
++// func indexEscapeBlocksAVX2Bytes(s []byte, i int) int
++TEXT ·indexEscapeBlocksAVX2Bytes(SB), NOSPLIT, $0-40
++	MOVQ s_base+0(FP), SI
++	MOVQ s_len+8(FP), R10
++	MOVQ i+24(FP), AX
++	LEAQ -32(R10), DX
++	CMPQ AX, DX
++	JGT  none
++
++	VMOVDQU jsonEscapeQuote32<>+0(SB), Y5
++	VMOVDQU jsonEscapeSlash32<>+0(SB), Y6
++	VMOVDQU jsonEscapeLow32<>+0(SB), Y7
++
++loop:
++	VMOVDQU (SI)(AX*1), Y0
++	VMOVDQA Y0, Y1
++	VPCMPEQB Y5, Y1, Y1	// Y1 = b == '"'
++	VMOVDQA Y0, Y2
++	VPCMPEQB Y6, Y2, Y2	// Y2 = b == '\\'
++	VPOR  Y2, Y1, Y1
++	VPCMPGTB Y0, Y7, Y2	// Y2 = 0x20 > b
++	VPOR  Y2, Y1, Y1
++	VPMOVMSKB Y1, R8
++	TESTL R8, R8
++	JNZ   found
++	ADDQ  $32, AX
++	CMPQ  AX, DX
++	JLE   loop
++
++	MOVQ  AX, CX
++	SUBQ  DX, CX
++	CMPL  CX, $32
++	JE    none
++
++	VMOVDQU (SI)(DX*1), Y0
++	VMOVDQA Y0, Y1
++	VPCMPEQB Y5, Y1, Y1
++	VMOVDQA Y0, Y2
++	VPCMPEQB Y6, Y2, Y2
++	VPOR  Y2, Y1, Y1
++	VPCMPGTB Y0, Y7, Y2
++	VPOR  Y2, Y1, Y1
++	VPMOVMSKB Y1, R8
++	SHRL  CX, R8
++	TESTL R8, R8
++	JNZ   found
++
++none:
++	VZEROUPPER
++	MOVQ  R10, ret+32(FP)
++	RET
++
++found:
++	BSFL  R8, R8
++	ADDQ  R8, AX
++	VZEROUPPER
++	MOVQ  AX, ret+32(FP)
++	RET
++
++// func cpuHasAVX2() bool
++//
++// The same sequence golang.org/x/sys/cpu uses: the processor must report
++// AVX and OSXSAVE, the operating system must save the YMM registers
++// (XGETBV), and the processor must report AVX2.
++TEXT ·cpuHasAVX2(SB), NOSPLIT, $0-1
++	XORL AX, AX
++	CPUID
++	CMPL AX, $7
++	JL   no
++
++	MOVL $1, AX
++	XORL CX, CX
++	CPUID
++	ANDL $0x18000000, CX	// OSXSAVE | AVX
++	CMPL CX, $0x18000000
++	JNE  no
++
++	XORL CX, CX
++	XGETBV
++	ANDL $6, AX	// XMM and YMM state enabled by the OS
++	CMPL AX, $6
++	JNE  no
++
++	MOVL $7, AX
++	XORL CX, CX
++	CPUID
++	BTL  $5, BX	// AVX2
++	JCC  no
++
++	MOVB $1, ret+0(FP)
++	RET
++
++no:
++	MOVB $0, ret+0(FP)
++	RET
++
++DATA jsonEscapeQuote<>+0(SB)/8, $0x2222222222222222
++DATA jsonEscapeQuote<>+8(SB)/8, $0x2222222222222222
++GLOBL jsonEscapeQuote<>(SB), RODATA|NOPTR, $16
++
++DATA jsonEscapeSlash<>+0(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonEscapeSlash<>+8(SB)/8, $0x5c5c5c5c5c5c5c5c
++GLOBL jsonEscapeSlash<>(SB), RODATA|NOPTR, $16
++
++DATA jsonEscapeLow<>+0(SB)/8, $0x2020202020202020
++DATA jsonEscapeLow<>+8(SB)/8, $0x2020202020202020
++GLOBL jsonEscapeLow<>(SB), RODATA|NOPTR, $16
++
++DATA jsonEscapeQuote32<>+0(SB)/8, $0x2222222222222222
++DATA jsonEscapeQuote32<>+8(SB)/8, $0x2222222222222222
++DATA jsonEscapeQuote32<>+16(SB)/8, $0x2222222222222222
++DATA jsonEscapeQuote32<>+24(SB)/8, $0x2222222222222222
++GLOBL jsonEscapeQuote32<>(SB), RODATA|NOPTR, $32
++
++DATA jsonEscapeSlash32<>+0(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonEscapeSlash32<>+8(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonEscapeSlash32<>+16(SB)/8, $0x5c5c5c5c5c5c5c5c
++DATA jsonEscapeSlash32<>+24(SB)/8, $0x5c5c5c5c5c5c5c5c
++GLOBL jsonEscapeSlash32<>(SB), RODATA|NOPTR, $32
++
++DATA jsonEscapeLow32<>+0(SB)/8, $0x2020202020202020
++DATA jsonEscapeLow32<>+8(SB)/8, $0x2020202020202020
++DATA jsonEscapeLow32<>+16(SB)/8, $0x2020202020202020
++DATA jsonEscapeLow32<>+24(SB)/8, $0x2020202020202020
++GLOBL jsonEscapeLow32<>(SB), RODATA|NOPTR, $32
+diff --git a/zapcore/json_escape_noasm.go b/zapcore/json_escape_noasm.go
+new file mode 100644
+index 0000000..afe5f53
+--- /dev/null
++++ b/zapcore/json_escape_noasm.go
+@@ -0,0 +1,38 @@
++// Copyright (c) 2016 Uber Technologies, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++//go:build !amd64 || purego
++
++package zapcore
++
++// There is no assembly scan on this platform, so the entry points below fall
++// back to the portable word-at-a-time scan. They keep the same contract as
++// the assembly versions: the index of the first byte at or after i that
++// can't be copied verbatim into a JSON string, or len(s) if there is none.
++
++const hasAVX2 = false
++
++func indexEscapeBlocksString(s string, i int) int { return indexJSONEscape(s, i) }
++
++func indexEscapeBlocksBytes(s []byte, i int) int { return indexJSONEscape(s, i) }
++
++func indexEscapeBlocksAVX2String(s string, i int) int { return indexJSONEscape(s, i) }
++
++func indexEscapeBlocksAVX2Bytes(s []byte, i int) int { return indexJSONEscape(s, i) }

@@ -1,0 +1,1415 @@
+diff --git a/h2/src/main/org/h2/command/query/SelectGroups.java b/h2/src/main/org/h2/command/query/SelectGroups.java
+index 61b3cb3..9816791 100644
+--- a/h2/src/main/org/h2/command/query/SelectGroups.java
++++ b/h2/src/main/org/h2/command/query/SelectGroups.java
+@@ -17,6 +17,7 @@
+ import org.h2.expression.Expression;
+ import org.h2.expression.analysis.DataAnalysisOperation;
+ import org.h2.expression.analysis.PartitionData;
++import org.h2.value.CompareMode;
+ import org.h2.value.Value;
+ import org.h2.value.ValueRow;
+ 
+@@ -48,10 +49,21 @@ private static final class Grouped extends SelectGroups {
+ 
+         private final int[] groupIndex;
+ 
++        /**
++         * Hash aggregation when {@link Value#equals} agrees with the session
++         * comparator (binary compare mode, and group keys whose type does not
++         * collapse distinct equals-values). Otherwise a sorted map, which is
++         * what grouping used historically.
++         */
++        private final boolean hashAggregate;
++
++        /** {@link #hashAggregate} and the compare mode is still OFF for this execution. */
++        private boolean useHash;
++
+         /**
+          * Map of group-by key to group-by expression data e.g. AggregateData
+          */
+-        private TreeMap<ValueRow, Object[]> groupByData;
++        private Map<ValueRow, Object[]> groupByData;
+ 
+         /**
+          * Key into groupByData that produces currentGroupByExprData. Not used
+@@ -60,25 +72,77 @@ private static final class Grouped extends SelectGroups {
+         private ValueRow currentGroupsKey;
+ 
+         /**
+-         * Cursor for {@link #next()} method.
++         * Cursor for {@link #next()} method. Tree-map iteration, or null when
++         * {@link #orderedKeys} is used.
+          */
+         private Iterator<Entry<ValueRow, Object[]>> cursor;
+ 
++        /** Group keys in session order, built when hash aggregation finishes. */
++        private ArrayList<ValueRow> orderedKeys;
++
++        /**
++         * One group-by column, hashed by the value itself so each source row does
++         * not allocate a row wrapper. Null when grouping is not in this mode.
++         */
++        private Map<Value, Object[]> singleData;
++
++        /** Key into {@link #singleData} for the current group. */
++        private Value currentSingleKey;
++
++        /** True while the current group lives in {@link #singleData}. */
++        private boolean usingSingle;
++
++        /** Values of {@link #singleData} in session order. */
++        private ArrayList<Value> orderedValues;
++
++        private int orderedIndex;
++
+         Grouped(SessionLocal session, ArrayList<Expression> expressions, int[] groupIndex) {
+             super(session, expressions);
+             this.groupIndex = groupIndex;
++            this.hashAggregate = hashAggregateSafe(session, expressions, groupIndex);
+         }
+ 
+         @Override
+         public void reset() {
+             super.reset();
+-            groupByData = new TreeMap<>(session);
++            // Collation can change on the session between executions of a cached command.
++            useHash = hashAggregate && CompareMode.OFF.equals(session.getDatabase().getCompareMode().getName());
+             currentGroupsKey = null;
++            currentSingleKey = null;
++            usingSingle = false;
+             cursor = null;
++            orderedKeys = null;
++            orderedValues = null;
++            orderedIndex = 0;
++            // A single group column can be hashed as itself. Wrapping every source
++            // row in a ValueRow dominated grouping when the groups were few.
++            if (useHash && groupIndex != null && groupIndex.length == 1) {
++                singleData = new HashMap<>();
++                groupByData = null;
++            } else {
++                singleData = null;
++                groupByData = useHash ? new HashMap<>() : new TreeMap<>(session);
++            }
+         }
+ 
+         @Override
+         public void nextSource() {
++            if (singleData != null) {
++                Value key = expressions.get(groupIndex[0]).getValue(session);
++                currentSingleKey = key;
++                currentGroupsKey = null;
++                usingSingle = true;
++                Object[] values = singleData.get(key);
++                if (values == null) {
++                    values = createRow();
++                    singleData.put(key, values);
++                }
++                currentGroupByExprData = values;
++                currentGroupRowId++;
++                return;
++            }
++            usingSingle = false;
+             if (groupIndex == null) {
+                 currentGroupsKey = ValueRow.EMPTY;
+             } else {
+@@ -102,6 +166,10 @@ public void nextSource() {
+ 
+         @Override
+         void updateCurrentGroupExprData() {
++            if (usingSingle) {
++                singleData.put(currentSingleKey, currentGroupByExprData);
++                return;
++            }
+             // this can be null in lazy mode
+             if (currentGroupsKey != null) {
+                 // since we changed the size of the array, update the object in
+@@ -116,11 +184,49 @@ public void done() {
+             if (groupIndex == null && groupByData.size() == 0) {
+                 groupByData.put(ValueRow.EMPTY, createRow());
+             }
+-            cursor = groupByData.entrySet().iterator();
++            if (singleData != null) {
++                // Same order a sorted map of one-column rows would have produced.
++                orderedValues = new ArrayList<>(singleData.keySet());
++                orderedValues.sort(session);
++                orderedIndex = 0;
++                orderedKeys = null;
++                cursor = null;
++            } else if (useHash) {
++                // Same order TreeMap would have produced, without a comparison
++                // per source row. Rebuilt after remove() so window grouping
++                // still drops filtered groups.
++                orderedKeys = new ArrayList<>(groupByData.keySet());
++                orderedKeys.sort(session);
++                orderedIndex = 0;
++                cursor = null;
++            } else {
++                cursor = groupByData.entrySet().iterator();
++                orderedKeys = null;
++            }
+         }
+ 
+         @Override
+         public ValueRow next() {
++            if (orderedValues != null) {
++                if (orderedIndex >= orderedValues.size()) {
++                    return null;
++                }
++                Value key = orderedValues.get(orderedIndex++);
++                currentSingleKey = key;
++                usingSingle = true;
++                currentGroupByExprData = singleData.get(key);
++                currentGroupRowId++;
++                return ValueRow.get(new Value[] { key });
++            }
++            if (orderedKeys != null) {
++                if (orderedIndex >= orderedKeys.size()) {
++                    return null;
++                }
++                ValueRow key = orderedKeys.get(orderedIndex++);
++                currentGroupByExprData = groupByData.get(key);
++                currentGroupRowId++;
++                return key;
++            }
+             if (cursor.hasNext()) {
+                 Map.Entry<ValueRow, Object[]> entry = cursor.next();
+                 currentGroupByExprData = entry.getValue();
+@@ -132,7 +238,15 @@ public ValueRow next() {
+ 
+         @Override
+         public void remove() {
+-            cursor.remove();
++            if (orderedValues != null) {
++                Value key = orderedValues.remove(--orderedIndex);
++                singleData.remove(key);
++            } else if (orderedKeys != null) {
++                ValueRow key = orderedKeys.remove(--orderedIndex);
++                groupByData.remove(key);
++            } else {
++                cursor.remove();
++            }
+             currentGroupByExprData = null;
+             currentGroupRowId--;
+         }
+@@ -141,6 +255,50 @@ public void remove() {
+         public void resetLazy() {
+             super.resetLazy();
+             currentGroupsKey = null;
++            currentSingleKey = null;
++            usingSingle = false;
++        }
++
++        /**
++         * @return true when a hash table plus a final sort matches sorted-map
++         *         grouping for these keys
++         */
++        private static boolean hashAggregateSafe(SessionLocal session, ArrayList<Expression> expressions,
++                int[] groupIndex) {
++            if (!CompareMode.OFF.equals(session.getDatabase().getCompareMode().getName())) {
++                return false;
++            }
++            if (groupIndex == null) {
++                return true;
++            }
++            for (int idx : groupIndex) {
++                Expression expr = expressions.get(idx);
++                if (expr.getType() == null) {
++                    return false;
++                }
++                switch (expr.getType().getValueType()) {
++                case Value.NULL:
++                case Value.BOOLEAN:
++                case Value.TINYINT:
++                case Value.SMALLINT:
++                case Value.INTEGER:
++                case Value.BIGINT:
++                case Value.DATE:
++                case Value.TIME:
++                case Value.TIMESTAMP:
++                case Value.VARCHAR:
++                case Value.UUID:
++                case Value.BINARY:
++                case Value.VARBINARY:
++                    break;
++                default:
++                    // NUMERIC/REAL/DOUBLE/CHAR and collated character data can
++                    // compare equal while not being equal(), which would split
++                    // or merge groups.
++                    return false;
++                }
++            }
++            return true;
+         }
+     }
+ 
+@@ -210,10 +368,16 @@ public ValueRow next() {
+     Object[] currentGroupByExprData;
+ 
+     /**
+-     * Maps an expression object to an index, to use in accessing the Object[]
+-     * pointed to by groupByData.
++     * Expressions that have a slot in {@link #currentGroupByExprData}, in slot
++     * order. Identity lookup: a query has a handful of aggregates, and hashing
++     * them (or walking a tree bin) on every source row cost more than the scan.
+      */
+-    private final HashMap<Expression, Integer> exprToIndexInGroupByData = new HashMap<>();
++    private Expression[] exprSlots = new Expression[4];
++
++    private int exprSlotCount;
++
++    /** Bumped on {@link #reset()} so a cached slot from the previous execution is ignored. */
++    private int exprEpoch = 1;
+ 
+     /**
+      * Maps an window expression object to its data.
+@@ -270,9 +434,27 @@ public boolean isCurrentGroup() {
+      *            expression
+      * @return expression data or null
+      */
++    private int findExprSlot(Expression expr) {
++        Expression[] slots = exprSlots;
++        for (int i = 0, n = exprSlotCount; i < n; i++) {
++            if (slots[i] == expr) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
+     public final Object getCurrentGroupExprData(Expression expr) {
+-        Integer index = exprToIndexInGroupByData.get(expr);
+-        if (index == null) {
++        if (expr.hasGroupSlot(this, exprEpoch)) {
++            int index = expr.getGroupSlot();
++            if (index < 0) {
++                return null;
++            }
++            return currentGroupByExprData[index];
++        }
++        int index = findExprSlot(expr);
++        expr.setGroupSlot(this, exprEpoch, index);
++        if (index < 0) {
+             return null;
+         }
+         return currentGroupByExprData[index];
+@@ -287,18 +469,28 @@ public final Object getCurrentGroupExprData(Expression expr) {
+      *            expression data to set
+      */
+     public final void setCurrentGroupExprData(Expression expr, Object obj) {
+-        Integer index = exprToIndexInGroupByData.get(expr);
+-        if (index != null) {
++        int index;
++        if (expr.hasGroupSlot(this, exprEpoch) && (index = expr.getGroupSlot()) >= 0) {
+             assert currentGroupByExprData[index] == null;
+             currentGroupByExprData[index] = obj;
+             return;
+         }
+-        index = exprToIndexInGroupByData.size();
+-        exprToIndexInGroupByData.put(expr, index);
+-        if (index >= currentGroupByExprData.length) {
+-            currentGroupByExprData = Arrays.copyOf(currentGroupByExprData, currentGroupByExprData.length * 2);
+-            updateCurrentGroupExprData();
++        index = findExprSlot(expr);
++        if (index < 0) {
++            index = exprSlotCount;
++            if (index == exprSlots.length) {
++                exprSlots = Arrays.copyOf(exprSlots, index * 2);
++            }
++            exprSlots[index] = expr;
++            exprSlotCount = index + 1;
++            if (index >= currentGroupByExprData.length) {
++                currentGroupByExprData = Arrays.copyOf(currentGroupByExprData, currentGroupByExprData.length * 2);
++                updateCurrentGroupExprData();
++            }
++        } else {
++            assert currentGroupByExprData[index] == null;
+         }
++        expr.setGroupSlot(this, exprEpoch, index);
+         currentGroupByExprData[index] = obj;
+     }
+ 
+@@ -308,7 +500,7 @@ public final void setCurrentGroupExprData(Expression expr, Object obj) {
+      * @return new object array to holds group-by data.
+      */
+     final Object[] createRow() {
+-        return new Object[Math.max(exprToIndexInGroupByData.size(), expressions.size())];
++        return new Object[Math.max(exprSlotCount, expressions.size())];
+     }
+ 
+     /**
+@@ -373,7 +565,8 @@ public int getCurrentGroupRowId() {
+      */
+     public void reset() {
+         currentGroupByExprData = null;
+-        exprToIndexInGroupByData.clear();
++        exprSlotCount = 0;
++        exprEpoch++;
+         windowData.clear();
+         windowPartitionData.clear();
+         currentGroupRowId = 0;
+@@ -420,7 +613,7 @@ public void resetLazy() {
+      * Moves group data to the next group in lazy mode.
+      */
+     public void nextLazyGroup() {
+-        currentGroupByExprData = new Object[Math.max(exprToIndexInGroupByData.size(), expressions.size())];
++        currentGroupByExprData = new Object[Math.max(exprSlotCount, expressions.size())];
+     }
+ 
+     /**
+diff --git a/h2/src/main/org/h2/expression/Expression.java b/h2/src/main/org/h2/expression/Expression.java
+index eb952ba..99270fa 100644
+--- a/h2/src/main/org/h2/expression/Expression.java
++++ b/h2/src/main/org/h2/expression/Expression.java
+@@ -62,6 +62,47 @@ public abstract class Expression implements HasSQL, Typed {
+ 
+     private boolean addedToFilter;
+ 
++    /**
++     * Group-aggregate slot cache. {@code groupSlotOwner} is the {@code SelectGroups}
++     * instance the slot belongs to; {@code groupSlotEpoch} matches that collector's
++     * current execution. Slot {@code -1} means this expression has no group data.
++     * A grouped query reads this on every source row, so it has to be a field check.
++     */
++    private Object groupSlotOwner;
++
++    private int groupSlotEpoch;
++
++    private int groupSlot = -1;
++
++    /**
++     * @param owner the group collector
++     * @param epoch that collector's execution epoch
++     * @return true when {@link #getGroupSlot()} is valid
++     */
++    public final boolean hasGroupSlot(Object owner, int epoch) {
++        return groupSlotOwner == owner && groupSlotEpoch == epoch;
++    }
++
++    /**
++     * @return cached slot, or {@code -1} when this expression has no group data
++     */
++    public final int getGroupSlot() {
++        return groupSlot;
++    }
++
++    /**
++     * Remember where this expression's aggregate data lives for one execution.
++     *
++     * @param owner the group collector
++     * @param epoch that collector's execution epoch
++     * @param slot slot index, or {@code -1} for a known miss
++     */
++    public final void setGroupSlot(Object owner, int epoch, int slot) {
++        groupSlotOwner = owner;
++        groupSlotEpoch = epoch;
++        groupSlot = slot;
++    }
++
+     /**
+      * Get the SQL snippet for a list of expressions.
+      *
+diff --git a/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java b/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
+index 9ab293d..edf60eb 100644
+--- a/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
++++ b/h2/src/main/org/h2/expression/aggregate/AggregateDataDefault.java
+@@ -5,11 +5,13 @@
+  */
+ package org.h2.expression.aggregate;
+ 
++import org.h2.api.ErrorCode;
+ import org.h2.engine.SessionLocal;
+ import org.h2.expression.function.BitFunction;
+ import org.h2.message.DbException;
+ import org.h2.value.TypeInfo;
+ import org.h2.value.Value;
++import org.h2.value.ValueBigint;
+ import org.h2.value.ValueBoolean;
+ import org.h2.value.ValueNull;
+ 
+@@ -21,6 +23,13 @@ final class AggregateDataDefault extends AggregateData {
+     private final AggregateType aggregateType;
+     private final TypeInfo dataType;
+     private Value value;
++    /**
++     * SUM of a type whose result is BIGINT. Adding Value objects here allocated
++     * a bigint and probed the value cache on every source row.
++     */
++    private final boolean sumLong;
++    private long longSum;
++    private boolean hasLongSum;
+ 
+     /**
+      * @param aggregateType the type of the aggregate operation
+@@ -29,10 +38,15 @@ final class AggregateDataDefault extends AggregateData {
+     AggregateDataDefault(AggregateType aggregateType, TypeInfo dataType) {
+         this.aggregateType = aggregateType;
+         this.dataType = dataType;
++        this.sumLong = aggregateType == AggregateType.SUM && dataType.getValueType() == Value.BIGINT;
+     }
+ 
+     @Override
+     void add(SessionLocal session, Value v) {
++        if (sumLong) {
++            addLong(v);
++            return;
++        }
+         if (v == ValueNull.INSTANCE) {
+             return;
+         }
+@@ -100,9 +114,48 @@ void add(SessionLocal session, Value v) {
+         }
+     }
+ 
++    /**
++     * Same result as converting each input to BIGINT and calling
++     * {@link ValueBigint#add}, including the overflow error.
++     */
++    private void addLong(Value v) {
++        if (v == ValueNull.INSTANCE) {
++            return;
++        }
++        long y = longOf(v);
++        if (!hasLongSum) {
++            longSum = y;
++            hasLongSum = true;
++            return;
++        }
++        long x = longSum;
++        long result = x + y;
++        // Sign bit of both summands differs from the sum: overflow.
++        if (((x ^ result) & (y ^ result)) < 0) {
++            throw DbException.get(ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_1, Long.toString(x));
++        }
++        longSum = result;
++    }
++
++    private static long longOf(Value v) {
++        switch (v.getValueType()) {
++        case Value.BOOLEAN:
++        case Value.TINYINT:
++        case Value.SMALLINT:
++        case Value.INTEGER:
++        case Value.BIGINT:
++            return v.getLong();
++        default:
++            return v.convertToBigint(null).getLong();
++        }
++    }
++
+     @SuppressWarnings("incomplete-switch")
+     @Override
+     Value getValue(SessionLocal session) {
++        if (sumLong) {
++            return hasLongSum ? ValueBigint.get(longSum) : ValueNull.INSTANCE;
++        }
+         Value v = value;
+         if (v == null) {
+             return ValueNull.INSTANCE;
+diff --git a/h2/src/main/org/h2/index/IndexCursor.java b/h2/src/main/org/h2/index/IndexCursor.java
+index ff1a516..56bc6e9 100644
+--- a/h2/src/main/org/h2/index/IndexCursor.java
++++ b/h2/src/main/org/h2/index/IndexCursor.java
+@@ -41,6 +41,9 @@ public class IndexCursor implements Cursor {
+ 
+     private SearchRow start, end, intersects;
+     private Cursor cursor;
++    /** Reused equality bounds so a nested-loop probe does not allocate a search row per outer row. */
++    private SearchRow eqStart, eqEnd;
++    private int eqColumn = -1;
+     /**
+      * Contains a {@link Column} or {@code Column[]} depending on the condition type.
+      * @see IndexCondition#isCompoundColumns()
+@@ -66,6 +69,9 @@ public void setIndex(Index index, boolean reverse) {
+         this.index = index;
+         this.reverse = reverse;
+         this.table = index.getTable();
++        eqStart = null;
++        eqEnd = null;
++        eqColumn = -1;
+         Column[] columns = table.getColumns();
+         indexColumns = new IndexColumn[columns.length];
+         IndexColumn[] idxCols = index.getIndexColumns();
+@@ -93,6 +99,9 @@ public void prepare(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+         inColumn = null;
+         inResult = null;
+         intersects = null;
++        if (indexConditions.size() == 1 && prepareEquality(indexConditions.get(0))) {
++            return;
++        }
+         for (IndexCondition condition : indexConditions) {
+             if (condition.isAlwaysFalse()) {
+                 alwaysFalse = true;
+@@ -179,6 +188,56 @@ public void prepare(SessionLocal s, ArrayList<IndexCondition> indexConditions) {
+         }
+     }
+ 
++    /**
++     * Equality lookup ({@code =} / {@code IS NOT DISTINCT FROM}) against one
++     * column. Start and end are distinct rows with the same value, matching
++     * the general path, but both are reused across probes.
++     *
++     * @return {@code true} if this condition was fully prepared
++     */
++    private boolean prepareEquality(IndexCondition condition) {
++        if (index != null && index.isFindUsingFullTableScan()) {
++            return false;
++        }
++        if (condition.isAlwaysFalse() || condition.isCompoundColumns()) {
++            return false;
++        }
++        int compareType = condition.getCompareType();
++        if (compareType != Comparison.EQUAL && compareType != Comparison.EQUAL_NULL_SAFE) {
++            return false;
++        }
++        Column column = condition.getColumn();
++        if (column == null) {
++            return false;
++        }
++        int columnId = column.getColumnId();
++        Value value = condition.getCurrentValue(session);
++        if (eqStart == null) {
++            eqStart = table.getTemplateRow();
++            eqEnd = table.getTemplateRow();
++        } else if (eqColumn >= 0 && eqColumn != columnId) {
++            if (eqColumn == SearchRow.ROWID_INDEX) {
++                eqStart.setKey(0L);
++                eqEnd.setKey(0L);
++            } else {
++                eqStart.setValue(eqColumn, null);
++                eqEnd.setValue(eqColumn, null);
++            }
++        }
++        if (columnId == SearchRow.ROWID_INDEX) {
++            long key = value == ValueNull.INSTANCE ? Long.MIN_VALUE : value.getLong();
++            eqStart.setKey(key);
++            eqEnd.setKey(key);
++        } else {
++            eqStart.setValue(columnId, value);
++            eqEnd.setValue(columnId, value);
++        }
++        eqColumn = columnId;
++        start = eqStart;
++        end = eqEnd;
++        return true;
++    }
++
+     private int[] buildSortTypes(Column[] columns) {
+         IndexColumn[] idxColumns = index.getIndexColumns();
+         int l = Math.max(idxColumns.length, columns.length);
+diff --git a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+index e202542..6f963e0 100644
+--- a/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
++++ b/h2/src/main/org/h2/index/RegularQueryExpressionIndex.java
+@@ -6,21 +6,36 @@
+ package org.h2.index;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.HashSet;
+ 
++import org.h2.command.Command;
+ import org.h2.command.query.AllColumnsForPlan;
+ import org.h2.command.query.Query;
+ import org.h2.engine.Constants;
++import org.h2.engine.DbObject;
++import org.h2.engine.IsolationLevel;
+ import org.h2.engine.SessionLocal;
++import org.h2.expression.ExpressionVisitor;
+ import org.h2.expression.Parameter;
+ import org.h2.expression.condition.Comparison;
++import org.h2.message.DbException;
++import org.h2.result.ResultInterface;
++import org.h2.result.Row;
+ import org.h2.result.SearchRow;
+ import org.h2.result.SortOrder;
+ import org.h2.table.Column;
+ import org.h2.table.IndexColumn;
+ import org.h2.table.QueryExpressionTable;
++import org.h2.table.Table;
+ import org.h2.table.TableFilter;
+ import org.h2.util.IntArray;
++import org.h2.value.TypeInfo;
+ import org.h2.value.Value;
++import org.h2.value.ValueLob;
++import org.h2.value.ValueNull;
++import org.h2.value.ValueRow;
+ 
+ /**
+  * A regular query expression index.
+@@ -34,6 +49,84 @@ public final class RegularQueryExpressionIndex extends QueryExpressionIndex impl
+      */
+     private final long evaluatedAt;
+ 
++    /**
++     * Columns of an equality lookup, in index order. {@code null} when this index
++     * cannot be answered from a materialized result (no equality mask, spatial
++     * condition, or a non-deterministic / non-readonly query).
++     */
++    private final int[] equalityColumns;
++
++    /**
++     * 0 = not yet decided, 1 = materialize, 2 = re-execute the masked query.
++     */
++    private int materializeDecision;
++
++    /**
++     * Unmasked query used to build the lookup map. Kept so a repeated execution
++     * of the same command does not re-parse it.
++     */
++    private Query plainQuery;
++
++    /**
++     * Equality-key to matching rows, in query order. Retained across statements
++     * while the underlying base tables and parameters are unchanged, so a nested
++     * loop does not re-execute the query expression for every probe.
++     */
++    private HashMap<ValueRow, Row[]> materialized;
++
++    /**
++     * {@code true} when {@link #materialized} / {@link #longKeys} reflect a
++     * finished build (including a build that produced no rows).
++     */
++    private boolean materializedReady;
++
++    /**
++     * {@code true} when the map includes uncommitted writes of this transaction
++     * (or was built under read-uncommitted) and must not be reused later.
++     */
++    private boolean materializedDirty;
++
++    /**
++     * Maximum base-table data modification id observed while building a clean
++     * map. {@code -1} when the map is not reusable across statements.
++     * This is not the session snapshot id: that advances on every commit, even
++     * when these tables were not written.
++     */
++    private long materializedTableModId = -1L;
++
++    private long materializedModId;
++
++    private Command materializedCommand;
++
++    private Value[] materializedParams;
++
++    /**
++     * Single integer equality column, probed without allocating a {@link ValueRow}.
++     */
++    private boolean longKeyIndex;
++
++    private LongRowMap longKeys;
++
++    private Row[] longNullRows;
++
++    private boolean building;
++
++    /**
++     * Probes seen in the current statement. The first probe of a statement that
++     * does not already have a reusable map re-executes, so a one-row lookup does
++     * not copy the whole result. The second probe materializes.
++     */
++    private int probesInStatement;
++
++    private long probeStatementModId;
++
++    private Command probeCommand;
++
++    /** Reused when the previous cursor was exhausted, which is the nested-loop case. */
++    private final MaterializedCursor reusedCursor = new MaterializedCursor();
++
++    private static final Row[] EMPTY_ROWS = new Row[0];
++
+     /**
+      * Creates a new instance of a regular query expression index.
+      *
+@@ -59,6 +152,7 @@ public RegularQueryExpressionIndex(QueryExpressionTable table, String querySQL,
+         q.preparePlan();
+         query = q;
+         evaluatedAt = table.getTopQuery() == null ? System.nanoTime() : 0L;
++        equalityColumns = equalityLookupColumns();
+     }
+ 
+     private Query addConditions(QueryExpressionTable table, String querySQL, ArrayList<Parameter> originalParameters,
+@@ -170,6 +264,606 @@ public Cursor findByGeometry(SessionLocal session, SearchRow first, SearchRow la
+     }
+ 
+     private Cursor find(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
++        if (intersection == null && equalityColumns != null && !building) {
++            Cursor materializedCursor = findMaterialized(session, first, last);
++            if (materializedCursor != null) {
++                return materializedCursor;
++            }
++        }
++        return findDirect(session, first, last, intersection);
++    }
++
++    /**
++     * Equality columns this index can probe, or {@code null} when materializing
++     * the query expression and probing it would not be equivalent to re-executing
++     * the masked query. A non-deterministic or writing query must be re-executed
++     * so that side effects and volatile values stay per lookup. Spatial masks are
++     * not representable as a hash key.
++     */
++    private int[] equalityLookupColumns() {
++        if (indexMasks == null || columnIds == null || columnIds.length == 0) {
++            return null;
++        }
++        if (!query.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)
++                || !query.isEverything(ExpressionVisitor.READONLY_VISITOR)) {
++            return null;
++        }
++        int count = 0;
++        for (int id : columnIds) {
++            int mask = indexMasks[id];
++            if ((mask & IndexCondition.SPATIAL_INTERSECTS) != 0) {
++                return null;
++            }
++            if ((mask & IndexCondition.EQUALITY) != 0) {
++                count++;
++            } else {
++                // Range predicates follow equality columns; they are applied
++                // after the hash probe, same as QueryExpressionCursor.
++                break;
++            }
++        }
++        if (count == 0) {
++            return null;
++        }
++        return Arrays.copyOf(columnIds, count);
++    }
++
++    /**
++     * @return a cursor over the materialized rows, or {@code null} to use the
++     *         direct (re-executing) path
++     */
++    private Cursor findMaterialized(SessionLocal session, SearchRow first, SearchRow last) {
++        if (first == null) {
++            // No equality bound: the direct plan still has to run.
++            return null;
++        }
++        // A missing search value (not SQL NULL) cannot use the map. Count it
++        // before ensureMap so a one-shot lookup does not materialize.
++        for (int columnId : equalityColumns) {
++            if (first.getValue(columnId) == null) {
++                return null;
++            }
++        }
++        if (!ensureMap(session)) {
++            return null;
++        }
++        // One integer key is the nested-loop case (a fact row probing a grouped
++        // dimension). Don't allocate a key array per outer row.
++        if (longKeyIndex && equalityColumns.length == 1) {
++            Value value = first.getValue(equalityColumns[0]);
++            if (value == null) {
++                return null;
++            }
++            value = convertForKey(session, equalityColumns[0], value);
++            Row[] rows;
++            if (value == ValueNull.INSTANCE) {
++                rows = longNullRows;
++            } else {
++                rows = longKeys == null ? null : longKeys.get(value.getLong());
++            }
++            if (rows == null) {
++                rows = EMPTY_ROWS;
++            } else if (columnIds.length != 1) {
++                rows = filterBounds(rows, first, last);
++            }
++            return cursorFor(rows);
++        }
++        Value[] keyValues = new Value[equalityColumns.length];
++        for (int i = 0; i < equalityColumns.length; i++) {
++            int columnId = equalityColumns[i];
++            Value value = first.getValue(columnId);
++            if (value == null) {
++                return null;
++            }
++            keyValues[i] = convertForKey(session, columnId, value);
++        }
++        return cursorFor(lookup(keyValues, first, last));
++    }
++
++    /**
++     * @return {@code false} when this probe must re-execute the query
++     */
++    private boolean ensureMap(SessionLocal session) {
++        if (materializeDecision == 0) {
++            if (!decideMaterialize(session)) {
++                return false;
++            }
++        } else if (materializeDecision != 1) {
++            return false;
++        }
++        if (reuseMaterialized(session)) {
++            return true;
++        }
++        // One direct probe is cheaper than hashing the whole result when the
++        // outer side yields a single row. A second probe in the same statement
++        // means a nested loop, which is the case this cache exists for.
++        long statementMod = session.getStatementModificationDataId();
++        Command command = session.getCurrentCommand();
++        if (probeCommand != command || probeStatementModId != statementMod) {
++            probesInStatement = 0;
++            probeCommand = command;
++            probeStatementModId = statementMod;
++        }
++        if (++probesInStatement < 2) {
++            return false;
++        }
++        return ensureMaterialized(session);
++    }
++
++    /**
++     * Materialize only when pushing the lookup predicate does not open a
++     * selective access path. Otherwise each nested-loop probe re-executes what
++     * is essentially a full scan (typical of an unindexed derived table or an
++     * aggregate), which dominates joins against even a tiny outer table.
++     */
++    private boolean decideMaterialize(SessionLocal session) {
++        double masked = query.getCost();
++        // A unique index probe is far below this. Refreshing the plan here would
++        // see current statistics, but it also rebuilds state the direct path
++        // relies on, so trust the cost computed when this index was created and
++        // only spend a plain prepare when that cost is not already a cheap lookup.
++        if (masked >= 0 && masked < 80d) {
++            materializeDecision = 2;
++            return false;
++        }
++        Query plain = session.prepareQueryExpression(querySQL, table.getQueryScope());
++        if (!plain.isEverything(ExpressionVisitor.INDEPENDENT_VISITOR)
++                || !plain.isEverything(ExpressionVisitor.DETERMINISTIC_VISITOR)
++                || !plain.isEverything(ExpressionVisitor.READONLY_VISITOR)) {
++            materializeDecision = 2;
++            return false;
++        }
++        plain.setNeverLazy(true);
++        plain.preparePlan();
++        double plainCost = plain.getCost();
++        // Push-down that is several times cheaper is a real index (or an equally
++        // selective path). Re-executing that is cheaper than hashing every row,
++        // and it preserves the row order of that plan.
++        if (plainCost > masked * 8d && masked + 50d < plainCost) {
++            materializeDecision = 2;
++            return false;
++        }
++        // Re-executing is what fires SELECT triggers. Folding those executions
++        // into one map would change how often they run.
++        if (hasDependentSelectTrigger(plain)) {
++            materializeDecision = 2;
++            return false;
++        }
++        plainQuery = plain;
++        materializeDecision = 1;
++        return true;
++    }
++
++    /**
++     * @return {@code true} when the map already built for this session is still
++     *         the one this statement must see
++     */
++    private boolean reuseMaterialized(SessionLocal session) {
++        if (!materializedReady) {
++            return false;
++        }
++        long statementMod = session.getStatementModificationDataId();
++        Command command = session.getCurrentCommand();
++        if (materializedCommand == command && materializedModId == statementMod) {
++            return true;
++        }
++        if (materializedDirty || session.getIsolationLevel() == IsolationLevel.READ_UNCOMMITTED
++                || !sameValues(materializedParams, parameterSnapshot(session))) {
++            return false;
++        }
++        DependencyInfo info = dependencyInfo(session, plainQuery);
++        if (info.unstable || info.updated || info.modId != materializedTableModId) {
++            return false;
++        }
++        // The rest of this statement can hit on the command identity alone.
++        materializedCommand = command;
++        materializedModId = statementMod;
++        return true;
++    }
++
++    private boolean ensureMaterialized(SessionLocal session) {
++        Value[] params = parameterSnapshot(session);
++        long statementMod = session.getStatementModificationDataId();
++        Command command = session.getCurrentCommand();
++        boolean reusable = false;
++        long tableMod = -1L;
++        if (session.getIsolationLevel() != IsolationLevel.READ_UNCOMMITTED) {
++            DependencyInfo info = dependencyInfo(session, plainQuery);
++            reusable = !info.unstable && !info.updated;
++            if (reusable) {
++                tableMod = info.modId;
++            }
++        }
++        building = true;
++        try {
++            copyParameters(plainQuery, session);
++            Built built;
++            try (ResultInterface result = plainQuery.query(0)) {
++                built = buildMap(session, result);
++            }
++            materialized = built.map;
++            longKeys = built.longKeys;
++            longNullRows = built.nullRows;
++            longKeyIndex = built.longKey;
++            materializedReady = true;
++            materializedDirty = !reusable;
++            materializedTableModId = reusable ? tableMod : -1L;
++            materializedModId = statementMod;
++            materializedCommand = command;
++            materializedParams = params;
++            return true;
++        } finally {
++            building = false;
++        }
++    }
++
++    private Built buildMap(SessionLocal session, ResultInterface result) {
++        int columnCount = table.getColumns().length;
++        boolean longKey = isLongKey();
++        HashMap<ValueRow, ArrayList<Row>> groups = longKey ? null : new HashMap<>();
++        HashMap<Long, ArrayList<Row>> longGroups = longKey ? new HashMap<>() : null;
++        ArrayList<Row> nullRows = null;
++        while (result.next()) {
++            Value[] source = result.currentRow();
++            Value[] data = new Value[columnCount];
++            for (int i = 0; i < columnCount; i++) {
++                Value value = i < source.length ? source[i] : null;
++                if (value == null) {
++                    value = ValueNull.INSTANCE;
++                } else if (value instanceof ValueLob) {
++                    // The source result is closed after the map is built.
++                    value = ((ValueLob) value).copyToResult();
++                }
++                data[i] = value;
++            }
++            Value[] keyValues = new Value[equalityColumns.length];
++            for (int i = 0; i < equalityColumns.length; i++) {
++                int columnId = equalityColumns[i];
++                keyValues[i] = convertForKey(session, columnId, data[columnId]);
++            }
++            Row row = Row.get(data, SearchRow.MEMORY_CALCULATE);
++            if (longKey) {
++                Value key = keyValues[0];
++                if (key == ValueNull.INSTANCE) {
++                    if (nullRows == null) {
++                        nullRows = new ArrayList<>(1);
++                    }
++                    nullRows.add(row);
++                } else {
++                    longGroups.computeIfAbsent(key.getLong(), k -> new ArrayList<>(1)).add(row);
++                }
++            } else {
++                groups.computeIfAbsent(ValueRow.get(keyValues), k -> new ArrayList<>(1)).add(row);
++            }
++        }
++        Built built = new Built();
++        built.longKey = longKey;
++        if (longKey) {
++            if (!longGroups.isEmpty()) {
++                LongRowMap map = new LongRowMap(longGroups.size());
++                for (HashMap.Entry<Long, ArrayList<Row>> entry : longGroups.entrySet()) {
++                    ArrayList<Row> list = entry.getValue();
++                    map.put(entry.getKey().longValue(), list.toArray(new Row[list.size()]));
++                }
++                built.longKeys = map;
++            }
++            if (nullRows != null) {
++                built.nullRows = nullRows.toArray(new Row[nullRows.size()]);
++            }
++        } else {
++            HashMap<ValueRow, Row[]> map = new HashMap<>(Math.max(4, groups.size() * 2));
++            for (HashMap.Entry<ValueRow, ArrayList<Row>> entry : groups.entrySet()) {
++                ArrayList<Row> list = entry.getValue();
++                map.put(entry.getKey(), list.toArray(new Row[list.size()]));
++            }
++            built.map = map;
++        }
++        return built;
++    }
++
++    /**
++     * {@link Column#convert} with the fast path of {@link Value#convertTo}
++     * inlined: a value already of the column type (and not CHAR, which pads)
++     * is returned as-is. NULL converts to NULL for every target type.
++     */
++    private Value convertForKey(SessionLocal session, int columnId, Value value) {
++        Column column = table.getColumn(columnId);
++        TypeInfo type = column.getType();
++        int valueType = value.getValueType();
++        if (valueType == Value.NULL
++                || (valueType == type.getValueType() && valueType != Value.CHAR && type.getExtTypeInfo() == null)) {
++            return value;
++        }
++        return column.convert(session, value);
++    }
++
++    /** Integer equality column: SQL equality matches {@link Value#getLong()} after convert. */
++    private boolean isLongKey() {
++        if (equalityColumns.length != 1) {
++            return false;
++        }
++        int type = table.getColumn(equalityColumns[0]).getType().getValueType();
++        return type == Value.TINYINT || type == Value.SMALLINT || type == Value.INTEGER || type == Value.BIGINT;
++    }
++
++    private Row[] lookup(Value[] keyValues, SearchRow first, SearchRow last) {
++        Row[] rows;
++        if (longKeyIndex) {
++            Value key = keyValues[0];
++            if (key == ValueNull.INSTANCE) {
++                rows = longNullRows;
++            } else {
++                rows = longKeys == null ? null : longKeys.get(key.getLong());
++            }
++        } else {
++            rows = materialized == null ? null : materialized.get(ValueRow.get(keyValues));
++        }
++        if (rows == null) {
++            return EMPTY_ROWS;
++        }
++        if (columnIds.length != equalityColumns.length) {
++            return filterBounds(rows, first, last);
++        }
++        return rows;
++    }
++
++    private Cursor cursorFor(Row[] rows) {
++        MaterializedCursor cursor = reusedCursor;
++        if (cursor.inUse) {
++            cursor = new MaterializedCursor();
++        }
++        cursor.reset(rows);
++        return cursor;
++    }
++
++    /**
++     * SELECT triggers on a table this expression reads. Firing them once per
++     * materialization instead of once per probe would be visible to user code.
++     */
++    private static boolean hasDependentSelectTrigger(Query query) {
++        for (Table dependency : dependencyTables(query)) {
++            if (dependency.hasSelectTrigger()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Base-table modification id, excluding the session snapshot id (that one
++     * advances on every commit). Unstable when a dependency cannot be tracked,
++     * such as a linked table or a virtual table.
++     */
++    private static DependencyInfo dependencyInfo(SessionLocal session, Query query) {
++        DependencyInfo info = new DependencyInfo();
++        boolean anyBase = false;
++        boolean sawVirtual = false;
++        for (Table dependency : dependencyTables(query)) {
++            if (dependency instanceof QueryExpressionTable) {
++                sawVirtual = true;
++                if (dependency.hasSelectTrigger()) {
++                    info.unstable = true;
++                }
++                continue;
++            }
++            anyBase = true;
++            if (session.isUpdatedInCurrentTransaction(dependency)) {
++                info.updated = true;
++            }
++            long id = dependency.getMaxDataModificationId();
++            if (id == Long.MAX_VALUE) {
++                info.unstable = true;
++                return info;
++            }
++            if (id > info.modId) {
++                info.modId = id;
++            }
++        }
++        if (!anyBase && sawVirtual) {
++            info.unstable = true;
++        }
++        return info;
++    }
++
++    private static HashSet<Table> dependencyTables(Query query) {
++        HashSet<Table> tables = new HashSet<>();
++        HashSet<DbObject> dependencies = new HashSet<>();
++        query.isEverything(ExpressionVisitor.getDependenciesVisitor(dependencies));
++        for (DbObject dependency : dependencies) {
++            if (dependency instanceof Table) {
++                addDependency(tables, (Table) dependency);
++            }
++        }
++        for (Table dependency : query.getTables()) {
++            addDependency(tables, dependency);
++        }
++        return tables;
++    }
++
++    private static void addDependency(HashSet<Table> out, Table dependency) {
++        if (dependency == null || !out.add(dependency)) {
++            return;
++        }
++        if (dependency instanceof QueryExpressionTable) {
++            ArrayList<Table> nested = ((QueryExpressionTable) dependency).getQueryTables();
++            if (nested != null) {
++                for (Table table : nested) {
++                    addDependency(out, table);
++                }
++            }
++        }
++    }
++
++    /** Result of one pass over the tables a query expression reads. */
++    private static final class DependencyInfo {
++        long modId;
++        boolean updated;
++        boolean unstable;
++    }
++
++    /** Frozen lookup structures. Only one of {@code map} / {@code longKeys} is set. */
++    private static final class Built {
++        HashMap<ValueRow, Row[]> map;
++        LongRowMap longKeys;
++        Row[] nullRows;
++        boolean longKey;
++    }
++
++    /**
++     * Open-addressed map from a long equality key to the rows that produced it,
++     * in query order. Avoids boxing a {@link ValueRow} on every nested-loop probe.
++     */
++    private static final class LongRowMap {
++        private long[] keys;
++        private Row[][] rows;
++        private byte[] state;
++        private int mask;
++        private int size;
++
++        LongRowMap(int expected) {
++            int capacity = 16;
++            int need = Math.max(8, expected * 2);
++            while (capacity < need) {
++                capacity <<= 1;
++            }
++            keys = new long[capacity];
++            rows = new Row[capacity][];
++            state = new byte[capacity];
++            mask = capacity - 1;
++        }
++
++        void put(long key, Row[] value) {
++            if (size * 2 >= keys.length) {
++                rehash();
++            }
++            int index = mix(key) & mask;
++            while (state[index] != 0) {
++                if (keys[index] == key) {
++                    rows[index] = value;
++                    return;
++                }
++                index = (index + 1) & mask;
++            }
++            state[index] = 1;
++            keys[index] = key;
++            rows[index] = value;
++            size++;
++        }
++
++        Row[] get(long key) {
++            int index = mix(key) & mask;
++            byte[] occupied = state;
++            while (occupied[index] != 0) {
++                if (keys[index] == key) {
++                    return rows[index];
++                }
++                index = (index + 1) & mask;
++            }
++            return null;
++        }
++
++        private void rehash() {
++            long[] oldKeys = keys;
++            Row[][] oldRows = rows;
++            byte[] oldState = state;
++            int capacity = oldKeys.length << 1;
++            keys = new long[capacity];
++            rows = new Row[capacity][];
++            state = new byte[capacity];
++            mask = capacity - 1;
++            size = 0;
++            for (int i = 0; i < oldKeys.length; i++) {
++                if (oldState[i] != 0) {
++                    put(oldKeys[i], oldRows[i]);
++                }
++            }
++        }
++
++        private static int mix(long key) {
++            long x = key * 0x9E3779B97F4A7C15L;
++            x ^= x >>> 32;
++            return (int) x;
++        }
++    }
++
++    private Row[] filterBounds(Row[] rows, SearchRow first, SearchRow last) {
++        if (rows.length == 1) {
++            Row row = rows[0];
++            if (first != null && compareRows(row, first) < 0) {
++                return EMPTY_ROWS;
++            }
++            if (last != null && compareRows(row, last) > 0) {
++                return EMPTY_ROWS;
++            }
++            return rows;
++        }
++        int n = 0;
++        Row[] matched = null;
++        for (Row row : rows) {
++            if (first != null && compareRows(row, first) < 0) {
++                continue;
++            }
++            if (last != null && compareRows(row, last) > 0) {
++                continue;
++            }
++            if (matched == null) {
++                matched = new Row[rows.length];
++            }
++            matched[n++] = row;
++        }
++        if (n == 0) {
++            return EMPTY_ROWS;
++        }
++        return n == matched.length ? matched : Arrays.copyOf(matched, n);
++    }
++
++    private Value[] parameterSnapshot(SessionLocal session) {
++        if (originalParameters == null || originalParameters.isEmpty()) {
++            return Value.EMPTY_VALUES;
++        }
++        int size = originalParameters.size();
++        Value[] values = new Value[size];
++        for (int i = 0; i < size; i++) {
++            Parameter parameter = originalParameters.get(i);
++            values[i] = parameter == null ? null : parameter.getValue(session);
++        }
++        return values;
++    }
++
++    private static boolean sameValues(Value[] a, Value[] b) {
++        if (a == b) {
++            return true;
++        }
++        if (a == null || b == null || a.length != b.length) {
++            return false;
++        }
++        for (int i = 0; i < a.length; i++) {
++            Value left = a[i];
++            Value right = b[i];
++            if (left == null) {
++                if (right != null) {
++                    return false;
++                }
++            } else if (!left.equals(right)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private void copyParameters(Query target, SessionLocal session) {
++        if (originalParameters == null) {
++            return;
++        }
++        ArrayList<Parameter> paramList = target.getParameters();
++        for (Parameter orig : originalParameters) {
++            if (orig != null) {
++                setParameter(paramList, orig.getIndex(), orig.getValue(session));
++            }
++        }
++    }
++
++    private Cursor findDirect(SessionLocal session, SearchRow first, SearchRow last, SearchRow intersection) {
+         ArrayList<Parameter> paramList = query.getParameters();
+         if (originalParameters != null) {
+             for (Parameter orig : originalParameters) {
+@@ -219,4 +913,53 @@ private static void setParameter(ArrayList<Parameter> paramList, int x, Value v)
+         param.setValue(v);
+     }
+ 
++    /**
++     * Cursor over a materialized bucket. Rows stay in the order the unmasked
++     * query produced them.
++     */
++    private static final class MaterializedCursor implements Cursor {
++
++        private Row[] rows = EMPTY_ROWS;
++        private int index = -1;
++        private Row current;
++        private boolean inUse;
++
++        void reset(Row[] rows) {
++            this.rows = rows == null ? EMPTY_ROWS : rows;
++            this.index = -1;
++            this.current = null;
++            this.inUse = true;
++        }
++
++        @Override
++        public Row get() {
++            return current;
++        }
++
++        @Override
++        public SearchRow getSearchRow() {
++            return current;
++        }
++
++        @Override
++        public boolean next() {
++            int next = index + 1;
++            Row[] data = rows;
++            if (next >= data.length) {
++                index = next;
++                current = null;
++                inUse = false;
++                return false;
++            }
++            index = next;
++            current = data[next];
++            return true;
++        }
++
++        @Override
++        public boolean previous() {
++            throw DbException.getInternalError(toString());
++        }
++    }
++
+ }
+diff --git a/h2/src/main/org/h2/table/QueryExpressionTable.java b/h2/src/main/org/h2/table/QueryExpressionTable.java
+index 3c5ff97..d79760e 100644
+--- a/h2/src/main/org/h2/table/QueryExpressionTable.java
++++ b/h2/src/main/org/h2/table/QueryExpressionTable.java
+@@ -260,6 +260,16 @@ public final List<Index> getIndexes() {
+         return List.of();
+     }
+ 
++    /**
++     * Tables this query expression was compiled against.
++     * {@code null} if a view failed to compile.
++     *
++     * @return the underlying tables, or {@code null}
++     */
++    public final ArrayList<Table> getQueryTables() {
++        return tables;
++    }
++
+     @Override
+     public long getMaxDataModificationId() {
+         // if nothing was modified in the database since the last check, and the

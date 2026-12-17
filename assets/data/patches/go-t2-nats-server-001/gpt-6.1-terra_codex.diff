@@ -1,0 +1,197 @@
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..5084a22 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3044,112 +3044,106 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 		start = seq
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
++	if start > lseq {
++		return nil, didLoad, ErrStoreMsgNotFound
++	}
++	// Inspect cached messages without copying their payloads until one matches.
++	// The candidate only aliases the cache while the block lock is held.
++	var candidate StoreMsg
++
++	// When messages are cached, look for a nearby match before walking the
++	// subject index. Consumers commonly read consecutive matching messages,
++	// whereas intersecting the index can visit many subjects for every read.
++	// Bound the probe so sparse filters can still use the index to skip ahead.
++	if mb.cacheAlreadyLoaded() && uint64(mb.fss.Size()) < lseq-start {
++		end := min(lseq, start+min(uint64(63), lseq-start))
++		for seq := start; seq <= end; seq++ {
++			if mb.dmap.Exists(seq) {
++				updateLLTS = true
++				continue
++			}
++			llseq := mb.llseq
++			fsm, err := mb.cacheLookupNoCopy(seq, &candidate)
++			if err != nil {
++				continue
++			}
++			updateLLTS = false
++			if sl.HasInterest(fsm.subj) {
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++				if sm == nil {
++					sm = new(StoreMsg)
++				}
++				fsm.copy(sm)
++				if fsm.hdr == nil {
++					sm.hdr = nil
++				}
++				sm.subj = copyString(fsm.subj)
++				return sm, expireOk, nil
++			}
++			mb.llseq = llseq
++		}
++		if end == lseq {
++			return nil, didLoad, ErrStoreMsgNotFound
++		}
++		start = end + 1
++	}
+ 
+-	// If the FSS state has fewer entries than sequences in the linear scan,
+-	// then use intersection instead as likely going to be cheaper. This will
+-	// often be the case with high numbers of deletes, as well as a smaller
+-	// number of subjects in the block.
++	// Use the subject index to find a lower bound for the next match when
++	// it is smaller than the remaining sequence range. Once a subject can
++	// have a message at start, no later index entry can improve that bound.
+ 	if uint64(mb.fss.Size()) < lseq-start {
+-		// If there are no subject matches then this is effectively no-op.
+-		hseq := uint64(math.MaxUint64)
++		first := lseq + 1
+ 		var ierr error
+ 		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
+ 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+-				// mb is already loaded into the cache so should be fast-ish.
+ 				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+ 					return false
+ 				}
+ 			}
+-			first := max(start, ss.First)
+-			if first > ss.Last || first >= hseq {
+-				// The start cutoff is after the last sequence for this subject,
+-				// or we think we already know of a subject with an earlier msg
+-				// than our first seq for this subject.
+-				return true
+-			}
+-			// Need messages loaded from here on out.
+-			if mb.cacheNotLoaded() {
+-				if ierr = mb.loadMsgsWithLock(); ierr != nil {
+-					return false
+-				}
+-				didLoad = true
+-			}
+-			if sm == nil {
+-				sm = new(StoreMsg)
+-			}
+-			if first == ss.First {
+-				// If the start floor is below where this subject starts then we can
+-				// short-circuit, avoiding needing to scan for the next message.
+-				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+-					sm = fsm
+-					hseq = ss.First
+-				}
+-				return true
+-			}
+-			for seq := first; seq <= ss.Last; seq++ {
+-				// Otherwise we have a start floor that intersects where this subject
+-				// has messages in the block, so we need to walk up until we find a
+-				// message matching the subject.
+-				if mb.dmap.Exists(seq) {
+-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+-					// Instead we will update it only once in a defer.
+-					updateLLTS = true
+-					continue
+-				}
+-				llseq := mb.llseq
+-				fsm, err := mb.cacheLookup(seq, sm)
+-				if err != nil {
+-					continue
+-				}
+-				updateLLTS = false // cacheLookup already updated it.
+-				if sl.HasInterest(fsm.subj) {
+-					hseq = seq
+-					sm = fsm
+-					break
+-				}
+-				// If we are here we did not match, so put the llseq back.
+-				mb.llseq = llseq
++			if start <= ss.Last {
++				first = min(first, max(start, ss.First))
+ 			}
+-			return true
++			return first > start
+ 		})
+ 		if ierr != nil {
+ 			return nil, false, ierr
+ 		}
+-		if hseq < uint64(math.MaxUint64) && sm != nil {
+-			return sm, didLoad && start == lseq, nil
++		if first > lseq {
++			return nil, didLoad, ErrStoreMsgNotFound
+ 		}
+-	} else {
+-		// Need messages loaded from here on out.
+-		if mb.cacheNotLoaded() {
+-			if err := mb.loadMsgsWithLock(); err != nil {
+-				return nil, false, err
+-			}
+-			didLoad = true
++		start = first
++	}
++
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return nil, false, err
+ 		}
+-		if sm == nil {
+-			sm = new(StoreMsg)
++		didLoad = true
++	}
++	for seq := start; seq <= lseq; seq++ {
++		if mb.dmap.Exists(seq) {
++			updateLLTS = true
++			continue
+ 		}
+-
+-		for seq := start; seq <= lseq; seq++ {
+-			if mb.dmap.Exists(seq) {
+-				// Optimisation to avoid calling cacheLookup which hits time.Now().
+-				// Instead we will update it only once in a defer.
+-				updateLLTS = true
+-				continue
+-			}
+-			llseq := mb.llseq
+-			fsm, err := mb.cacheLookup(seq, sm)
+-			if err != nil {
+-				continue
++		llseq := mb.llseq
++		fsm, err := mb.cacheLookupNoCopy(seq, &candidate)
++		if err != nil {
++			continue
++		}
++		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++		updateLLTS = false
++		if sl.HasInterest(fsm.subj) {
++			if sm == nil {
++				sm = new(StoreMsg)
+ 			}
+-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-			updateLLTS = false // cacheLookup already updated it.
+-			if sl.HasInterest(fsm.subj) {
+-				return fsm, expireOk, nil
++			fsm.copy(sm)
++			if fsm.hdr == nil {
++				sm.hdr = nil
+ 			}
+-			// If we are here we did not match, so put the llseq back.
+-			mb.llseq = llseq
++			sm.subj = copyString(fsm.subj)
++			return sm, expireOk, nil
+ 		}
++		mb.llseq = llseq
+ 	}
+ 
+ 	return nil, didLoad, ErrStoreMsgNotFound

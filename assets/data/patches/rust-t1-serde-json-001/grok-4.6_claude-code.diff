@@ -1,0 +1,421 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..2119a94 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -425,9 +425,39 @@ impl<'a> SliceRead<'a> {
+         }
+     }
+ 
++    /// Advance `self.index` until the next `"`, `\`, or (if
++    /// `forbid_control_characters`) a byte in `0x00..=0x1F`.
++    ///
++    /// Upon return, `self.index` is at that byte, or at `slice.len()` if none
++    /// was found. Immediately bails out on empty strings and consecutive
++    /// escapes so that `\uXXXX` handling stays on the slow path only.
++    #[inline]
++    fn skip_to_escape(&mut self, forbid_control_characters: bool) -> bool {
++        // Immediately bail out on empty strings and consecutive escapes (for
++        // example in `\uXXXX`). Returns whether the skipped *content* was ASCII
++        // (true when nothing is consumed).
++        if self.index == self.slice.len() || ESCAPE[self.slice[self.index] as usize] {
++            return true;
++        }
++
++        let first_ascii = self.slice[self.index] < 0x80;
++        let rest = &self.slice[self.index + 1..];
++        // Tiny values (field names, tags) stay on an inlined SWAR/scalar path.
++        // Longer runs jump to the SIMD scanner, which is kept out-of-line so
++        // this prologue can be inlined into `parse_str_bytes`.
++        let (offset, rest_ascii) = if rest.len() < 16 && forbid_control_characters {
++            skip_to_escape_swar(rest)
++        } else {
++            skip_to_escape_slow(rest, forbid_control_characters)
++        };
++        self.index += 1 + offset;
++        first_ascii && rest_ascii
++    }
++
+     /// The big optimization here over IoRead is that if the string contains no
+     /// backslash escape sequences, the returned &str is a slice of the raw JSON
+     /// data so we avoid copying into the scratch space.
++    #[inline]
+     fn parse_str_bytes<'s, T, F>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+@@ -436,15 +466,17 @@ impl<'a> SliceRead<'a> {
+     ) -> Result<Reference<'a, 's, T>>
+     where
+         T: ?Sized + 's,
+-        F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
+     {
+         // Index of the first byte not yet copied into the scratch space.
+         let mut start = self.index;
++        // True if every raw (unescaped) content byte seen so far is ASCII.
++        // Combined with the fact that `parse_escape` emits well-formed UTF-8,
++        // this lets us skip a second UTF-8 validation pass.
++        let mut all_ascii = true;
+ 
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            all_ascii &= self.skip_to_escape(validate);
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -455,11 +487,11 @@ impl<'a> SliceRead<'a> {
+                         // copying.
+                         let borrowed = &self.slice[start..self.index];
+                         self.index += 1;
+-                        return result(self, borrowed).map(Reference::Borrowed);
++                        return result(self, borrowed, all_ascii).map(Reference::Borrowed);
+                     } else {
+                         scratch.extend_from_slice(&self.slice[start..self.index]);
+                         self.index += 1;
+-                        return result(self, scratch).map(Reference::Copied);
++                        return result(self, scratch, all_ascii).map(Reference::Copied);
+                     }
+                 }
+                 b'\\' => {
+@@ -526,21 +558,27 @@ impl<'a> Read<'a> for SliceRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.parse_str_bytes(scratch, true, as_str)
++        self.parse_str_bytes(scratch, true, |read, bytes, ascii| {
++            if ascii {
++                // SAFETY: every raw content byte was < 0x80, and any `\u`
++                // escapes were decoded with `char::encode_utf8`.
++                Ok(unsafe { str::from_utf8_unchecked(bytes) })
++            } else {
++                as_str(read, bytes)
++            }
++        })
+     }
+ 
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+     ) -> Result<Reference<'a, 's, [u8]>> {
+-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
++        self.parse_str_bytes(scratch, false, |_, bytes, _| Ok(bytes))
+     }
+ 
+     fn ignore_str(&mut self) -> Result<()> {
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
++            self.skip_to_escape(true);
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -653,7 +691,7 @@ impl<'a> Read<'a> for StrRead<'a> {
+     }
+ 
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
++        self.delegate.parse_str_bytes(scratch, true, |_, bytes, _| {
+             // The deserialization input came in as &str with a UTF-8 guarantee,
+             // and the \u-escapes are checked along the way, so don't need to
+             // check here.
+@@ -807,6 +845,298 @@ static ESCAPE: [bool; 256] = {
+     ]
+ };
+ 
++/// Offset of the first `"`, `\`, or (if `forbid_control_characters`) byte
++/// below 0x20, together with whether every *content* byte before that point
++/// is ASCII. Returns `(bytes.len(), ascii)` if none is present.
++#[inline(never)]
++fn skip_to_escape_slow(bytes: &[u8], forbid_control_characters: bool) -> (usize, bool) {
++    if !forbid_control_characters {
++        let index = match memchr::memchr2(b'"', b'\\', bytes) {
++            Some(index) => index,
++            None => bytes.len(),
++        };
++        (index, true)
++    } else {
++        skip_to_escape_control(bytes)
++    }
++}
++
++#[cfg(all(target_arch = "x86_64", not(miri)))]
++#[inline]
++fn skip_to_escape_control(bytes: &[u8]) -> (usize, bool) {
++    #[cfg(feature = "std")]
++    {
++        // AVX2 lives in a `#[target_feature]` function that cannot be inlined
++        // into the SSE2 caller; only pay that call for longer strings.
++        if bytes.len() >= 64 && std::is_x86_feature_detected!("avx2") {
++            // SAFETY: AVX2 was detected on this CPU.
++            return unsafe { skip_to_escape_avx2(bytes) };
++        }
++    }
++    skip_to_escape_sse2(bytes)
++}
++
++#[cfg(not(all(target_arch = "x86_64", not(miri))))]
++#[inline]
++fn skip_to_escape_control(bytes: &[u8]) -> (usize, bool) {
++    skip_to_escape_swar(bytes)
++}
++
++const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
++
++/// SWAR scan: process 8 bytes at a time looking for `"`, `\`, or a control
++/// character. Used on non-x86_64 targets, short strings, and as the scalar
++/// tail of SIMD paths.
++#[inline(always)]
++fn skip_to_escape_swar(bytes: &[u8]) -> (usize, bool) {
++    let mut i = 0;
++    let mut non_ascii = 0u64;
++
++    while i + 16 <= bytes.len() {
++        let w0 = load_u64_le(bytes, i);
++        let w1 = load_u64_le(bytes, i + 8);
++        let m0 = escape_mask(w0);
++        let m1 = escape_mask(w1);
++        if m0 | m1 != 0 {
++            if m0 != 0 {
++                return swar_hit(i, w0, m0, non_ascii);
++            }
++            return swar_hit(i + 8, w1, m1, non_ascii | (w0 & HIGH_BITS));
++        }
++        non_ascii |= (w0 | w1) & HIGH_BITS;
++        i += 16;
++    }
++
++    if i + 8 <= bytes.len() {
++        let w0 = load_u64_le(bytes, i);
++        let m0 = escape_mask(w0);
++        if m0 != 0 {
++            return swar_hit(i, w0, m0, non_ascii);
++        }
++        non_ascii |= w0 & HIGH_BITS;
++        i += 8;
++    }
++
++    while i < bytes.len() && !ESCAPE[bytes[i] as usize] {
++        non_ascii |= bytes[i] as u64 & 0x80;
++        i += 1;
++    }
++    (i, non_ascii == 0)
++}
++
++#[inline(always)]
++fn swar_hit(base: usize, word: u64, mask: u64, prev_non_ascii: u64) -> (usize, bool) {
++    let byte_index = (mask.trailing_zeros() as usize) / 8;
++    let content_bits = if byte_index == 0 {
++        0
++    } else {
++        (1u64 << (byte_index * 8)) - 1
++    };
++    let non_ascii = prev_non_ascii | (word & HIGH_BITS & content_bits);
++    (base + byte_index, non_ascii == 0)
++}
++
++#[inline(always)]
++fn load_u64_le(bytes: &[u8], offset: usize) -> u64 {
++    debug_assert!(offset + 8 <= bytes.len());
++    // SAFETY: caller guarantees `offset + 8 <= bytes.len()`. `[u8; 8]` has
++    // alignment 1, so this is a well-defined unaligned load.
++    let chunk = unsafe { *(bytes.as_ptr().add(offset) as *const [u8; 8]) };
++    u64::from_le_bytes(chunk)
++}
++
++/// High bit of each byte is set iff that byte is `"`, `\`, or `< 0x20`.
++#[inline(always)]
++fn escape_mask(word: u64) -> u64 {
++    const REP: u64 = 0x0101_0101_0101_0101;
++    const QUOTE: u64 = 0x22 * REP;
++    const SLASH: u64 = 0x5C * REP;
++    const TWENTY: u64 = 0x20 * REP;
++
++    let quote = word ^ QUOTE;
++    let slash = word ^ SLASH;
++    // Bytes < 0x20 underflow when subtracting 0x20; `& !word` excludes
++    // bytes that already had the high bit set (>= 0x80).
++    let lt20 = word.wrapping_sub(TWENTY) & !word;
++    let quote_or_slash =
++        (quote.wrapping_sub(REP) & !quote) | (slash.wrapping_sub(REP) & !slash);
++    (lt20 | quote_or_slash) & HIGH_BITS
++}
++
++/// True iff the content bytes of this vector (those before the first set bit
++/// of `mask`) plus any previously seen high bits are all ASCII.
++#[inline(always)]
++fn ascii_hit(prev_non_ascii: u32, high: u32, mask: u32) -> bool {
++    let tz = mask.trailing_zeros();
++    let content_high = high & ((1u32 << tz) - 1);
++    (prev_non_ascii | content_high) == 0
++}
++
++#[cfg(all(target_arch = "x86_64", not(miri)))]
++#[inline]
++fn skip_to_escape_sse2(bytes: &[u8]) -> (usize, bool) {
++    unsafe { skip_to_escape_sse2_impl(bytes) }
++}
++
++#[cfg(all(target_arch = "x86_64", not(miri)))]
++#[inline]
++unsafe fn skip_to_escape_sse2_impl(bytes: &[u8]) -> (usize, bool) {
++    use core::arch::x86_64::{
++        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128,
++        _mm_set1_epi8,
++    };
++
++    let quote = _mm_set1_epi8(b'"' as i8);
++    let slash = _mm_set1_epi8(b'\\' as i8);
++    let ctrl = _mm_set1_epi8(0x1F_u8 as i8);
++
++    #[inline(always)]
++    unsafe fn special_mask(v: __m128i, quote: __m128i, slash: __m128i, ctrl: __m128i) -> u32 {
++        let is_quote = _mm_cmpeq_epi8(v, quote);
++        let is_slash = _mm_cmpeq_epi8(v, slash);
++        // unsigned v <= 0x1F  <=>  max_epu8(v, 0x1F) == 0x1F
++        let is_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(v, ctrl), ctrl);
++        _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(is_quote, is_slash), is_ctrl)) as u32
++    }
++
++    let mut i = 0;
++    let mut non_ascii = 0u32;
++
++    while i + 64 <= bytes.len() {
++        let v0 = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
++        let v1 = _mm_loadu_si128(bytes.as_ptr().add(i + 16) as *const __m128i);
++        let v2 = _mm_loadu_si128(bytes.as_ptr().add(i + 32) as *const __m128i);
++        let v3 = _mm_loadu_si128(bytes.as_ptr().add(i + 48) as *const __m128i);
++        let m0 = special_mask(v0, quote, slash, ctrl);
++        let m1 = special_mask(v1, quote, slash, ctrl);
++        let m2 = special_mask(v2, quote, slash, ctrl);
++        let m3 = special_mask(v3, quote, slash, ctrl);
++        let h0 = _mm_movemask_epi8(v0) as u32;
++        let h1 = _mm_movemask_epi8(v1) as u32;
++        let h2 = _mm_movemask_epi8(v2) as u32;
++        let h3 = _mm_movemask_epi8(v3) as u32;
++        if m0 | m1 | m2 | m3 != 0 {
++            if m0 != 0 {
++                return (i + m0.trailing_zeros() as usize, ascii_hit(non_ascii, h0, m0));
++            }
++            non_ascii |= h0;
++            if m1 != 0 {
++                return (
++                    i + 16 + m1.trailing_zeros() as usize,
++                    ascii_hit(non_ascii, h1, m1),
++                );
++            }
++            non_ascii |= h1;
++            if m2 != 0 {
++                return (
++                    i + 32 + m2.trailing_zeros() as usize,
++                    ascii_hit(non_ascii, h2, m2),
++                );
++            }
++            non_ascii |= h2;
++            return (
++                i + 48 + m3.trailing_zeros() as usize,
++                ascii_hit(non_ascii, h3, m3),
++            );
++        }
++        non_ascii |= h0 | h1 | h2 | h3;
++        i += 64;
++    }
++
++    while i + 16 <= bytes.len() {
++        let v = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
++        let m = special_mask(v, quote, slash, ctrl);
++        let h = _mm_movemask_epi8(v) as u32;
++        if m != 0 {
++            return (i + m.trailing_zeros() as usize, ascii_hit(non_ascii, h, m));
++        }
++        non_ascii |= h;
++        i += 16;
++    }
++
++    let (off, tail_ascii) = skip_to_escape_swar(&bytes[i..]);
++    (i + off, non_ascii == 0 && tail_ascii)
++}
++
++#[cfg(all(feature = "std", target_arch = "x86_64", not(miri)))]
++#[target_feature(enable = "avx2")]
++unsafe fn skip_to_escape_avx2(bytes: &[u8]) -> (usize, bool) {
++    use core::arch::x86_64::{
++        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
++        _mm256_or_si256, _mm256_set1_epi8,
++    };
++
++    let quote = _mm256_set1_epi8(b'"' as i8);
++    let slash = _mm256_set1_epi8(b'\\' as i8);
++    let ctrl = _mm256_set1_epi8(0x1F_u8 as i8);
++
++    #[inline(always)]
++    unsafe fn special_mask(v: __m256i, quote: __m256i, slash: __m256i, ctrl: __m256i) -> u32 {
++        let is_quote = _mm256_cmpeq_epi8(v, quote);
++        let is_slash = _mm256_cmpeq_epi8(v, slash);
++        let is_ctrl = _mm256_cmpeq_epi8(_mm256_max_epu8(v, ctrl), ctrl);
++        _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(is_quote, is_slash), is_ctrl)) as u32
++    }
++
++    let mut i = 0;
++    let mut non_ascii = 0u32;
++
++    while i + 128 <= bytes.len() {
++        let v0 = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
++        let v1 = _mm256_loadu_si256(bytes.as_ptr().add(i + 32) as *const __m256i);
++        let v2 = _mm256_loadu_si256(bytes.as_ptr().add(i + 64) as *const __m256i);
++        let v3 = _mm256_loadu_si256(bytes.as_ptr().add(i + 96) as *const __m256i);
++        let m0 = special_mask(v0, quote, slash, ctrl);
++        let m1 = special_mask(v1, quote, slash, ctrl);
++        let m2 = special_mask(v2, quote, slash, ctrl);
++        let m3 = special_mask(v3, quote, slash, ctrl);
++        let h0 = _mm256_movemask_epi8(v0) as u32;
++        let h1 = _mm256_movemask_epi8(v1) as u32;
++        let h2 = _mm256_movemask_epi8(v2) as u32;
++        let h3 = _mm256_movemask_epi8(v3) as u32;
++        if m0 | m1 | m2 | m3 != 0 {
++            if m0 != 0 {
++                return (i + m0.trailing_zeros() as usize, ascii_hit(non_ascii, h0, m0));
++            }
++            non_ascii |= h0;
++            if m1 != 0 {
++                return (
++                    i + 32 + m1.trailing_zeros() as usize,
++                    ascii_hit(non_ascii, h1, m1),
++                );
++            }
++            non_ascii |= h1;
++            if m2 != 0 {
++                return (
++                    i + 64 + m2.trailing_zeros() as usize,
++                    ascii_hit(non_ascii, h2, m2),
++                );
++            }
++            non_ascii |= h2;
++            return (
++                i + 96 + m3.trailing_zeros() as usize,
++                ascii_hit(non_ascii, h3, m3),
++            );
++        }
++        non_ascii |= h0 | h1 | h2 | h3;
++        i += 128;
++    }
++
++    while i + 32 <= bytes.len() {
++        let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
++        let m = special_mask(v, quote, slash, ctrl);
++        let h = _mm256_movemask_epi8(v) as u32;
++        if m != 0 {
++            return (i + m.trailing_zeros() as usize, ascii_hit(non_ascii, h, m));
++        }
++        non_ascii |= h;
++        i += 32;
++    }
++
++    let (off, tail_ascii) = skip_to_escape_swar(&bytes[i..]);
++    (i + off, non_ascii == 0 && tail_ascii)
++}
++
+ fn next_or_eof<'de, R>(read: &mut R) -> Result<u8>
+ where
+     R: ?Sized + Read<'de>,

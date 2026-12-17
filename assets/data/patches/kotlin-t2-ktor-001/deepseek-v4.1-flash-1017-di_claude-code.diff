@@ -1,0 +1,247 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..1df4e57 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -546,12 +546,12 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+ /**
+  * Reads bytes from the ByteReadChannel until a specified sequence of bytes is encountered or the specified limit is reached.
+  *
+- * This uses the KMP algorithm for finding the string match using a partial match table.
++ * Bytes are scanned in bulk directly inside the channel's buffer and copied to [writeChannel] in large chunks, so
++ * this does not perform a suspending read/write per byte.
+  *
+  *
+  * [Report a problem](https://ktor.io/feedback/?fqname=io.ktor.utils.io.readUntil)
+  *
+- * @see [Knuth–Morris–Pratt algorithm](https://en.wikipedia.org/wiki/Knuth%E2%80%93Morris%E2%80%93Pratt_algorithm)
+  * @param matchString The sequence of bytes to look for.
+  * @param writeChannel The channel to write the read bytes to.
+  * @param limit The maximum number of bytes to read before throwing an exception.
+@@ -559,6 +559,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,48 +569,165 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
++    val matchLength = matchString.size
++    val match = matchString.toByteArray()
++    val matchBuffer = ByteArray(matchLength)
+     var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
+     var rc = 0L
++    val checkLimit = limit != Long.MAX_VALUE
+ 
+-    suspend fun appendPartialMatch() {
+-        writeChannel.writeFully(matchBuffer, 0, matchIndex)
+-        rc += matchIndex
+-        matchIndex = 0
+-    }
+-
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
++    while (!isClosedForRead) {
++        val source = readBuffer
++        val buffer = source.buffer
++        if (buffer.exhausted()) {
++            awaitContent()
++            // Mirror readByte(): a closed channel with no buffered content ends the scan.
++            if (readBuffer.exhausted()) throw EOFException("Not enough data available")
++            continue
+         }
+-    }
+ 
+-    while (!isClosedForRead) {
+-        val byte = readByte()
++        var emitted = 0
++        var found = false
++        var limitExceeded = false
++        var zeroCopyLength = 0
++
++        UnsafeBufferOperations.readFromHead(buffer) { array, start, endExclusive ->
++            var k = matchIndex
++            var p = start
++            var out = 0
++            var consumedHere = endExclusive - start
++            var sink: Sink? = null
++
++            if (!checkLimit) {
++                // Common case: no limit. Scan the whole segment without copying and emit the payload
++                // preceding a (partial) match in one go. Segments without any match are moved into the
++                // destination buffer as a whole, without copying the payload at all.
++                val first = match[0]
++                var matchStart = start
++                var matchIncludesCarried = k > 0
++                scan@ while (p < endExclusive) {
++                    if (k == 0) {
++                        while (p < endExclusive && array[p] != first) p++
++                        if (p >= endExclusive) break@scan
++                        matchStart = p
++                        matchIncludesCarried = false
++                        matchBuffer[0] = first
++                        k = 1
++                        p++
++                        if (matchLength == 1) {
++                            found = true
++                            break@scan
++                        }
++                    } else {
++                        val byte = array[p]
++                        if (byte == match[k]) {
++                            matchBuffer[k] = byte
++                            k++
++                            p++
++                            if (k == matchLength) {
++                                found = true
++                                break@scan
++                            }
++                        } else {
++                            if (matchIncludesCarried) {
++                                // The partial match began in a previous segment, so its bytes are not
++                                // part of the current segment and have to be emitted here.
++                                val s = sink ?: writeChannel.writeBuffer.also { sink = it }
++                                s.write(matchBuffer, 0, k)
++                                out += k
++                                matchIncludesCarried = false
++                            }
++                            // Restart matching at the current byte.
++                            k = 0
++                        }
++                    }
++                }
+ 
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
+-        }
++                if (!found && k == 0) {
++                    // Nothing matched and no partial match remains: the whole segment is payload.
++                    val s = sink ?: writeChannel.writeBuffer.also { sink = it }
++                    if (s.buffer === buffer) {
++                        // Degenerate aliasing; fall back to a plain copy.
++                        s.write(array, start, endExclusive)
++                        out += endExclusive - start
++                        consumedHere = endExclusive - start
++                    } else {
++                        zeroCopyLength = endExclusive - start
++                        consumedHere = 0
++                    }
++                } else {
++                    // Everything before the (partial) match is payload.
++                    val prefixEnd = if (matchIncludesCarried) start else matchStart
++                    if (prefixEnd > start) {
++                        val s = sink ?: writeChannel.writeBuffer.also { sink = it }
++                        s.write(array, start, prefixEnd)
++                        out += prefixEnd - start
++                    }
++                    consumedHere = if (found) p - start else endExclusive - start
++                }
++            } else {
++                // Exact per-byte variant used when a limit must be enforced after every input byte.
++                while (p < endExclusive) {
++                    val byte = array[p]
++
++                    if (k > 0 && byte != match[k]) {
++                        val s = sink ?: writeChannel.writeBuffer.also { sink = it }
++                        for (j in 0 until k) s.writeByte(matchBuffer[j])
++                        out += k
++                        k = 0
++                    }
+ 
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
++                    if (byte == match[k]) {
++                        matchBuffer[k] = byte
++                        k++
++                        if (k == matchLength) {
++                            p++
++                            consumedHere = p - start
++                            found = true
++                            break
++                        }
++                    } else {
++                        val s = sink ?: writeChannel.writeBuffer.also { sink = it }
++                        s.writeByte(byte)
++                        out++
++                    }
++
++                    p++
++                    if (rc + out > limit) {
++                        consumedHere = p - start
++                        limitExceeded = true
++                        break
++                    }
++                }
++
++                if (!found && !limitExceeded) consumedHere = endExclusive - start
+             }
+-        } else {
+-            writeChannel.writeByte(byte)
+-            rc++
++
++            matchIndex = k
++            emitted = out
++            consumedHere
++        }
++
++        if (zeroCopyLength > 0) {
++            // Move the whole segment into the destination buffer without copying its payload.
++            writeChannel.writeBuffer.buffer.write(buffer, zeroCopyLength.toLong())
++            emitted += zeroCopyLength
+         }
+ 
+-        if (rc > limit) {
++        if (emitted > 0) writeChannel.flushIfNeeded()
++        rc += emitted
++        if (limitExceeded) {
+             throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
+         }
++        if (found) return rc
+     }
+ 
+     if (ignoreMissing) {
+-        appendPartialMatch()
++        if (matchIndex > 0) {
++            writeChannel.writeFully(matchBuffer, 0, matchIndex)
++            rc += matchIndex
++            matchIndex = 0
++        }
+         writeChannel.flush()
+         return rc
+     }
+@@ -617,26 +735,6 @@ public suspend fun ByteReadChannel.readUntil(
+     throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
+ }
+ 
+-/**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
+- */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
+-
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
+-        }
+-        if (byteString[i] == byteString[j]) {
+-            j++
+-        }
+-        table[i] = j
+-    }
+-
+-    return table
+-}
+-
+ // Used in formatting errors
+ private fun ByteString.toSingleLineString() =
+     decodeToString().replace("\n", "\\n")

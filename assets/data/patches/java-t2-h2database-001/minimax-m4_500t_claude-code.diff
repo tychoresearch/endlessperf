@@ -1,0 +1,1111 @@
+diff --git a/h2/src/main/org/h2/command/CommandRemote.java b/h2/src/main/org/h2/command/CommandRemote.java
+index aa557a4..80edc8b 100644
+--- a/h2/src/main/org/h2/command/CommandRemote.java
++++ b/h2/src/main/org/h2/command/CommandRemote.java
+@@ -33,7 +33,7 @@ public class CommandRemote implements CommandInterface {
+     private final ArrayList<ParameterInterface> parameters;
+     private final Trace trace;
+     private final String sql;
+-    private final int fetchSize;
++    private int fetchSize;
+     private SessionRemote session;
+     private int id;
+     private boolean isQuery;
+@@ -41,6 +41,11 @@ public class CommandRemote implements CommandInterface {
+     private boolean readonly;
+     private final int created;
+ 
++    /**
++     * Whether this command is closed and may be reused.
++     */
++    private boolean canReuse;
++
+     public CommandRemote(SessionRemote session,
+             ArrayList<Transfer> transferList, String sql, int fetchSize) {
+         this.transferList = transferList;
+@@ -283,6 +288,36 @@ private void sendParameters(Transfer transfer) throws IOException {
+         }
+     }
+ 
++    /**
++     * Whether this command is closed and may be reused.
++     *
++     * @return {@code true} if it can be reused
++     */
++    public boolean canReuse() {
++        return canReuse;
++    }
++
++    /**
++     * Reuse this command for a new prepared statement. Parameter values of the
++     * previous statement are already reset.
++     *
++     * @param fetchSize
++     *            the fetch size of the new statement
++     */
++    public void reuse(int fetchSize) {
++        canReuse = false;
++        this.fetchSize = fetchSize;
++    }
++
++    /**
++     * Get the SQL of this command.
++     *
++     * @return the SQL
++     */
++    public String getSQL() {
++        return sql;
++    }
++
+     @Override
+     public void close() {
+         final SessionRemote session = this.session;
+@@ -291,6 +326,15 @@ public void close() {
+         }
+         session.lock();
+         try {
++            if (session.isCached(this)) {
++                // This command is cached by the session, it will be reused by
++                // the next statement with the same SQL, only reset its state.
++                for (ParameterInterface p : parameters) {
++                    p.setValue(null, true);
++                }
++                canReuse = true;
++                return;
++            }
+             session.traceOperation("COMMAND_CLOSE", id);
+             for (Transfer transfer : transferList) {
+                 try {
+diff --git a/h2/src/main/org/h2/engine/Session.java b/h2/src/main/org/h2/engine/Session.java
+index 336d68b..3654246 100644
+--- a/h2/src/main/org/h2/engine/Session.java
++++ b/h2/src/main/org/h2/engine/Session.java
+@@ -130,6 +130,17 @@ public final void unlock() {
+         lock.unlock();
+     }
+ 
++    /**
++     * Returns whether this session is locked by the current thread.
++     *
++     * @return {@code true} if the current thread holds the lock of this
++     *         session
++     * @see #lock()
++     */
++    public final boolean isLockedByCurrentThread() {
++        return lock.isHeldByCurrentThread();
++    }
++
+     /**
+      * Get the list of the cluster servers for this session.
+      *
+diff --git a/h2/src/main/org/h2/engine/SessionLocal.java b/h2/src/main/org/h2/engine/SessionLocal.java
+index 45982fa..ee5e0f8 100644
+--- a/h2/src/main/org/h2/engine/SessionLocal.java
++++ b/h2/src/main/org/h2/engine/SessionLocal.java
+@@ -711,27 +711,43 @@ private void markUsedTablesAsUpdated() {
+     }
+ 
+     private void analyzeTables() {
+-        // On rare occasions it can be called concurrently (i.e. from close())
+-        // without proper locking, but instead of oversynchronizing
+-        // we just skip this optional operation in such case
+-        if (tablesToAnalyze != null &&
+-                Thread.holdsLock(this)) {
+-            // take a local copy and clear because in rare cases we can call
+-            // back into markTableForAnalyze while iterating here
+-            HashSet<Table> tablesToAnalyzeLocal = tablesToAnalyze;
+-            tablesToAnalyze = null;
+-            int rowCount = getDatabase().getSettings().analyzeSample / 10;
+-            for (Table table : tablesToAnalyzeLocal) {
+-                Analyze.analyzeTable(this, table, rowCount, false);
++        if (tablesToAnalyze == null) {
++            return;
++        }
++        if (isLockedByCurrentThread()) {
++            analyzeTablesIfLocked();
++        } else {
++            // On rare occasions it can be called concurrently (i.e. from close()),
++            // so the session lock is acquired to protect the set of tables to analyze
++            // and the analysis itself
++            lock();
++            try {
++                analyzeTablesIfLocked();
++            } finally {
++                unlock();
+             }
+-            // analyze can lock the meta
+-            getDatabase().unlockMeta(this);
+-            // table analysis opens a new transaction(s),
+-            // so we need to commit afterwards whatever leftovers might be
+-            commit(true);
+         }
+     }
+ 
++    private void analyzeTablesIfLocked() {
++        // take a local copy and clear because in rare cases we can call
++        // back into markTableForAnalyze while iterating here
++        HashSet<Table> tablesToAnalyzeLocal = tablesToAnalyze;
++        if (tablesToAnalyzeLocal == null) {
++            return;
++        }
++        tablesToAnalyze = null;
++        int rowCount = getDatabase().getSettings().analyzeSample / 10;
++        for (Table table : tablesToAnalyzeLocal) {
++            Analyze.analyzeTable(this, table, rowCount, false);
++        }
++        // analyze can lock the meta
++        getDatabase().unlockMeta(this);
++        // table analysis opens a new transaction(s),
++        // so we need to commit afterwards whatever leftovers might be
++        commit(true);
++    }
++
+     private void removeTemporaryLobs(boolean onTimeout) {
+         if (temporaryLobs != null) {
+             for (ValueLob v : temporaryLobs) {
+@@ -893,6 +909,8 @@ public void close() {
+                 database.checkPowerOff();
+ 
+                 // release any open table locks
++                // the session is closed, analysis of tables is not needed
++                tablesToAnalyze = null;
+                 if (hasPreparedTransaction()) {
+                     removeLobMap = null;
+                     endTransaction();
+diff --git a/h2/src/main/org/h2/engine/SessionRemote.java b/h2/src/main/org/h2/engine/SessionRemote.java
+index eb6a039..9d94673 100644
+--- a/h2/src/main/org/h2/engine/SessionRemote.java
++++ b/h2/src/main/org/h2/engine/SessionRemote.java
+@@ -9,6 +9,7 @@
+ import java.net.Socket;
+ import java.sql.SQLException;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import org.h2.api.DatabaseEventListener;
+ import org.h2.api.ErrorCode;
+ import org.h2.api.JavaObjectSerializer;
+@@ -82,6 +83,20 @@ public final class SessionRemote extends Session implements DataHandler {
+     private TraceSystem traceSystem;
+     private Trace trace;
+     private ArrayList<Transfer> transferList = Utils.newSmallArrayList();
++
++    /**
++     * The maximum number of prepared commands cached by this session for
++     * reuse. The server keeps a limited number of prepared commands as well,
++     * commands that were evicted there are prepared again when they are used.
++     */
++    private static final int MAX_CACHED_COMMANDS = 32;
++
++    /**
++     * Commands that were prepared and closed, by their SQL. Such commands may
++     * be reused by the next statement with the same SQL, this avoids a round
++     * trip to the server.
++     */
++    private HashMap<String, CommandRemote> preparedCommands;
+     private int nextId;
+     private boolean autoCommit = true;
+     private ConnectionInfo connectionInfo;
+@@ -484,12 +499,41 @@ public CommandInterface prepareCommand(String sql, int fetchSize) {
+         lock();
+         try {
+             checkClosed();
+-            return new CommandRemote(this, transferList, sql, fetchSize);
++            HashMap<String, CommandRemote> cache = preparedCommands;
++            if (cache != null) {
++                CommandRemote command = cache.get(sql);
++                if (command != null && command.canReuse()) {
++                    // the same statement was already prepared and closed
++                    command.reuse(fetchSize);
++                    return command;
++                }
++            }
++            CommandRemote command = new CommandRemote(this, transferList, sql, fetchSize);
++            if (cache == null) {
++                cache = new HashMap<>();
++                preparedCommands = cache;
++            }
++            if (cache.size() < MAX_CACHED_COMMANDS || cache.containsKey(sql)) {
++                cache.put(sql, command);
++            }
++            return command;
+         } finally {
+             unlock();
+         }
+     }
+ 
++    /**
++     * Whether the specified command is cached by this session for reuse.
++     *
++     * @param command
++     *            the command
++     * @return {@code true} if the command is cached
++     */
++    public boolean isCached(CommandRemote command) {
++        HashMap<String, CommandRemote> cache = preparedCommands;
++        return cache != null && cache.get(command.getSQL()) == command;
++    }
++
+     /**
+      * Automatically re-connect if necessary and if configured to do so.
+      *
+diff --git a/h2/src/main/org/h2/mvstore/Cursor.java b/h2/src/main/org/h2/mvstore/Cursor.java
+index 6bd4f7f..6c51bf3 100644
+--- a/h2/src/main/org/h2/mvstore/Cursor.java
++++ b/h2/src/main/org/h2/mvstore/Cursor.java
+@@ -7,6 +7,7 @@
+ 
+ import java.util.Iterator;
+ import java.util.NoSuchElementException;
++import org.h2.mvstore.type.DataType;
+ 
+ /**
+  * A cursor to iterate over elements in ascending or descending order.
+@@ -17,6 +18,12 @@
+ public final class Cursor<K,V> implements Iterator<K> {
+     private final boolean reverse;
+     private final K to;
++
++    /**
++     * The search prefix of the last key, or {@link DataType#NO_PREFIX} if it is
++     * not available.
++     */
++    private final long toPrefix;
+     private CursorPos<K,V> cursorPos;
+     private CursorPos<K,V> keeper;
+     private K current;
+@@ -40,6 +47,7 @@ public Cursor(RootReference<K,V> rootReference, K from, K to, boolean reverse) {
+         this.cursorPos = traverseDown(lastPage, from, reverse);
+         this.to = to;
+         this.reverse = reverse;
++        this.toPrefix = to == null ? DataType.NO_PREFIX : lastPage.map.getKeyType().getSearchPrefix(to);
+     }
+ 
+     @Override
+@@ -76,8 +84,18 @@ public boolean hasNext() {
+                     }
+                     if (reverse ? index >= 0 : index < page.getKeyCount()) {
+                         K key = page.getKey(index);
+-                        if (to != null && Integer.signum(page.map.getKeyType().compare(key, to)) == increment) {
+-                            return false;
++                        if (to != null) {
++                            int compare;
++                            long[] prefixes = page.getPrefixes();
++                            if (prefixes != null && toPrefix != DataType.NO_PREFIX && prefixes[index] != toPrefix) {
++                                // different prefixes, the keys do not need to be compared
++                                compare = Long.compare(prefixes[index], toPrefix);
++                            } else {
++                                compare = page.map.getKeyType().compare(key, to);
++                            }
++                            if (Integer.signum(compare) == increment) {
++                                return false;
++                            }
+                         }
+                         current = last = key;
+                         lastValue = page.getValue(index);
+diff --git a/h2/src/main/org/h2/mvstore/MVMap.java b/h2/src/main/org/h2/mvstore/MVMap.java
+index ec5a6cc..4d8b067 100644
+--- a/h2/src/main/org/h2/mvstore/MVMap.java
++++ b/h2/src/main/org/h2/mvstore/MVMap.java
+@@ -50,6 +50,25 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
+     private final DataType<V> valueType;
+     private final int keysPerPage;
+     private final boolean singleWriter;
++
++    /**
++     * The target amount of memory used by entries of a page of an in-memory
++     * map. Pages of persistent maps are limited by the maximum size of a page
++     * in the file, but pages of in-memory maps are only limited by the minimum
++     * number of keys in a page, which is too small for maps with many entries.
++     */
++    private static final int IN_MEMORY_PAGE_SIZE = 96 * 1024;
++
++    /**
++     * The maximum number of keys in a page of an in-memory map.
++     */
++    private static final int MAX_KEYS_PER_PAGE = 256;
++
++    /**
++     * The maximum number of keys in a page of this map, or 0 if it was not
++     * calculated yet.
++     */
++    private int maxKeysPerPage;
+     private final K[] keysBuffer;
+     private final V[] valuesBuffer;
+ 
+@@ -1829,7 +1848,7 @@ public V operate(K key, V value, DecisionMaker<? super V> decisionMaker) {
+                         if (index < 0) {
+                             p.insertLeaf(-index - 1, key, value);
+                             int keyCount;
+-                            while ((keyCount = p.getKeyCount()) > store.getKeysPerPage()
++                            while ((keyCount = p.getKeyCount()) > getMaxKeysPerPage(p)
+                                     || p.getMemory() > store.getMaxPageSize()
+                                     && keyCount > (p.isLeaf() ? 1 : 2)) {
+                                 long totalCount = p.getTotalCount();
+@@ -1880,6 +1899,35 @@ public V operate(K key, V value, DecisionMaker<? super V> decisionMaker) {
+         }
+     }
+ 
++    /**
++     * Get the maximum number of keys in a page of this map. For in-memory maps
++     * it is calculated from the estimated amount of memory used by an entry,
++     * for persistent maps the configured minimum number of keys is used,
++     * because their pages are limited by the maximum page size.
++     *
++     * @param p
++     *            a page of this map
++     * @return the maximum number of keys in a page
++     */
++    private int getMaxKeysPerPage(Page<K,V> p) {
++        int result = maxKeysPerPage;
++        if (result == 0) {
++            int min = store.getKeysPerPage();
++            if (isPersistent() || p.getKeyCount() == 0) {
++                result = min;
++            } else {
++                int memory = keyType.getMemory(p.getKey(0));
++                if (p.isLeaf()) {
++                    memory += valueType.getMemory(p.getValue(0));
++                }
++                result = memory <= 0 ? MAX_KEYS_PER_PAGE
++                        : Math.max(min, Math.min(MAX_KEYS_PER_PAGE, IN_MEMORY_PAGE_SIZE / memory));
++            }
++            maxKeysPerPage = result;
++        }
++        return result;
++    }
++
+     private RootReference<K,V> lockRoot(RootReference<K,V> rootReference, int attempt) {
+         while(true) {
+             RootReference<K,V> lockedRootReference = tryLock(rootReference, attempt++);
+diff --git a/h2/src/main/org/h2/mvstore/Page.java b/h2/src/main/org/h2/mvstore/Page.java
+index 6ff17ce..ea9cac4 100644
+--- a/h2/src/main/org/h2/mvstore/Page.java
++++ b/h2/src/main/org/h2/mvstore/Page.java
+@@ -14,6 +14,7 @@
+ import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+ import org.h2.compress.Compressor;
+ import org.h2.mvstore.FileStore.PageSerializationManager;
++import org.h2.mvstore.type.DataType;
+ import org.h2.util.Utils;
+ 
+ /**
+@@ -82,6 +83,15 @@ public abstract class Page<K,V> implements Cloneable {
+      */
+     private K[] keys;
+ 
++    /**
++     * Search prefixes of the keys, or {@code null} if the key type of the map
++     * does not provide search prefixes. The length of this array is always the
++     * same as the length of the array of keys.
++     *
++     * @see DataType#getSearchPrefix(Object)
++     */
++    private long[] prefixes;
++
+     /**
+      * Updater for pos field, which can be updated when page is saved,
+      * but can be concurrently marked as removed
+@@ -133,13 +143,45 @@ public abstract class Page<K,V> implements Cloneable {
+     }
+ 
+     Page(MVMap<K,V> map, Page<K,V> source) {
+-        this(map, source.keys);
++        this.map = map;
++        this.keys = source.keys;
++        this.prefixes = source.prefixes;
+         memory = source.memory;
+     }
+ 
+     Page(MVMap<K,V> map, K[] keys) {
+         this.map = map;
+         this.keys = keys;
++        this.prefixes = createPrefixes(keys);
++    }
++
++    /**
++     * Calculate search prefixes for the specified keys.
++     *
++     * @param keys
++     *            the keys
++     * @return the search prefixes, or {@code null} if they are not available
++     */
++    private long[] createPrefixes(K[] keys) {
++        int len = keys.length;
++        if (len == 0) {
++            return null;
++        }
++        DataType<K> keyType = map.getKeyType();
++        long prefix = keyType.getSearchPrefix(keys[0]);
++        if (prefix == DataType.NO_PREFIX) {
++            return null;
++        }
++        long[] prefixes = new long[len];
++        prefixes[0] = prefix;
++        for (int i = 1; i < len; i++) {
++            prefix = keyType.getSearchPrefix(keys[i]);
++            if (prefix == DataType.NO_PREFIX) {
++                return null;
++            }
++            prefixes[i] = prefix;
++        }
++        return prefixes;
+     }
+ 
+     /**
+@@ -396,6 +438,15 @@ protected final Page<K,V> clone() {
+         return clone;
+     }
+ 
++    /**
++     * Get search prefixes of the keys of this page.
++     *
++     * @return the search prefixes, or {@code null} if they are not available
++     */
++    final long[] getPrefixes() {
++        return prefixes;
++    }
++
+     /**
+      * Search the key in this page using a binary search. Instead of always
+      * starting the search in the middle, the last found index is cached.
+@@ -408,7 +459,10 @@ protected final Page<K,V> clone() {
+      * @return the value or null
+      */
+     int binarySearch(K key) {
+-        int res = map.getKeyType().binarySearch(key, keys, getKeyCount(), cachedCompare);
++        DataType<K> keyType = map.getKeyType();
++        long[] prefixes = this.prefixes;
++        int res = prefixes != null ? keyType.binarySearch(key, prefixes, keys, prefixes.length, cachedCompare)
++                : keyType.binarySearch(key, keys, getKeyCount(), cachedCompare);
+         cachedCompare = res < 0 ? ~res : res + 1;
+         return res;
+     }
+@@ -435,6 +489,10 @@ final K[] splitKeys(int aCount, int bCount) {
+         System.arraycopy(keys, 0, aKeys, 0, aCount);
+         System.arraycopy(keys, getKeyCount() - bCount, bKeys, 0, bCount);
+         keys = aKeys;
++        long[] prefixes = this.prefixes;
++        if (prefixes != null) {
++            this.prefixes = Arrays.copyOf(prefixes, aCount);
++        }
+         return bKeys;
+     }
+ 
+@@ -460,6 +518,38 @@ final void expandKeys(int extraKeyCount, K[] extraKeys) {
+         System.arraycopy(keys, 0, newKeys, 0, keyCount);
+         System.arraycopy(extraKeys, 0, newKeys, keyCount, extraKeyCount);
+         keys = newKeys;
++        expandPrefixes(keyCount, extraKeyCount, extraKeys);
++    }
++
++    /**
++     * Append search prefixes for additional keys to this page.
++     *
++     * @param keyCount
++     *            the number of keys in this page before expansion
++     * @param extraKeyCount
++     *            the number of additional keys
++     * @param extraKeys
++     *            the additional keys
++     */
++    private void expandPrefixes(int keyCount, int extraKeyCount, K[] extraKeys) {
++        long[] prefixes = this.prefixes;
++        if (prefixes == null) {
++            if (keyCount == 0) {
++                this.prefixes = createPrefixes(Arrays.copyOf(extraKeys, extraKeyCount));
++            }
++            return;
++        }
++        DataType<K> keyType = map.getKeyType();
++        long[] newPrefixes = Arrays.copyOf(prefixes, keyCount + extraKeyCount);
++        for (int i = 0; i < extraKeyCount; i++) {
++            long prefix = keyType.getSearchPrefix(extraKeys[i]);
++            if (prefix == DataType.NO_PREFIX) {
++                this.prefixes = null;
++                return;
++            }
++            newPrefixes[keyCount + i] = prefix;
++        }
++        this.prefixes = newPrefixes;
+     }
+ 
+     /**
+@@ -504,6 +594,17 @@ public final void setKey(int index, K key) {
+             }
+         }
+         keys[index] = key;
++        long[] prefixes = this.prefixes;
++        if (prefixes != null) {
++            long prefix = map.getKeyType().getSearchPrefix(key);
++            if (prefix == DataType.NO_PREFIX) {
++                this.prefixes = null;
++            } else {
++                prefixes = prefixes.clone();
++                prefixes[index] = prefix;
++                this.prefixes = prefixes;
++            }
++        }
+     }
+ 
+     /**
+@@ -548,11 +649,40 @@ final void insertKey(int index, K key) {
+ 
+         keys[index] = key;
+ 
++        insertPrefix(keyCount, index, key);
++
+         if (isPersistent()) {
+             addMemory(MEMORY_POINTER + map.evaluateMemoryForKey(key));
+         }
+     }
+ 
++    /**
++     * Insert the search prefix for a key into this page.
++     *
++     * @param keyCount
++     *            the number of keys in this page before insertion
++     * @param index
++     *            index to insert at
++     * @param key
++     *            the key value
++     */
++    private void insertPrefix(int keyCount, int index, K key) {
++        long prefix = map.getKeyType().getSearchPrefix(key);
++        long[] prefixes = this.prefixes;
++        if (prefix == DataType.NO_PREFIX) {
++            this.prefixes = null;
++        } else if (prefixes == null) {
++            if (keyCount == 0) {
++                this.prefixes = new long[] { prefix };
++            }
++        } else {
++            long[] newPrefixes = new long[keyCount + 1];
++            DataUtils.copyWithGap(prefixes, newPrefixes, keyCount, index);
++            newPrefixes[index] = prefix;
++            this.prefixes = newPrefixes;
++        }
++    }
++
+     /**
+      * Remove the key and value (or child) at the given index.
+      *
+@@ -572,6 +702,12 @@ public void remove(int index) {
+         K[] newKeys = createKeyStorage(keyCount - 1);
+         DataUtils.copyExcept(keys, newKeys, keyCount, index);
+         keys = newKeys;
++        long[] prefixes = this.prefixes;
++        if (prefixes != null) {
++            long[] newPrefixes = new long[keyCount - 1];
++            DataUtils.copyExcept(prefixes, newPrefixes, keyCount, index);
++            this.prefixes = newPrefixes;
++        }
+     }
+ 
+     /**
+@@ -658,6 +794,7 @@ private void read(ByteBuffer buff) {
+         if (isLeaf()) {
+             readPayLoad(buff);
+         }
++        prefixes = createPrefixes(keys);
+         diskSpaceUsed = pageLength;
+         recalculateMemory();
+     }
+diff --git a/h2/src/main/org/h2/mvstore/RootReference.java b/h2/src/main/org/h2/mvstore/RootReference.java
+index 3c2825f..4cc847d 100644
+--- a/h2/src/main/org/h2/mvstore/RootReference.java
++++ b/h2/src/main/org/h2/mvstore/RootReference.java
+@@ -48,7 +48,7 @@ public final class RootReference<K,V> {
+     /**
+      * Size of the occupied part of the append buffer.
+      */
+-    private final byte appendCounter;
++    private final int appendCounter;
+ 
+ 
+     // This one is used to set root initially and for r/o snapshots
+@@ -99,7 +99,7 @@ private RootReference(RootReference<K,V> r, Page<K,V> root, boolean keepLocked,
+                 : Thread.currentThread().getId() + " " + r;
+         this.holdCount = (byte)(r.holdCount - (keepLocked ? 0 : 1));
+         this.ownerId = this.holdCount == 0 ? 0 : Thread.currentThread().getId();
+-        this.appendCounter = (byte) appendCounter;
++        this.appendCounter = appendCounter;
+     }
+ 
+     // This one is used for version change
+@@ -227,7 +227,7 @@ boolean hasChangesSince(long version, boolean persistent) {
+     }
+ 
+     int getAppendCounter() {
+-        return appendCounter & 0xff;
++        return appendCounter;
+     }
+ 
+     /**
+diff --git a/h2/src/main/org/h2/mvstore/db/MVTable.java b/h2/src/main/org/h2/mvstore/db/MVTable.java
+index 073048d..631b4a9 100644
+--- a/h2/src/main/org/h2/mvstore/db/MVTable.java
++++ b/h2/src/main/org/h2/mvstore/db/MVTable.java
+@@ -8,6 +8,7 @@
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.HashSet;
++import java.util.Objects;
+ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.atomic.AtomicInteger;
+@@ -529,6 +530,34 @@ public void addRow(SessionLocal session, Row row) {
+         analyzeIfRequired(session);
+     }
+ 
++    @Override
++    protected boolean isRowKeyPreserved(Row oldRow, Row newRow) {
++        if (oldRow.getKey() != newRow.getKey()) {
++            return false;
++        }
++        int mainIndexColumn = primaryIndex.getMainIndexColumn();
++        if (mainIndexColumn != SearchRow.ROWID_INDEX
++                && !Objects.equals(oldRow.getValue(mainIndexColumn), newRow.getValue(mainIndexColumn))) {
++            return false;
++        }
++        // Values of columns of unique indexes must be preserved as well,
++        // otherwise a new version of a row may conflict with a row
++        // that is not updated yet.
++        for (Index index : indexes) {
++            IndexType indexType = index.getIndexType();
++            if (indexType.isUnique() && !indexType.isScan()) {
++                for (Column column : index.getColumns()) {
++                    int columnId = column.getColumnId();
++                    if (columnId >= 0
++                            && !Objects.equals(oldRow.getValue(columnId), newRow.getValue(columnId))) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
+     @Override
+     public void updateRow(SessionLocal session, Row oldRow, Row newRow) {
+         newRow.setKey(oldRow.getKey());
+diff --git a/h2/src/main/org/h2/mvstore/db/RowDataType.java b/h2/src/main/org/h2/mvstore/db/RowDataType.java
+index e8adf46..a5ddfbf 100644
+--- a/h2/src/main/org/h2/mvstore/db/RowDataType.java
++++ b/h2/src/main/org/h2/mvstore/db/RowDataType.java
+@@ -16,10 +16,12 @@
+ import org.h2.mvstore.type.StatefulDataType;
+ import org.h2.result.RowFactory;
+ import org.h2.result.SearchRow;
++import org.h2.result.SortOrder;
+ import org.h2.store.DataHandler;
+ import org.h2.value.CompareMode;
+ import org.h2.value.TypeInfo;
+ import org.h2.value.Value;
++import org.h2.value.ValueNull;
+ 
+ /**
+  * The data type for rows.
+@@ -34,6 +36,12 @@ public final class RowDataType extends BasicDataType<SearchRow> implements State
+     private final int           columnCount;
+     private final boolean       storeKeys;
+ 
++    /**
++     * Whether strings are compared using their natural order, so search
++     * prefixes based on the characters of a string may be used.
++     */
++    private final boolean       binaryStrings;
++
+     public RowDataType(CastDataProvider provider, CompareMode compareMode, DataHandler handler, int[] sortTypes,
+             int[] indexes, int columnCount, boolean storeKeys) {
+         this.valueDataType = new ValueDataType(provider, compareMode, handler, sortTypes);
+@@ -41,6 +49,9 @@ public RowDataType(CastDataProvider provider, CompareMode compareMode, DataHandl
+         this.indexes = indexes;
+         this.columnCount = columnCount;
+         this.storeKeys = storeKeys;
++        // subclasses of CompareMode use collators, their order of strings is different
++        CompareMode mode = valueDataType.compareMode;
++        this.binaryStrings = mode != null && mode.getClass() == CompareMode.class;
+         assert indexes == null || sortTypes.length == indexes.length;
+     }
+ 
+@@ -114,6 +125,152 @@ public int binarySearch(SearchRow key, Object storage, int size, int initialGues
+         return binarySearch(key, (SearchRow[])storage, size, initialGuess);
+     }
+ 
++    /**
++     * The search prefix of NULL values for indexes where NULLs are sorted
++     * before other values.
++     */
++    private static final long NULL_PREFIX_LOW = Long.MIN_VALUE + 1;
++
++    /**
++     * The search prefix of NULL values for indexes where NULLs are sorted
++     * after other values.
++     */
++    private static final long NULL_PREFIX_HIGH = Long.MAX_VALUE - 1;
++
++    @Override
++    public long getSearchPrefix(SearchRow row) {
++        int[] indexes = this.indexes;
++        if (indexes == null || indexes.length == 0) {
++            return NO_PREFIX;
++        }
++        Value v = row.getValue(indexes[0]);
++        if (v == null) {
++            // this column is not present in the row, comparison is not possible
++            return NO_PREFIX;
++        }
++        int sortType = sortTypes[0];
++        int valueType = v.getValueType();
++        boolean nullValue = v == ValueNull.INSTANCE;
++        if (indexes.length == 1 && (sortType & SortOrder.DESCENDING) == 0
++                && (nullValue || valueType == Value.TINYINT || valueType == Value.SMALLINT
++                        || valueType == Value.INTEGER || valueType == Value.BIGINT)) {
++            // Rows of an index with a single ascending integer column are ordered by the value of this
++            // column and then by the key of the row, so both of them are packed into a single prefix
++            // and rows do not need to be compared at all during a search.
++            int columnPrefix;
++            if (nullValue) {
++                columnPrefix = (sortType & SortOrder.NULLS_LAST) != 0 ? Integer.MAX_VALUE : Integer.MIN_VALUE;
++            } else {
++                long l = v.getLong();
++                if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
++                    return NO_PREFIX;
++                }
++                columnPrefix = (int) l;
++            }
++            long key = row.getKey();
++            if (key < 0 && key != SearchRow.MATCH_ALL_ROW_KEY || key > 0xFFFF_FFFFL) {
++                return NO_PREFIX;
++            }
++            return ((long) columnPrefix << 32) | (key & 0xFFFF_FFFFL);
++        }
++        long prefix;
++        if (nullValue) {
++            prefix = (sortType & SortOrder.NULLS_LAST) != 0 ? NULL_PREFIX_HIGH : NULL_PREFIX_LOW;
++        } else {
++            switch (valueType) {
++            case Value.TINYINT:
++            case Value.SMALLINT:
++            case Value.INTEGER:
++            case Value.BIGINT:
++                prefix = clamp(v.getLong());
++                break;
++            case Value.VARCHAR:
++                if (!binaryStrings) {
++                    return NO_PREFIX;
++                }
++                prefix = stringPrefix(v.getString());
++                break;
++            default:
++                return NO_PREFIX;
++            }
++            if ((sortType & SortOrder.DESCENDING) != 0) {
++                prefix = -prefix;
++            }
++        }
++        return prefix;
++    }
++
++    /**
++     * Restrict the specified value to the range of valid search prefixes, so
++     * it can not be confused with {@link #NO_PREFIX}.
++     *
++     * @param value
++     *            the value
++     * @return the search prefix
++     */
++    private static long clamp(long value) {
++        if (value <= NULL_PREFIX_LOW) {
++            return NULL_PREFIX_LOW;
++        } else if (value >= NULL_PREFIX_HIGH) {
++            return NULL_PREFIX_HIGH;
++        }
++        return value;
++    }
++
++    /**
++     * Calculate the search prefix of the specified string. The first four
++     * characters of the string are packed into a long value in such a way that
++     * the order of the prefixes is the same as the order of the strings, unless
++     * the prefixes are equal.
++     *
++     * @param s
++     *            the string
++     * @return the search prefix
++     */
++    private static long stringPrefix(String s) {
++        int len = s.length();
++        long prefix = 0L;
++        for (int i = 0; i < 4; i++) {
++            prefix = (prefix << 16) | (i < len ? s.charAt(i) : 0L);
++        }
++        // characters are compared as unsigned values
++        return prefix ^ Long.MIN_VALUE;
++    }
++
++    @Override
++    public int binarySearch(SearchRow key, long[] prefixes, Object storage, int size, int initialGuess) {
++        long prefix = getSearchPrefix(key);
++        if (prefix == NO_PREFIX) {
++            return binarySearch(key, storage, size, initialGuess);
++        }
++        SearchRow[] keys = (SearchRow[]) storage;
++        int low = 0;
++        int high = size - 1;
++        // the cached index minus one, so that
++        // for the first time (when cachedCompare is 0),
++        // the default value is used
++        int x = initialGuess - 1;
++        if (x < 0 || x > high) {
++            x = high >>> 1;
++        }
++        while (low <= high) {
++            int compare = Long.compare(prefix, prefixes[x]);
++            if (compare == 0) {
++                // the prefixes are equal, the keys must be compared in full
++                compare = compareSearchRows(key, keys[x]);
++            }
++            if (compare > 0) {
++                low = x + 1;
++            } else if (compare < 0) {
++                high = x - 1;
++            } else {
++                return x;
++            }
++            x = (low + high) >>> 1;
++        }
++        return -(low + 1);
++    }
++
+     public int binarySearch(SearchRow key, SearchRow[] keys, int size, int initialGuess) {
+         int low = 0;
+         int high = size - 1;
+diff --git a/h2/src/main/org/h2/mvstore/type/DataType.java b/h2/src/main/org/h2/mvstore/type/DataType.java
+index 016e072..f90d091 100644
+--- a/h2/src/main/org/h2/mvstore/type/DataType.java
++++ b/h2/src/main/org/h2/mvstore/type/DataType.java
+@@ -15,6 +15,13 @@
+  */
+ public interface DataType<T> extends Comparator<T> {
+ 
++    /**
++     * The value returned by {@link #getSearchPrefix(Object)} for keys that do
++     * not have a search prefix. All other values returned by that method must
++     * be greater than this value.
++     */
++    long NO_PREFIX = Long.MIN_VALUE;
++
+     /**
+      * Compare two keys.
+      *
+@@ -36,6 +43,47 @@ public interface DataType<T> extends Comparator<T> {
+      */
+     int binarySearch(T key, Object storage, int size, int initialGuess);
+ 
++    /**
++     * Get a primitive search prefix for the specified key. A search prefix is
++     * a value that preserves the order of keys: if prefixes of two keys are
++     * different, then the sign of their difference must be the same as the
++     * sign of the result of {@link #compare(Object, Object)} for these keys.
++     * Keys with equal prefixes are compared in full.
++     * <p>
++     * Search prefixes allow to perform most of the comparisons during a
++     * binary search within a page without dereferencing the keys themselves.
++     *
++     * @param key
++     *            the key
++     * @return the search prefix of the key, or {@link #NO_PREFIX} if this data
++     *         type does not provide search prefixes
++     */
++    default long getSearchPrefix(T key) {
++        return NO_PREFIX;
++    }
++
++    /**
++     * Perform binary search for the key within the storage, using the search
++     * prefixes of the keys in the storage.
++     *
++     * @param key
++     *            to search for
++     * @param prefixes
++     *            search prefixes of the keys in the storage
++     * @param storage
++     *            to search within (an array of type T)
++     * @param size
++     *            number of data items in the storage
++     * @param initialGuess
++     *            for key position
++     * @return index of the key, if found, - index of the insertion point, if
++     *         not
++     * @see #getSearchPrefix(Object)
++     */
++    default int binarySearch(T key, long[] prefixes, Object storage, int size, int initialGuess) {
++        return binarySearch(key, storage, size, initialGuess);
++    }
++
+     /**
+      * Calculates the amount of used memory in bytes.
+      *
+diff --git a/h2/src/main/org/h2/mvstore/type/LongDataType.java b/h2/src/main/org/h2/mvstore/type/LongDataType.java
+index df727de..902488f 100644
+--- a/h2/src/main/org/h2/mvstore/type/LongDataType.java
++++ b/h2/src/main/org/h2/mvstore/type/LongDataType.java
+@@ -66,6 +66,75 @@ public int binarySearch(Long keyObj, Object storageObj, int size, int initialGue
+         return binarySearch(key, storage, low, high, x);
+     }
+ 
++    @Override
++    public long getSearchPrefix(Long key) {
++        return key;
++    }
++
++    @Override
++    public int binarySearch(Long keyObj, long[] prefixes, Object storageObj, int size, int initialGuess) {
++        return search(keyObj, prefixes, 0, size - 1);
++    }
++
++    /**
++     * The maximum number of interpolation probes before the search falls back
++     * to the binary search.
++     */
++    private static final int MAX_INTERPOLATION_PROBES = 3;
++
++    /**
++     * Search the specified key in the sorted array of keys. Keys of maps with
++     * long keys are often distributed uniformly, in such case an interpolation
++     * search finds the key with a few probes. To avoid degradation for other
++     * distributions, the number of interpolation probes is limited and the
++     * binary search is used afterwards.
++     *
++     * @param key
++     *            the key to search for
++     * @param storage
++     *            the sorted array of keys
++     * @param low
++     *            the index of the first key to check
++     * @param high
++     *            the index of the last key to check
++     * @return the index of the key, if found, or - index of the insertion point
++     *         - 1, if not found
++     */
++    private static int search(long key, long[] storage, int low, int high) {
++        for (int probes = 0; low <= high;) {
++            long lowVal = storage[low];
++            if (key <= lowVal) {
++                return key == lowVal ? low : -(low + 1);
++            }
++            long highVal = storage[high];
++            if (key >= highVal) {
++                return key == highVal ? high : -(high + 2);
++            }
++            // lowVal < key < highVal, so low < high
++            int x;
++            long range = highVal - lowVal;
++            if (++probes <= MAX_INTERPOLATION_PROBES && range > 0) {
++                x = (int) (low + (double) (key - lowVal) * (high - low) / range);
++                if (x <= low) {
++                    x = low + 1;
++                } else if (x >= high) {
++                    x = high - 1;
++                }
++            } else {
++                x = (low + high) >>> 1;
++            }
++            long midVal = storage[x];
++            if (key > midVal) {
++                low = x + 1;
++            } else if (key < midVal) {
++                high = x - 1;
++            } else {
++                return x;
++            }
++        }
++        return -(low + 1);
++    }
++
+     private static int binarySearch(long key, Long[] storage, int low, int high, int x) {
+         while (low <= high) {
+             long midVal = storage[x];
+diff --git a/h2/src/main/org/h2/table/Table.java b/h2/src/main/org/h2/table/Table.java
+index 8e11241..ace6446 100644
+--- a/h2/src/main/org/h2/table/Table.java
++++ b/h2/src/main/org/h2/table/Table.java
+@@ -238,6 +238,47 @@ public Row lockRow(SessionLocal session, Row row, int timeoutMillis) {
+      */
+     public abstract void addRow(SessionLocal session, Row row);
+ 
++    /**
++     * Check whether all rows of the specified result can be updated in place,
++     * one by one. This is not possible if a key of some row is changed, because
++     * in such case a new row may conflict with a row that is not updated yet.
++     *
++     * @param rows
++     *            a list of row pairs of the form old row, new row, old row,
++     *            new row,...
++     * @return {@code true} if rows can be updated in place
++     */
++    private boolean canUpdateRowsInPlace(LocalResult rows) {
++        rows.reset();
++        while (rows.next()) {
++            Row oldRow = rows.currentRowForTable();
++            rows.next();
++            Row newRow = rows.currentRowForTable();
++            if (!isRowKeyPreserved(oldRow, newRow)) {
++                rows.reset();
++                return false;
++            }
++        }
++        rows.reset();
++        return true;
++    }
++
++    /**
++     * Check whether the key of the row is preserved by the update, so the row
++     * may be updated in place. Only rows with preserved keys may be updated
++     * in place, because otherwise a new version of a row may conflict with a
++     * row that is not updated yet.
++     *
++     * @param oldRow
++     *            the old row
++     * @param newRow
++     *            the new row
++     * @return {@code true} if the key is preserved
++     */
++    protected boolean isRowKeyPreserved(Row oldRow, Row newRow) {
++        return false;
++    }
++
+     /**
+      * Update a row to the table and all indexes.
+      *
+@@ -541,6 +582,29 @@ public boolean isLockedExclusivelyBy(SessionLocal session) {
+     public void updateRows(Prepared prepared, SessionLocal session, LocalResult rows) {
+         // in case we need to undo the update
+         SessionLocal.Savepoint rollback = session.setSavepoint();
++        if (canUpdateRowsInPlace(rows)) {
++            // update the rows one by one, this is much cheaper, because indexes
++            // with unchanged columns are not modified at all
++            int rowScanCount = 0;
++            while (rows.next()) {
++                if ((++rowScanCount & 127) == 0) {
++                    prepared.checkCanceled();
++                }
++                Row o = rows.currentRowForTable();
++                rows.next();
++                Row n = rows.currentRowForTable();
++                try {
++                    updateRow(session, o, n);
++                } catch (DbException e) {
++                    if (e.getErrorCode() == ErrorCode.CONCURRENT_UPDATE_1
++                            || e.getErrorCode() == ErrorCode.ROW_NOT_FOUND_WHEN_DELETING_1) {
++                        session.rollbackTo(rollback);
++                    }
++                    throw e;
++                }
++            }
++            return;
++        }
+         // remove the old rows
+         int rowScanCount = 0;
+         while (rows.next()) {

@@ -1,0 +1,447 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..696481f 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -5,6 +5,7 @@
+ package kotlinx.serialization.json.io.internal
+ 
+ import kotlinx.io.*
++import kotlinx.io.unsafe.*
+ import kotlinx.serialization.json.internal.*
+ 
+ private const val QUOTE_CODE = '"'.code
+@@ -34,7 +35,133 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++// Max value for a code point placed in one Char
++private const val SINGLE_CHAR_MAX_CODEPOINT = 0xffff
++// Value added to the high UTF-16 surrogate after shifting
++private const val HIGH_SURROGATE_HEADER = 0xd800 - (0x010000 ushr 10)
++// Value added to the low UTF-16 surrogate after masking
++private const val LOW_SURROGATE_HEADER = 0xdc00
++// Marker of the absent pending low surrogate
++private const val NO_PENDING_CHAR = -1
++
++@OptIn(InternalIoApi::class, UnsafeIoApi::class)
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++    // Low surrogate that didn't fit into the char array during the previous read
++    private var pendingLowSurrogate = NO_PENDING_CHAR
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var i = 0
++
++        if (pendingLowSurrogate != NO_PENDING_CHAR) {
++            buffer[bufferOffset + i] = pendingLowSurrogate.toChar()
++            i++
++            pendingLowSurrogate = NO_PENDING_CHAR
++        }
++
++        while (i < count && !source.exhausted()) {
++            // Fast path: decode as much of already buffered bytes as possible without going through the source
++            val decoded = readBuffered(buffer, bufferOffset + i, count - i)
++            if (decoded != 0) {
++                i += decoded
++                continue
++            }
++            /*
++             * Slow path for everything the fast path is not able to handle:
++             * malformed input, code points split between segments and surrogate pairs that don't fit into the char array.
++             */
++            val codePoint = source.readCodePointValue()
++            if (codePoint <= SINGLE_CHAR_MAX_CODEPOINT) {
++                buffer[bufferOffset + i] = codePoint.toChar()
++                i++
++            } else {
++                // an example of working with surrogates is taken from okio library with minor changes, see https://github.com/square/okio
++                // UTF-16 high surrogate: 110110xxxxxxxxxx (10 bits)
++                // UTF-16 low surrogate:  110111yyyyyyyyyy (10 bits)
++                // Unicode code point:    00010000000000000000 + xxxxxxxxxxyyyyyyyyyy (21 bits)
++                val upChar = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                val lowChar = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++
++                buffer[bufferOffset + i] = upChar
++                i++
++
++                if (i < count) {
++                    buffer[bufferOffset + i] = lowChar
++                    i++
++                } else {
++                    // if char array is full - buffer lower surrogate
++                    pendingLowSurrogate = lowChar.code
++                }
++            }
++        }
++        return if (i > 0) i else -1
++    }
++
++    /**
++     * Decodes well-formed UTF-8 from the head segment of the source's buffer directly into [chars], consuming decoded bytes.
++     * Stops at the first byte sequence that requires special handling and leaves it in the buffer.
++     *
++     * Returns the number of written chars.
++     */
++    private fun readBuffered(chars: CharArray, offset: Int, count: Int): Int {
++        val buffer = source.buffer
++        if (buffer.exhausted()) return 0
++        var written = 0
++        UnsafeBufferOperations.readFromHead(buffer) { data, start, end ->
++            val charsEnd = offset + count
++            var pos = start
++            var charPos = offset
++            outer@ while (true) {
++                // Tight loop over the run of ASCII bytes
++                val runEnd = pos + minOf(end - pos, charsEnd - charPos)
++                while (pos < runEnd) {
++                    val b = data[pos].toInt()
++                    if (b < 0) break
++                    chars[charPos++] = b.toChar()
++                    pos++
++                }
++                if (pos == runEnd) break
++                // Loop over the run of multibyte sequences
++                do {
++                    val b0 = data[pos].toInt()
++                    if (b0 and 0xe0 == 0xc0) {
++                        // 110xxxxx 10xxxxxx
++                        if (end - pos < 2) break@outer
++                        val b1 = data[pos + 1].toInt()
++                        if (b1 and 0xc0 != 0x80) break@outer
++                        val codePoint = (b0 and 0x1f shl 6) or (b1 and 0x3f)
++                        if (codePoint < 0x80) break@outer // overlong
++                        chars[charPos++] = codePoint.toChar()
++                        pos += 2
++                    } else if (b0 and 0xf0 == 0xe0) {
++                        // 1110xxxx 10xxxxxx 10xxxxxx
++                        if (end - pos < 3) break@outer
++                        val b1 = data[pos + 1].toInt()
++                        val b2 = data[pos + 2].toInt()
++                        if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80) break@outer
++                        val codePoint = (b0 and 0x0f shl 12) or (b1 and 0x3f shl 6) or (b2 and 0x3f)
++                        if (codePoint < 0x800 || codePoint in 0xd800..0xdfff) break@outer // overlong or surrogate
++                        chars[charPos++] = codePoint.toChar()
++                        pos += 3
++                    } else if (b0 and 0xf8 == 0xf0) {
++                        // 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
++                        if (end - pos < 4 || charsEnd - charPos < 2) break@outer
++                        val b1 = data[pos + 1].toInt()
++                        val b2 = data[pos + 2].toInt()
++                        val b3 = data[pos + 3].toInt()
++                        if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 || b3 and 0xc0 != 0x80) break@outer
++                        val codePoint = (b0 and 0x07 shl 18) or (b1 and 0x3f shl 12) or (b2 and 0x3f shl 6) or (b3 and 0x3f)
++                        if (codePoint < 0x10000 || codePoint > 0x10ffff) break@outer // overlong or out of the Unicode range
++                        chars[charPos++] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                        chars[charPos++] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                        pos += 4
++                    } else {
++                        break@outer
++                    }
++                } while (pos < end && charPos < charsEnd && data[pos] < 0)
++            }
++            written = charPos - offset
++            pos - start
++        }
++        return written
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..4be8658 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,8 +33,142 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
+-internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readUtf8CodePoint()
+-}
++// Max value for a code point placed in one Char
++private const val SINGLE_CHAR_MAX_CODEPOINT = 0xffff
++// Value added to the high UTF-16 surrogate after shifting
++private const val HIGH_SURROGATE_HEADER = 0xd800 - (0x010000 ushr 10)
++// Value added to the low UTF-16 surrogate after masking
++private const val LOW_SURROGATE_HEADER = 0xdc00
++// Marker of the absent pending low surrogate
++private const val NO_PENDING_CHAR = -1
++
++internal class OkioSerialReader(private val source: BufferedSource) : InternalJsonReader {
++    // Low surrogate that didn't fit into the char array during the previous read
++    private var pendingLowSurrogate = NO_PENDING_CHAR
++    private val cursor = Buffer.UnsafeCursor()
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        var i = 0
++
++        if (pendingLowSurrogate != NO_PENDING_CHAR) {
++            buffer[bufferOffset + i] = pendingLowSurrogate.toChar()
++            i++
++            pendingLowSurrogate = NO_PENDING_CHAR
++        }
++
++        while (i < count && !source.exhausted()) {
++            // Fast path: decode as much of already buffered bytes as possible without going through the source
++            val decoded = readBuffered(buffer, bufferOffset + i, count - i)
++            if (decoded != 0) {
++                i += decoded
++                continue
++            }
++            /*
++             * Slow path for everything the fast path is not able to handle:
++             * malformed input, code points split between segments and surrogate pairs that don't fit into the char array.
++             */
++            val codePoint = source.readUtf8CodePoint()
++            if (codePoint <= SINGLE_CHAR_MAX_CODEPOINT) {
++                buffer[bufferOffset + i] = codePoint.toChar()
++                i++
++            } else {
++                // an example of working with surrogates is taken from okio library with minor changes, see https://github.com/square/okio
++                // UTF-16 high surrogate: 110110xxxxxxxxxx (10 bits)
++                // UTF-16 low surrogate:  110111yyyyyyyyyy (10 bits)
++                // Unicode code point:    00010000000000000000 + xxxxxxxxxxyyyyyyyyyy (21 bits)
++                val upChar = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                val lowChar = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
+ 
++                buffer[bufferOffset + i] = upChar
++                i++
++
++                if (i < count) {
++                    buffer[bufferOffset + i] = lowChar
++                    i++
++                } else {
++                    // if char array is full - buffer lower surrogate
++                    pendingLowSurrogate = lowChar.code
++                }
++            }
++        }
++        return if (i > 0) i else -1
++    }
++
++    /**
++     * Decodes well-formed UTF-8 from the head segment of the source's buffer directly into [chars], consuming decoded bytes.
++     * Stops at the first byte sequence that requires special handling and leaves it in the buffer.
++     *
++     * Returns the number of written chars.
++     */
++    private fun readBuffered(chars: CharArray, offset: Int, count: Int): Int {
++        val buffer = source.buffer
++        val cursor = buffer.readUnsafe(cursor)
++        var consumed = 0
++        var written = 0
++        try {
++            if (cursor.seek(0L) > 0) {
++                val data = cursor.data!!
++                val start = cursor.start
++                val end = cursor.end
++                val charsEnd = offset + count
++                var pos = start
++                var charPos = offset
++                outer@ while (true) {
++                    // Tight loop over the run of ASCII bytes
++                    val runEnd = pos + minOf(end - pos, charsEnd - charPos)
++                    while (pos < runEnd) {
++                        val b = data[pos].toInt()
++                        if (b < 0) break
++                        chars[charPos++] = b.toChar()
++                        pos++
++                    }
++                    if (pos == runEnd) break
++                    // Loop over the run of multibyte sequences
++                    do {
++                        val b0 = data[pos].toInt()
++                        if (b0 and 0xe0 == 0xc0) {
++                            // 110xxxxx 10xxxxxx
++                            if (end - pos < 2) break@outer
++                            val b1 = data[pos + 1].toInt()
++                            if (b1 and 0xc0 != 0x80) break@outer
++                            val codePoint = (b0 and 0x1f shl 6) or (b1 and 0x3f)
++                            if (codePoint < 0x80) break@outer // overlong
++                            chars[charPos++] = codePoint.toChar()
++                            pos += 2
++                        } else if (b0 and 0xf0 == 0xe0) {
++                            // 1110xxxx 10xxxxxx 10xxxxxx
++                            if (end - pos < 3) break@outer
++                            val b1 = data[pos + 1].toInt()
++                            val b2 = data[pos + 2].toInt()
++                            if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80) break@outer
++                            val codePoint = (b0 and 0x0f shl 12) or (b1 and 0x3f shl 6) or (b2 and 0x3f)
++                            if (codePoint < 0x800 || codePoint in 0xd800..0xdfff) break@outer // overlong or surrogate
++                            chars[charPos++] = codePoint.toChar()
++                            pos += 3
++                        } else if (b0 and 0xf8 == 0xf0) {
++                            // 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
++                            if (end - pos < 4 || charsEnd - charPos < 2) break@outer
++                            val b1 = data[pos + 1].toInt()
++                            val b2 = data[pos + 2].toInt()
++                            val b3 = data[pos + 3].toInt()
++                            if (b1 and 0xc0 != 0x80 || b2 and 0xc0 != 0x80 || b3 and 0xc0 != 0x80) break@outer
++                            val codePoint = (b0 and 0x07 shl 18) or (b1 and 0x3f shl 12) or (b2 and 0x3f shl 6) or (b3 and 0x3f)
++                            if (codePoint < 0x10000 || codePoint > 0x10ffff) break@outer // overlong or out of the Unicode range
++                            chars[charPos++] = ((codePoint ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                            chars[charPos++] = ((codePoint and 0x03ff) + LOW_SURROGATE_HEADER).toChar()
++                            pos += 4
++                        } else {
++                            break@outer
++                        }
++                    } while (pos < end && charPos < charsEnd && data[pos] < 0)
++                }
++                consumed = pos - start
++                written = charPos - offset
++            }
++        } finally {
++            cursor.close()
++        }
++        if (consumed != 0) buffer.skip(consumed.toLong())
++        return written
++    }
++}
+diff --git a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/AbstractJsonLexer.kt b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/AbstractJsonLexer.kt
+index 1de2337..5662d3d 100644
+--- a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/AbstractJsonLexer.kt
++++ b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/AbstractJsonLexer.kt
+@@ -413,7 +413,7 @@ internal abstract class AbstractJsonLexer(internal val configuration: JsonConfig
+         return appendEsc(current + 1)
+     }
+ 
+-    private fun decodedString(lastPosition: Int, currentPosition: Int): String {
++    protected fun decodedString(lastPosition: Int, currentPosition: Int): String {
+         appendRange(lastPosition, currentPosition)
+         val result = escapedString.toString()
+         escapedString.setLength(0)
+@@ -445,6 +445,11 @@ internal abstract class AbstractJsonLexer(internal val configuration: JsonConfig
+         if (peekedString != null) {
+             return takePeeked()
+         }
++        return consumeNotPeekedStringLenient()
++    }
++
++    // open to allow implementations that access the underlying storage directly (i.e. ReaderJsonLexer)
++    protected open fun consumeNotPeekedStringLenient(): String {
+         var current = skipWhitespaces()
+         if (current >= source.length || current == -1) fail("EOF", current)
+         val token = charToTokenClass(source[current])
+diff --git a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+index f9b73a4..d11b6d3 100644
+--- a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
++++ b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+@@ -140,6 +140,24 @@ internal open class ReaderJsonLexer(
+         unexpectedToken(expected) // EOF
+     }
+ 
++    override fun peekNextToken(): Byte {
++        val buffer = buffer
++        var cpos = currentPosition
++        while (true) {
++            cpos = prefetchOrEof(cpos)
++            if (cpos == -1) break
++            val ch = buffer[cpos]
++            if (ch.isWs()) {
++                ++cpos
++                continue
++            }
++            currentPosition = cpos
++            return charToTokenClass(ch)
++        }
++        currentPosition = cpos
++        return TC_EOF
++    }
++
+     override fun skipWhitespaces(): Int {
+         var current = currentPosition
+         // Skip whitespaces
+@@ -170,30 +188,74 @@ internal open class ReaderJsonLexer(
+ 
+     override fun consumeKeyString(): String {
+         /*
+-         * For strings we assume that escaped symbols are rather an exception, so firstly
+-         * we optimistically scan for closing quote via intrinsified and blazing-fast 'indexOf',
+-         * than do our pessimistic check for backslash and fallback to slow-path if necessary.
++         * For strings we assume that escaped symbols are rather an exception, so we optimistically
++         * scan the buffered chars for the closing quote and fallback to slow-path
++         * as soon as the backslash or the end of the buffer is encountered.
+          */
+         consumeNextToken(STRING)
+         var current = currentPosition
+-        val closingQuote = indexOf('"', current)
+-        if (closingQuote == -1) {
+-            current = prefetchOrEof(current)
+-            if (current == -1) fail(TC_STRING)
+-            // it's also possible just to resize buffer,
+-            // instead of falling back to slow path,
+-            // not sure what is better
+-            else return consumeString(source, currentPosition, current)
++        val source = source
++        val buffer = buffer
++        val length = source.length
++        // Single pass over the buffered chars that looks for both the closing quote and the escape sequence
++        var i = current
++        while (i < length) {
++            val c = buffer[i]
++            if (c == STRING) {
++                this.currentPosition = i + 1
++                return source.substring(current, i)
++            }
++            // Encountered escape sequence, should fallback to "slow" path and symbolic scanning
++            if (c == STRING_ESC) {
++                return consumeString(source, current, i)
++            }
++            i++
++        }
++        // The string does not end in the current batch
++        current = prefetchOrEof(current)
++        if (current == -1) fail(TC_STRING)
++        // it's also possible just to resize buffer,
++        // instead of falling back to slow path,
++        // not sure what is better
++        else return consumeString(source, currentPosition, current)
++    }
++
++    override fun consumeNotPeekedStringLenient(): String {
++        var current = skipWhitespaces()
++        val source = source
++        val buffer = buffer
++        if (current >= source.length || current == -1) fail("EOF", current)
++        val token = charToTokenClass(buffer[current])
++        if (token == TC_STRING) {
++            return consumeString()
++        }
++
++        if (token != TC_OTHER) {
++            fail("Expected beginning of the string, but got ${buffer[current]}")
+         }
+-        // Now we _optimistically_ know where the string ends (it might have been an escaped quote)
+-        for (i in current until closingQuote) {
+-            // Encountered escape sequence, should fallback to "slow" path and symmbolic scanning
+-            if (source[i] == STRING_ESC) {
+-                return consumeString(source, currentPosition, i)
++        var usedAppend = false
++        while (charToTokenClass(buffer[current]) == TC_OTHER) {
++            ++current
++            if (current >= source.length) {
++                usedAppend = true
++                appendRange(currentPosition, current)
++                val eof = prefetchOrEof(current)
++                if (eof == -1) {
++                    // to handle plain lenient strings, such as top-level
++                    currentPosition = current
++                    return decodedString(0, 0)
++                } else {
++                    current = eof
++                }
+             }
+         }
+-        this.currentPosition = closingQuote + 1
+-        return substring(current, closingQuote)
++        val result = if (!usedAppend) {
++            source.substring(currentPosition, current)
++        } else {
++            decodedString(currentPosition, current)
++        }
++        currentPosition = current
++        return result
+     }
+ 
+     override fun indexOf(char: Char, startPos: Int): Int {

@@ -1,0 +1,284 @@
+diff --git a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+index 5e2108a..e23b7f9 100644
+--- a/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
++++ b/ktor-io/common/src/io/ktor/utils/io/ByteReadChannelOperations.kt
+@@ -254,7 +254,7 @@ public suspend fun ByteReadChannel.readRemaining(max: Long): Source {
+  *
+  * @return number of bytes were read or `-1` if the channel has been closed
+  */
+-@OptIn(InternalAPI::class)
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readAvailable(
+     buffer: ByteArray,
+     offset: Int = 0,
+@@ -264,7 +264,16 @@ public suspend fun ByteReadChannel.readAvailable(
+     if (readBuffer.exhausted()) awaitContent()
+     if (isClosedForRead) return -1
+ 
+-    return readBuffer.readAvailable(buffer, offset, length)
++    // Fill the destination from as many buffered segments as fit instead of only the head
++    // segment: fewer calls reach the caller's loop with a partial read.
++    val head = readBuffer
++    var total = 0
++    while (total < length && !head.exhausted()) {
++        val read = head.readAtMostTo(buffer, offset + total, offset + length)
++        if (read <= 0) break
++        total += read
++    }
++    return total
+ }
+ 
+ /**
+@@ -426,7 +435,7 @@ public suspend fun ByteReadChannel.readUTF8LineTo(out: Appendable, max: Int = In
+  * @throws TooLongLineException if max is reached before encountering a newline or end of input
+  */
+ @InternalAPI
+-@OptIn(InternalIoApi::class)
++@OptIn(InternalIoApi::class, UnsafeIoApi::class, InternalAPI::class)
+ public suspend fun ByteReadChannel.readUTF8LineTo(
+     out: Appendable,
+     max: Int = Int.MAX_VALUE,
+@@ -441,9 +450,61 @@ public suspend fun ByteReadChannel.readUTF8LineTo(
+         }
+     }
+ 
++    // Fast path: the whole line (including its terminator) is available in the head segment,
++    // decode it in place without moving bytes through a temporary buffer. A CR at the very end
++    // of the segment is ambiguous (could be followed by LF in the next segment), so those
++    // lines take the slow path below.
++    if (lineEnding == LineEndingMode.Any) {
++        val head = readBuffer.buffer
++        var lineBytes = 0
++        var terminatorLen = 0
++        UnsafeBufferOperations.readFromHead(head) { segment, from, to ->
++            var i = from
++            while (i < to) {
++                val b = segment[i]
++                if (b == CR) {
++                    if (i + 1 < to) {
++                        terminatorLen = if (segment[i + 1] == LF) 2 else 1
++                    }
++                    break
++                }
++                if (b == LF) {
++                    terminatorLen = 1
++                    break
++                }
++                i++
++            }
++            if (terminatorLen > 0) lineBytes = i - from + terminatorLen
++            0
++        }
++        if (terminatorLen > 0) {
++            val line = head.readString((lineBytes - terminatorLen).toLong())
++            // Consume the terminator bytes as well.
++            readBuffer.discard(terminatorLen.toLong())
++            out.append(line)
++            return true
++        }
++    }
++
+     Buffer().use { lineBuffer ->
+         while (!isClosedForRead) {
+             while (!readBuffer.exhausted()) {
++                // Fast path: bulk-copy the run of bytes before the next CR/LF within the head
++                // segment instead of moving one byte per iteration.
++                val head = readBuffer.buffer
++                UnsafeBufferOperations.readFromHead(head) { segment, from, to ->
++                    var i = from
++                    while (i < to) {
++                        val b = segment[i]
++                        if (b == CR || b == LF) break
++                        i++
++                    }
++                    // readTo already consumes the copied bytes from the buffer: report 0 to skip.
++                    if (i > from) head.readTo(lineBuffer, (i - from).toLong())
++                    0
++                }
++                if (readBuffer.exhausted()) break
++
+                 when (val b = readBuffer.readByte()) {
+                     CR -> {
+                         // Check if LF follows CR after awaiting
+@@ -559,6 +620,7 @@ public fun ByteChannel.rethrowCloseCauseIfNeeded() {
+  * @return The number of bytes read, not including the search string.
+  * @throws IOException If the limit is exceeded or the byteString is not found and ignoreMissing is false.
+  */
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.readUntil(
+     matchString: ByteString,
+     writeChannel: ByteWriteChannel,
+@@ -568,9 +630,11 @@ public suspend fun ByteReadChannel.readUntil(
+     check(matchString.size > 0) {
+         "Empty match string not permitted for readUntil"
+     }
+-    val partialMatchTable = buildPartialMatchTable(matchString)
++    val matchSize = matchString.size
++    val matchArray = ByteArray(matchSize)
++    for (i in 0 until matchSize) matchArray[i] = matchString[i]
+     var matchIndex = 0
+-    val matchBuffer = ByteArray(matchString.size)
++    val matchBuffer = ByteArray(matchSize)
+     var rc = 0L
+ 
+     suspend fun appendPartialMatch() {
+@@ -579,33 +643,68 @@ public suspend fun ByteReadChannel.readUntil(
+         matchIndex = 0
+     }
+ 
+-    fun resetPartialMatch(byte: Byte) {
+-        while (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            matchIndex = partialMatchTable[matchIndex - 1]
+-        }
+-    }
+-
+-    while (!isClosedForRead) {
+-        val byte = readByte()
+-
+-        if (matchIndex > 0 && byte != matchString[matchIndex]) {
+-            appendPartialMatch()
+-            resetPartialMatch(byte)
+-        }
+-
+-        if (byte == matchString[matchIndex]) {
+-            matchBuffer[matchIndex] = byte
+-            if (++matchIndex == matchString.size) {
+-                return rc
++    while (true) {
++        if (isClosedForRead) break
++        if (readBuffer.exhausted()) awaitContent()
++        if (readBuffer.exhausted()) throw EOFException("Not enough data available")
++
++        var found = false
++        // Scan the whole available head segment without suspending per byte. Only bytes that
++        // extend or start a potential match are buffered, all others are copied out in bulk;
++        // suspension happens between segments only.
++        UnsafeBufferOperations.readFromHead(readBuffer.buffer) { head, from, to ->
++            var i = from
++            scan@ while (i < to) {
++                val byte = head[i]
++
++                if (byte == matchArray[matchIndex]) {
++                    matchBuffer[matchIndex] = byte
++                    matchIndex++
++                    i++
++                    if (matchIndex == matchSize) {
++                        found = true
++                        break@scan
++                    }
++                } else if (matchIndex > 0) {
++                    // The pending partial match can't be extended: copy it out verbatim and
++                    // re-examine the current byte from the initial state (don't advance `i`).
++                    writeChannel.writeBuffer.write(matchBuffer, 0, matchIndex)
++                    rc += matchIndex
++                    matchIndex = 0
++                    if (rc > limit) {
++                        throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++                    }
++                } else {
++                    // Copy out the whole run of bytes that can't start a match in one write.
++                    var j = i
++                    while (j < to && head[j] != matchArray[0]) j++
++                    val run = j - i
++                    if (run > 0) {
++                        writeChannel.writeBuffer.write(head, i, j)
++                        rc += run
++                        if (rc > limit) {
++                            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++                        }
++                    }
++                    i = j
++                    if (i < to) {
++                        // head[i] starts a potential match.
++                        matchBuffer[0] = head[i]
++                        matchIndex = 1
++                        i++
++                        if (matchIndex == matchSize) {
++                            found = true
++                            break@scan
++                        }
++                    }
++                }
+             }
+-        } else {
+-            writeChannel.writeByte(byte)
+-            rc++
+-        }
+ 
+-        if (rc > limit) {
+-            throw IOException("Limit of $limit bytes exceeded while scanning for \"${matchString.decodeToString()}\"")
++            i - from
+         }
++
++        if (found) return rc
++        writeChannel.flushIfNeeded()
+     }
+ 
+     if (ignoreMissing) {
+@@ -617,26 +716,6 @@ public suspend fun ByteReadChannel.readUntil(
+     throw IOException("Expected \"${matchString.toSingleLineString()}\" but encountered end of input")
+ }
+ 
+-/**
+- * Helper function to build the partial match table (also known as "longest prefix suffix" table)
+- */
+-private fun buildPartialMatchTable(byteString: ByteString): IntArray {
+-    val table = IntArray(byteString.size)
+-    var j = 0
+-
+-    for (i in 1 until byteString.size) {
+-        while (j > 0 && byteString[i] != byteString[j]) {
+-            j = table[j - 1]
+-        }
+-        if (byteString[i] == byteString[j]) {
+-            j++
+-        }
+-        table[i] = j
+-    }
+-
+-    return table
+-}
+-
+ // Used in formatting errors
+ private fun ByteString.toSingleLineString() =
+     decodeToString().replace("\n", "\\n")
+@@ -650,7 +729,39 @@ private fun ByteString.toSingleLineString() =
+  * @param byteString The ByteString to look for and skip if found.
+  * @return Returns `true` if the byteString was found and skipped, otherwise returns `false`.
+  */
++@OptIn(InternalAPI::class, UnsafeIoApi::class, InternalIoApi::class)
+ public suspend fun ByteReadChannel.skipIfFound(byteString: ByteString): Boolean {
++    // Fast path: compare the bytes in the read buffer directly instead of copying them
++    // into a ByteString per probe. Only the head segment is examined; when it doesn't
++    // hold enough bytes to decide, the peek() implementation decides.
++    if (awaitContent(1)) {
++        var matched: Boolean? = null
++        UnsafeBufferOperations.readFromHead(readBuffer.buffer) { head, from, to ->
++            val size = byteString.size
++            if (to == from) return@readFromHead 0
++            // The first byte alone decides a mismatch: no need for a peek() copy.
++            if (head[from] != byteString[0]) {
++                matched = false
++                return@readFromHead 0
++            }
++            if (to - from < size) return@readFromHead 0
++            var i = 1
++            while (i < size) {
++                if (head[from + i] != byteString[i]) break
++                i++
++            }
++            matched = i == size
++            0 // don't consume anything on peek
++        }
++        if (matched == true) {
++            // awaitContent(1) above plus the full comparison guarantee at least
++            // byteString.size bytes are buffered: discard without suspending.
++            readBuffer.discard(byteString.size.toLong())
++            return true
++        }
++        if (matched == false) return false
++    }
++
+     if (peek(byteString.size) == byteString) {
+         discard(byteString.size.toLong())
+         return true

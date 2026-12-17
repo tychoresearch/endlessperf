@@ -1,0 +1,560 @@
+diff --git a/src/main/java/org/apache/commons/csv/CSVParser.java b/src/main/java/org/apache/commons/csv/CSVParser.java
+index 471a43c..41c21f3 100644
+--- a/src/main/java/org/apache/commons/csv/CSVParser.java
++++ b/src/main/java/org/apache/commons/csv/CSVParser.java
+@@ -47,7 +47,6 @@ import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ import java.util.stream.StreamSupport;
+ 
+-import org.apache.commons.io.function.Uncheck;
+ 
+ /**
+  * Parses CSV files according to the specified format.
+@@ -151,7 +150,11 @@ public final class CSVParser implements Iterable<CSVRecord>, Closeable {
+          * @return the next record.
+          */
+         private CSVRecord getNextRecord() {
+-            return Uncheck.get(CSVParser.this::nextRecord);
++            try {
++                return nextRecord();
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
+         }
+ 
+         @Override
+diff --git a/src/main/java/org/apache/commons/csv/CSVRecord.java b/src/main/java/org/apache/commons/csv/CSVRecord.java
+index 1fac658..7ad9ab2 100644
+--- a/src/main/java/org/apache/commons/csv/CSVRecord.java
++++ b/src/main/java/org/apache/commons/csv/CSVRecord.java
+@@ -18,12 +18,12 @@
+ package org.apache.commons.csv;
+ 
+ import java.io.Serializable;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+-import java.util.stream.Collectors;
+ import java.util.stream.Stream;
+ 
+ /**
+@@ -311,7 +311,7 @@ public final class CSVRecord implements Serializable, Iterable<String> {
+      * @since 1.9.0
+      */
+     public List<String> toList() {
+-        return stream().collect(Collectors.toList());
++        return new ArrayList<>(Arrays.asList(values));
+     }
+ 
+     /**
+diff --git a/src/main/java/org/apache/commons/csv/ExtendedBufferedReader.java b/src/main/java/org/apache/commons/csv/ExtendedBufferedReader.java
+index 647a1d5..f98df48 100644
+--- a/src/main/java/org/apache/commons/csv/ExtendedBufferedReader.java
++++ b/src/main/java/org/apache/commons/csv/ExtendedBufferedReader.java
+@@ -22,9 +22,9 @@ import static org.apache.commons.csv.Constants.LF;
+ import static org.apache.commons.csv.Constants.UNDEFINED;
+ import static org.apache.commons.io.IOUtils.EOF;
+ 
+-import java.io.BufferedReader;
+ import java.io.IOException;
+ import java.io.Reader;
++import java.util.Arrays;
+ 
+ import org.apache.commons.io.IOUtils;
+ 
+@@ -34,8 +34,30 @@ import org.apache.commons.io.IOUtils;
+  * In particular the reader supports a look-ahead option, which allows you to see the next char returned by
+  * {@link #read()}. This reader also tracks how many characters have been read with {@link #getPosition()}.
+  * </p>
++ * <p>
++ * The class keeps its own character buffer and fills it with bulk reads. This avoids the per-character cost of going
++ * through {@link java.io.BufferedReader} (whose single-character {@code read()} is synchronized) and lets look-ahead be
++ * implemented as a simple indexed access instead of a mark/reset round trip.
++ * </p>
+  */
+-final class ExtendedBufferedReader extends BufferedReader {
++final class ExtendedBufferedReader extends Reader {
++
++    private static final int DEFAULT_BUFFER_SIZE = IOUtils.DEFAULT_BUFFER_SIZE;
++
++    /** The underlying character stream. */
++    private final Reader reader;
++
++    /** Look-ahead buffer; the characters in {@code [pos, limit)} are pending. */
++    private char[] buffer;
++
++    /** Index of the next character to return from {@link #buffer}. */
++    private int pos;
++
++    /** Exclusive upper bound of the valid characters in {@link #buffer}. */
++    private int limit;
++
++    /** Set once the underlying reader has signalled end-of-stream. */
++    private boolean eof;
+ 
+     /** The last char returned */
+     private int lastChar = UNDEFINED;
+@@ -52,7 +74,8 @@ final class ExtendedBufferedReader extends BufferedReader {
+      * Constructs a new instance using the default buffer size.
+      */
+     ExtendedBufferedReader(final Reader reader) {
+-        super(reader);
++        this.reader = reader;
++        this.buffer = new char[DEFAULT_BUFFER_SIZE];
+     }
+ 
+     /**
+@@ -63,10 +86,13 @@ final class ExtendedBufferedReader extends BufferedReader {
+      */
+     @Override
+     public void close() throws IOException {
+-        // Set ivars before calling super close() in case close() throws an IOException.
++        if (closed) {
++            return;
++        }
++        // Set ivars before closing in case close() throws an IOException.
+         closed = true;
+         lastChar = EOF;
+-        super.close();
++        reader.close();
+     }
+ 
+     /**
+@@ -107,6 +133,166 @@ final class ExtendedBufferedReader extends BufferedReader {
+         return closed;
+     }
+ 
++    private void ensureOpen() throws IOException {
++        if (closed) {
++            throw new IOException("Stream closed");
++        }
++    }
++
++    /**
++     * Refills the (exhausted) buffer from the underlying reader. Returns {@code false} at end-of-stream.
++     */
++    private boolean fill() throws IOException {
++        if (eof) {
++            return false;
++        }
++        pos = 0;
++        limit = 0;
++        int n;
++        do {
++            n = reader.read(buffer, 0, buffer.length);
++        } while (n == 0);
++        if (n == EOF) {
++            eof = true;
++            return false;
++        }
++        limit = n;
++        return true;
++    }
++
++    /**
++     * Ensures at least one character is buffered at {@link #pos}, returning {@code false} at end-of-stream. This is the
++     * hot path for single-character reads: it is just an index comparison while characters remain buffered.
++     */
++    private boolean ensureOne() throws IOException {
++        if (pos < limit) {
++            return true;
++        }
++        return fill();
++    }
++
++    /**
++     * Makes up to {@code count} unread characters available contiguously at {@link #pos}, compacting and refilling the
++     * buffer from the underlying reader as needed. Fewer characters may remain at end-of-stream. Look-ahead spanning a
++     * buffer boundary is handled by compacting the unread tail to the front of the buffer.
++     */
++    private void ensure(final int count) throws IOException {
++        if (limit - pos >= count) {
++            return;
++        }
++        if (pos > 0) {
++            System.arraycopy(buffer, pos, buffer, 0, limit - pos);
++            limit -= pos;
++            pos = 0;
++        }
++        if (count > buffer.length) {
++            buffer = Arrays.copyOf(buffer, count);
++        }
++        while (limit < count && !eof) {
++            int n;
++            do {
++                n = reader.read(buffer, limit, buffer.length - limit);
++            } while (n == 0);
++            if (n == EOF) {
++                eof = true;
++                break;
++            }
++            limit += n;
++        }
++    }
++
++    /**
++     * Appends a run of "plain" characters to {@code out} and returns how many were appended.
++     * <p>
++     * A character is plain when it is not CR, not LF, not the first delimiter character and not the escape character
++     * (the escape character is ignored when it equals {@link Constants#UNDEFINED}). Reading stops just before the first
++     * non-plain character, which is left <em>unconsumed</em> (available to the next {@link #read()} or {@link #peek()}),
++     * or at end-of-stream.
++     * </p>
++     * <p>
++     * The appended characters are consumed: {@link #position} is advanced by their number and {@link #lastChar} is
++     * updated to the last one consumed. The line number is untouched, because CR and LF are always non-plain so no
++     * line terminator can be consumed here. This lets the lexer copy long field values with a single bulk append
++     * instead of one {@link StringBuilder#append(char)} per character.
++     * </p>
++     *
++     * @param out        the buffer to append the plain characters to
++     * @param delimiter0 the first character of the delimiter (a stop character)
++     * @param escape     the escape character (a stop character), or {@link Constants#UNDEFINED} if none
++     * @return the number of characters appended
++     * @throws IOException If an I/O error occurs
++     */
++    int readPlainRun(final StringBuilder out, final int delimiter0, final int escape) throws IOException {
++        int count = 0;
++        for (;;) {
++            if (pos >= limit && !fill()) {
++                break; // end of stream
++            }
++            final int start = pos;
++            while (pos < limit) {
++                final char c = buffer[pos];
++                if (c == CR || c == LF || c == delimiter0 || c == escape) {
++                    break;
++                }
++                pos++;
++            }
++            final int n = pos - start;
++            if (n > 0) {
++                out.append(buffer, start, n);
++                lastChar = buffer[start + n - 1];
++                count += n;
++            }
++            if (pos < limit) {
++                break; // reached a stop character, left unconsumed
++            }
++            // The whole buffer was plain: refill and continue the run.
++        }
++        position += count;
++        return count;
++    }
++
++    /**
++     * Builds the whole value of a "simple" token as a String in a single copy, for the common case where the token is
++     * one uninterrupted run of plain characters ended by a delimiter, an end-of-line or end-of-stream.
++     * <p>
++     * {@code leading} is an already-consumed plain character that is expected to sit at {@code buffer[pos-1]}; it is
++     * included as the first character of the value. The following plain characters are consumed (stopping just before
++     * the first CR, LF or {@code delimiter0}, which is left unconsumed), and {@link #position} / {@link #lastChar} are
++     * updated for them (the leading character was already accounted for by the {@link #read()} that produced it).
++     * </p>
++     * <p>
++     * Returns {@code null} — consuming nothing — when the value cannot be captured as one contiguous slice of the
++     * current buffer (the leading character is not where expected, or the run would cross a buffer refill). The caller
++     * must then fall back to the general per-character path.
++     * </p>
++     *
++     * @param leading    the already-consumed first character of the value
++     * @param delimiter0 the delimiter character (a stop character)
++     * @return the token value, or {@code null} if a contiguous slice is not available
++     */
++    String readSimpleTokenValue(final char leading, final int delimiter0) {
++        final int start = pos - 1;
++        if (start < 0 || start >= limit || buffer[start] != leading) {
++            return null; // the leading char is not contiguous; fall back
++        }
++        int i = pos;
++        while (i < limit) {
++            final char c = buffer[i];
++            if (c == CR || c == LF || c == delimiter0) {
++                break;
++            }
++            i++;
++        }
++        if (i >= limit && !eof) {
++            return null; // the run reaches the buffer end but more input may exist; fall back
++        }
++        // The whole value (leading + run) is contiguous in buffer[start..i-1].
++        lastChar = buffer[i - 1];
++        position += i - pos; // only the run chars; leading was counted already
++        pos = i;             // leave the stop character (or EOF) unconsumed
++        return new String(buffer, start, i - start);
++    }
++
+     /**
+      * Returns the next character in the current reader without consuming it. So the next call to {@link #read()} will
+      * still return this value. Does not affect the line number or the last character.
+@@ -117,10 +303,8 @@ final class ExtendedBufferedReader extends BufferedReader {
+      *             If an I/O error occurs
+      */
+     int peek() throws IOException {
+-        super.mark(1);
+-        final int c = super.read();
+-        super.reset();
+-        return c;
++        ensureOpen();
++        return ensureOne() ? buffer[pos] : EOF;
+     }
+ 
+     /**
+@@ -133,15 +317,22 @@ final class ExtendedBufferedReader extends BufferedReader {
+      */
+     int peek(final char[] buf) throws IOException {
+         final int n = buf.length;
+-        super.mark(n);
+-        final int c = super.read(buf, 0, n);
+-        super.reset();
+-        return c;
++        if (n == 0) {
++            return 0;
++        }
++        ensureOpen();
++        ensure(n);
++        final int count = Math.min(n, limit - pos);
++        if (count > 0) {
++            System.arraycopy(buffer, pos, buf, 0, count);
++        }
++        return count > 0 ? count : EOF;
+     }
+ 
+     @Override
+     public int read() throws IOException {
+-        final int current = super.read();
++        ensureOpen();
++        final int current = ensureOne() ? buffer[pos++] : EOF;
+         if (current == CR || current == LF && lastChar != CR ||
+             current == EOF && lastChar != CR && lastChar != LF && lastChar != EOF) {
+             lineNumber++;
+@@ -156,7 +347,17 @@ final class ExtendedBufferedReader extends BufferedReader {
+         if (length == 0) {
+             return 0;
+         }
+-        final int len = super.read(buf, offset, length);
++        ensureOpen();
++        ensure(length);
++        final int len;
++        final int available = limit - pos;
++        if (available > 0) {
++            len = Math.min(length, available);
++            System.arraycopy(buffer, pos, buf, offset, len);
++            pos += len;
++        } else {
++            len = EOF;
++        }
+         if (len > 0) {
+             for (int i = offset; i < offset + len; i++) {
+                 final char ch = buf[i];
+@@ -188,7 +389,6 @@ final class ExtendedBufferedReader extends BufferedReader {
+      *
+      * @return the line that was read, or null if reached EOF.
+      */
+-    @Override
+     public String readLine() throws IOException {
+         if (peek() == EOF) {
+             return null;
+diff --git a/src/main/java/org/apache/commons/csv/Lexer.java b/src/main/java/org/apache/commons/csv/Lexer.java
+index e67c602..177363d 100644
+--- a/src/main/java/org/apache/commons/csv/Lexer.java
++++ b/src/main/java/org/apache/commons/csv/Lexer.java
+@@ -49,6 +49,14 @@ final class Lexer implements Closeable {
+ 
+     private boolean isLastTokenDelimiter;
+ 
++    /**
++     * Whether simple tokens can be captured as a single String directly from the reader's buffer. This is only safe
++     * when a stopping character always ends the token: a one-character delimiter (so the first delimiter char is the
++     * whole delimiter) and no escape character and no surrounding-space trimming (both of which can require extra
++     * processing within a token). CR/LF delimiters are excluded as they are handled as line terminators.
++     */
++    private final boolean directSimpleValue;
++
+     Lexer(final CSVFormat format, final ExtendedBufferedReader reader) {
+         this.reader = reader;
+         this.delimiter = format.getDelimiterCharArray();
+@@ -61,6 +69,8 @@ final class Lexer implements Closeable {
+         this.trailingData = format.getTrailingData();
+         this.delimiterBuf = new char[delimiter.length - 1];
+         this.escapeDelimiterBuf = new char[2 * delimiter.length - 1];
++        this.directSimpleValue = delimiter.length == 1 && escape == Constants.UNDEFINED
++                && !ignoreSurroundingSpaces && delimiter[0] != Constants.CR && delimiter[0] != Constants.LF;
+     }
+ 
+     /**
+@@ -392,13 +402,30 @@ final class Lexer implements Closeable {
+                 token.type = Token.Type.TOKEN;
+                 break;
+             }
+-            // continue
+             if (isEscape(ch)) {
+                 appendNextEscapedCharacterToToken(token);
+-            } else {
+-                token.content.append((char) ch);
++                ch = reader.read(); // continue
++                continue;
++            }
++            if (directSimpleValue) {
++                // Common case: the whole token is one plain run. Try to build its value with a
++                // single copy straight out of the reader's buffer. `ch` is the already-consumed
++                // leading character; readSimpleTokenValue consumes the rest and leaves the
++                // stopping character unconsumed for the loop to classify.
++                final String value = reader.readSimpleTokenValue((char) ch, delimiter[0]);
++                if (value != null) {
++                    token.content.setDirect(value);
++                    ch = reader.read(); // consume the stopping character (or EOF)
++                    continue;           // classify it at the top of the loop and break
++                }
++                // Not one contiguous run (e.g. it crosses a buffer refill): fall through.
+             }
+-            ch = reader.read(); // continue
++            // ch is a plain character and has already been consumed. Append it and then copy
++            // the rest of the plain run in one bulk operation, stopping just before the next
++            // special character (which is consumed by the read() below and handled next).
++            token.content.append((char) ch);
++            reader.readPlainRun(token.content.buffer(), delimiter[0], escape);
++            ch = reader.read(); // consume the special character (or EOF) that stopped the run
+         }
+ 
+         if (ignoreSurroundingSpaces) {
+@@ -496,7 +523,7 @@ final class Lexer implements Closeable {
+         }
+     }
+ 
+-    void trimTrailingSpaces(final StringBuilder buffer) {
++    void trimTrailingSpaces(final TokenContent buffer) {
+         int length = buffer.length();
+         while (length > 0 && Character.isWhitespace(buffer.charAt(length - 1))) {
+             length--;
+diff --git a/src/main/java/org/apache/commons/csv/Token.java b/src/main/java/org/apache/commons/csv/Token.java
+index b9f1094..1aa9b0b 100644
+--- a/src/main/java/org/apache/commons/csv/Token.java
++++ b/src/main/java/org/apache/commons/csv/Token.java
+@@ -44,14 +44,11 @@ final class Token {
+         COMMENT
+     }
+ 
+-    /** Length of the initial token (content-)buffer */
+-    private static final int INITIAL_TOKEN_LENGTH = 50;
+-
+     /** Token type */
+     Token.Type type = INVALID;
+ 
+     /** The content buffer. */
+-    final StringBuilder content = new StringBuilder(INITIAL_TOKEN_LENGTH);
++    final TokenContent content = new TokenContent();
+ 
+     /** Token ready flag: indicates a valid token with content (ready for the parser). */
+     boolean isReady;
+@@ -59,7 +56,7 @@ final class Token {
+     boolean isQuoted;
+ 
+     void reset() {
+-        content.setLength(0);
++        content.reset();
+         type = INVALID;
+         isReady = false;
+         isQuoted = false;
+@@ -75,3 +72,98 @@ final class Token {
+         return type.name() + " [" + content.toString() + "]";
+     }
+ }
++
++/**
++ * Mutable character content for a {@link Token}, with a fast path for values that can be captured as a single String.
++ * <p>
++ * Most simple (unquoted, unescaped) fields are one uninterrupted run of characters in the reader's buffer. Such a field
++ * can be turned into its final String with a single copy straight out of that buffer. Rather than also copying that
++ * String into a StringBuilder (only to copy it back out again in {@code toString()}), {@link #setDirect(String)} keeps
++ * the already-built String and {@link #toString()} returns it directly with no copy. All other tokens - quoted fields,
++ * escapes, multi-character delimiters, trimmed values - are built up character by character in the backing
++ * {@link StringBuilder}, exactly as before.
++ * </p>
++ * <p>
++ * This implements {@link CharSequence} so the content can be handed to {@link StringBuilder#append(CharSequence)} just
++ * like the StringBuilder it replaces.
++ * </p>
++ */
++final class TokenContent implements CharSequence {
++
++    /** Length of the initial token (content-)buffer */
++    private static final int INITIAL_TOKEN_LENGTH = 50;
++
++    /** Backing builder for tokens that are assembled incrementally. */
++    private final StringBuilder buffer = new StringBuilder(INITIAL_TOKEN_LENGTH);
++
++    /** When non-null, the complete value as a single String, so {@link #toString()} needs no copy. */
++    private String direct;
++
++    /**
++     * Caches an already-built value for the token. Only called on a freshly reset content, once the value is complete
++     * (no further appends happen afterwards), so the backing builder stays empty.
++     *
++     * @param value the token's complete value
++     */
++    void setDirect(final String value) {
++        this.direct = value;
++    }
++
++    /**
++     * Returns the mutable builder for bulk copies, materializing a direct value first if one is present (defensive:
++     * the lexer does not currently append after {@link #setDirect(String)}).
++     *
++     * @return the backing builder
++     */
++    StringBuilder buffer() {
++        if (direct != null) {
++            buffer.append(direct);
++            direct = null;
++        }
++        return buffer;
++    }
++
++    void reset() {
++        buffer.setLength(0);
++        direct = null;
++    }
++
++    void setLength(final int n) {
++        buffer().setLength(n);
++    }
++
++    @Override
++    public int length() {
++        return direct != null ? direct.length() : buffer.length();
++    }
++
++    @Override
++    public char charAt(final int index) {
++        return direct != null ? direct.charAt(index) : buffer.charAt(index);
++    }
++
++    @Override
++    public CharSequence subSequence(final int start, final int end) {
++        return direct != null ? direct.subSequence(start, end) : buffer.subSequence(start, end);
++    }
++
++    @Override
++    public String toString() {
++        return direct != null ? direct : buffer.toString();
++    }
++
++    TokenContent append(final char c) {
++        buffer().append(c);
++        return this;
++    }
++
++    TokenContent append(final CharSequence csq) {
++        buffer().append(csq);
++        return this;
++    }
++
++    TokenContent append(final char[] chars) {
++        buffer().append(chars);
++        return this;
++    }
++}

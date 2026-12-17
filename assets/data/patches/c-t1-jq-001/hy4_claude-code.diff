@@ -1,0 +1,234 @@
+diff --git a/src/jv_parse.c b/src/jv_parse.c
+index fe78054..b118f5c 100644
+--- a/src/jv_parse.c
++++ b/src/jv_parse.c
+@@ -431,6 +431,27 @@ static pfunc tokenadd(struct jv_parser* p, char c) {
+   return 0;
+ }
+ 
++/* Append a whole run of bytes to the token buffer at once.  This mirrors
++ * tokenadd()'s growth policy (double until there is room for len bytes plus
++ * the trailing NUL that check_literal() may write), but amortises the bounds
++ * check and the store over the entire run instead of paying for them once per
++ * byte.  The caller guarantees tokenpos + len + 1 <= INT_MAX/2, so the
++ * doubling below cannot overflow an int. */
++static void tokenadd_buf(struct jv_parser* p, const char* data, int len) {
++  assert(p->tokenpos <= p->tokenlen);
++  int want = p->tokenpos + len + 1;
++  if (want > p->tokenlen) {
++    int newlen = p->tokenlen;
++    while (newlen < want)
++      newlen *= 2;
++    p->tokenbuf = jv_mem_realloc(p->tokenbuf, newlen);
++    p->tokenlen = newlen;
++  }
++  assert(p->tokenpos + len < p->tokenlen);
++  memcpy(p->tokenbuf + p->tokenpos, data, len);
++  p->tokenpos += len;
++}
++
+ static int unhex4(char* hex) {
+   int r = 0;
+   for (int i=0; i<4; i++) {
+diff --git a/src/jv_print.c b/src/jv_print.c
+index 9492420..3523b96 100644
+--- a/src/jv_print.c
++++ b/src/jv_print.c
+@@ -89,12 +89,69 @@ int jq_set_colors(const char *code_str) {
+   return 1;
+ }
+ 
++/* Buffered output for jv_dump_term's FILE target.  Rather than issuing one
++ * locked fwrite() for every tiny fragment -- a quote, a comma, a colour code,
++ * a run of a string -- accumulate them in a fixed buffer and emit it in large
++ * chunks.  This collapses both the per-fragment call overhead and the many
++ * small write() syscalls that stdio would otherwise perform.  A fixed (rather
++ * than growable) buffer avoids the repeated memcpy of realloc-doubling.
++ *
++ * Only the FILE path is buffered.  The strout path (jv_dump_string, used by
++ * tojson/@json) keeps appending to a jv string a fragment at a time: those
++ * results are usually small, and appending raw chunks could otherwise split a
++ * multi-byte character across two validated appends.
++ *
++ * The state pointer is thread-local so jv_dumpf() stays safe to call from
++ * separate threads (like jq's per-thread dtoa contexts), and is saved/restored
++ * around each dump so nested calls are harmless.
++ */
++#define JVP_DUMP_BUFSZ (65536)
++struct jvp_dump_state {
++  FILE *fout;
++  int is_tty;
++  char *buf;             /* heap buffer of JVP_DUMP_BUFSZ bytes */
++  size_t len;
++};
++
++#if defined(HAVE___THREAD)
++#define JVP_TLS __thread
++#elif defined(_MSC_VER)
++#define JVP_TLS __declspec(thread)
++#else
++#define JVP_TLS /* not reentrant across threads, but still functionally correct */
++#endif
++static JVP_TLS struct jvp_dump_state *dump_current = NULL;
++
++static void dump_flush(struct jvp_dump_state *D) {
++  if (D->len) {
++    priv_fwrite(D->buf, D->len, D->fout, D->is_tty); /* see util.h */
++    D->len = 0;
++  }
++}
++
++static void dump_append(struct jvp_dump_state *D, const char *s, size_t len) {
++  if (len >= JVP_DUMP_BUFSZ) {
++    /* A single fragment larger than the buffer: flush pending bytes and
++     * write it directly, avoiding an unnecessary extra copy. */
++    dump_flush(D);
++    priv_fwrite(s, len, D->fout, D->is_tty);
++    return;
++  }
++  if (D->len + len > JVP_DUMP_BUFSZ)
++    dump_flush(D);
++  memcpy(D->buf + D->len, s, len);
++  D->len += len;
++}
++
+ static void put_buf(const char *s, int len, FILE *fout, jv *strout, int is_tty) {
+-  if (strout) {
++  if (len == -1)
++    len = strlen(s);
++  struct jvp_dump_state *D = dump_current;
++  if (D) {
++    dump_append(D, s, (size_t)len);
++  } else if (strout) {
+     *strout = jv_string_append_buf(*strout, s, len);
+   } else {
+-    if (len == -1)
+-      len = strlen(s);
+     priv_fwrite(s, len, fout, is_tty); /* see util.h */
+   }
+ }
+@@ -126,11 +183,36 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+   int c = 0;
+   char buf[32];
+   put_char('"', F, S, T);
+-  while ((i = jvp_utf8_next((cstart = i), end, &c))) {
+-    assert(c != -1);
++  // Bytes that don't need escaping are written out as contiguous runs so a
++  // long stretch of ordinary text costs a single put_buf() instead of one
++  // put_char() (and hence one fwrite()/jv_string_append_buf()) per byte.
++  // `run' is the start of the pending verbatim run.
++  const char* run = i;
++  while (i < end) {
++    unsigned char ch = (unsigned char)*i;
++    // Ordinary printable ASCII (other than '"' and '\\') is always a
++    // single-byte UTF-8 codepoint that is copied verbatim.  Skipping it here
++    // avoids a jvp_utf8_next() call for every such byte.
++    if (ch >= 0x20 && ch <= 0x7e && ch != '"' && ch != '\\') {
++      i++;
++      continue;
++    }
++    cstart = i;
++    i = jvp_utf8_next(cstart, end, &c);
++    // A valid non-ASCII codepoint is copied verbatim unless -a was given;
++    // extend the pending run to include it.  0x7f is excluded: it is a
++    // control character handled (and escaped) below.
++    if (c >= 0x80 && !ascii_only) {
++      continue;
++    }
++    // This codepoint must be escaped.  First emit the accumulated run of
++    // verbatim bytes, then the escape sequence itself.
++    if (run != cstart) {
++      put_buf(run, cstart - run, F, S, T);
++    }
+     int unicode_escape = 0;
+     if (0x20 <= c && c <= 0x7E) {
+-      // printable ASCII
++      // printable ASCII: the only ones reaching here are '"' and '\\'
+       if (c == '"' || c == '\\') {
+         put_char('\\', F, S, T);
+       }
+@@ -163,11 +245,8 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+         break;
+       }
+     } else {
+-      if (ascii_only) {
+-        unicode_escape = 1;
+-      } else {
+-        put_buf(cstart, i - cstart, F, S, T);
+-      }
++      // valid non-ASCII with -a, or an invalid sequence
++      unicode_escape = 1;
+     }
+     if (unicode_escape) {
+       if (c <= 0xffff) {
+@@ -180,8 +259,11 @@ static void jvp_dump_string(jv str, int ascii_only, FILE* F, jv* S, int T) {
+       }
+       put_str(buf, F, S, T);
+     }
++    run = i;
++  }
++  if (run != end) {
++    put_buf(run, end - run, F, S, T);
+   }
+-  assert(c != -1);
+   put_char('"', F, S, T);
+ }
+ 
+@@ -364,7 +446,17 @@ static void jv_dump_term(struct dtoa_context* C, jv x, int flags, int indent, FI
+ }
+ 
+ void jv_dumpf(jv x, FILE *f, int flags) {
++  struct jvp_dump_state D;
++  D.fout = f;
++  D.is_tty = flags & JV_PRINT_ISATTY;
++  D.len = 0;
++  D.buf = jv_mem_alloc(JVP_DUMP_BUFSZ);
++  struct jvp_dump_state *prev = dump_current;
++  dump_current = &D;
+   jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, f, 0);
++  dump_flush(&D);
++  dump_current = prev;
++  jv_mem_free(D.buf);
+ }
+ 
+ void jv_dump(jv x, int flags) {
+@@ -381,7 +473,12 @@ void jv_show(jv x, int flags) {
+ 
+ jv jv_dump_string(jv x, int flags) {
+   jv s = jv_string("");
++  /* Force the unbuffered per-append (strout) path, even if this is somehow
++   * called while a buffered jv_dumpf() is active. */
++  struct jvp_dump_state *prev = dump_current;
++  dump_current = NULL;
+   jv_dump_term(tsd_dtoa_context_get(), x, flags, 0, 0, &s);
++  dump_current = prev;
+   return s;
+ }
+ 
+diff --git a/src/jv_unicode.c b/src/jv_unicode.c
+index 89d90ea..bbbebd4 100644
+--- a/src/jv_unicode.c
++++ b/src/jv_unicode.c
+@@ -76,9 +76,20 @@ const char* jvp_utf8_next(const char* in, const char* end, int* codepoint_ret) {
+ }
+ 
+ int jvp_utf8_is_valid(const char* in, const char* end) {
+-  int codepoint;
+-  while ((in = jvp_utf8_next(in, end, &codepoint))) {
++  while (in < end) {
++    // ASCII bytes are always valid single-byte codepoints.  Skip whole runs
++    // of them with a tight loop instead of paying a jvp_utf8_next() call for
++    // every byte (which dominates on text-heavy input).
++    if ((unsigned char)*in < 0x80) {
++      do {
++        in++;
++      } while (in < end && (unsigned char)*in < 0x80);
++      continue;
++    }
++    int codepoint;
++    const char* next = jvp_utf8_next(in, end, &codepoint);
+     if (codepoint == -1) return 0;
++    in = next;
+   }
+   return 1;
+ }

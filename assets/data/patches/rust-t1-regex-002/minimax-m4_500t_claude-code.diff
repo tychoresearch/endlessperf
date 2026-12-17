@@ -1,0 +1,1531 @@
+diff --git a/regex-automata/src/nfa/thompson/builder.rs b/regex-automata/src/nfa/thompson/builder.rs
+index 6b69e87..a2a5183 100644
+--- a/regex-automata/src/nfa/thompson/builder.rs
++++ b/regex-automata/src/nfa/thompson/builder.rs
+@@ -797,6 +797,24 @@ impl Builder {
+         self.add(State::Sparse { transitions })
+     }
+ 
++    /// Returns true if and only if the state with the given ID is a "sparse"
++    /// state whose transitions are exactly the transitions given.
++    pub(crate) fn sparse_eq(
++        &self,
++        id: StateID,
++        t: &[Transition],
++    ) -> bool {
++        match self.states[id] {
++            State::Sparse { ref transitions } => {
++                transitions.as_slice() == t
++            }
++            State::ByteRange { ref trans } => {
++                t.len() == 1 && t[0] == *trans
++            }
++            _ => false,
++        }
++    }
++
+     /// Add a "look" NFA state.
+     ///
+     /// A "look" NFA state corresponds to a state with exactly one
+diff --git a/regex-automata/src/nfa/thompson/compiler.rs b/regex-automata/src/nfa/thompson/compiler.rs
+index 96a39ac..2fe1b49 100644
+--- a/regex-automata/src/nfa/thompson/compiler.rs
++++ b/regex-automata/src/nfa/thompson/compiler.rs
+@@ -4,7 +4,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
+ 
+ use regex_syntax::{
+     hir::{self, Hir},
+-    utf8::{Utf8Range, Utf8Sequences},
++    utf8::{Utf8Range, Utf8Sequence, Utf8Sequences},
+     ParserBuilder,
+ };
+ 
+@@ -1435,8 +1435,16 @@ impl Compiler {
+                 let mut trie = self.trie_state.borrow_mut();
+                 trie.clear();
+ 
++                let mut seqs = Utf8Sequences::new('\0', '\0');
+                 for rng in cls.iter() {
+-                    for mut seq in Utf8Sequences::new(rng.start(), rng.end()) {
++                    if rng.start() == rng.end() {
++                        let mut seq = utf8_sequence(rng.start());
++                        seq.reverse();
++                        trie.insert(seq.as_slice());
++                        continue;
++                    }
++                    seqs.reset(rng.start(), rng.end());
++                    while let Some(mut seq) = seqs.next() {
+                         seq.reverse();
+                         trie.insert(seq.as_slice());
+                     }
+@@ -1460,8 +1468,22 @@ impl Compiler {
+             let mut utf8_state = self.utf8_state.borrow_mut();
+             let mut utf8c =
+                 Utf8Compiler::new(&mut *builder, &mut *utf8_state)?;
++            // We re-use a single iterator over the UTF-8 sequences of each
++            // range in the class. Since a class can contain many ranges (and
++            // thus many tiny iterators), this avoids an allocation for each
++            // one of them.
++            let mut seqs = Utf8Sequences::new('\0', '\0');
+             for rng in cls.iter() {
+-                for seq in Utf8Sequences::new(rng.start(), rng.end()) {
++                // A class that lists many individual characters consists
++                // mostly of ranges with a single codepoint, which we can
++                // encode directly instead of going through an iterator.
++                if rng.start() == rng.end() {
++                    let seq = utf8_sequence(rng.start());
++                    utf8c.add(seq.as_slice())?;
++                    continue;
++                }
++                seqs.reset(rng.start(), rng.end());
++                while let Some(seq) = seqs.next() {
+                     utf8c.add(seq.as_slice())?;
+                 }
+             }
+@@ -1538,30 +1560,44 @@ impl Compiler {
+         // has a very small additional overhead.
+         let mut cache = self.utf8_suffix.borrow_mut();
+         cache.clear();
+-
+-        let union = self.add_union()?;
+-        let alt_end = self.add_empty()?;
++        // We hold on to the builder for the entire loop below. A class can
++        // contain thousands of ranges, and borrowing the builder for every
++        // single state we add to it adds up.
++        let mut builder = self.builder.borrow_mut();
++
++        let union = builder.add_union(vec![])?;
++        let alt_end = builder.add_empty()?;
++        // As above, we re-use a single iterator over the UTF-8 sequences of
++        // each range in the class in order to avoid an allocation for each
++        // range.
++        let mut seqs = Utf8Sequences::new('\0', '\0');
++        let mut memo = [None; MAX_UTF8_RANGES];
+         for urng in cls.iter() {
+-            for seq in Utf8Sequences::new(urng.start(), urng.end()) {
+-                let mut end = alt_end;
+-                for brng in seq.as_slice() {
+-                    let key = Utf8SuffixKey {
+-                        from: end,
+-                        start: brng.start,
+-                        end: brng.end,
+-                    };
+-                    let hash = cache.hash(&key);
+-                    if let Some(id) = cache.get(&key, hash) {
+-                        end = id;
+-                        continue;
+-                    }
+-
+-                    let compiled = self.c_range(brng.start, brng.end)?;
+-                    self.patch(compiled.end, end)?;
+-                    end = compiled.start;
+-                    cache.set(key, hash, end);
+-                }
+-                self.patch(union, end)?;
++            // As above, a range with a single codepoint (which is what a
++            // class listing many individual characters is mostly made of)
++            // is encoded directly.
++            if urng.start() == urng.end() {
++                let seq = utf8_sequence(urng.start());
++                add_reverse_utf8_seq(
++                    &mut builder,
++                    &mut cache,
++                    &mut memo,
++                    union,
++                    alt_end,
++                    seq.as_slice(),
++                )?;
++                continue;
++            }
++            seqs.reset(urng.start(), urng.end());
++            while let Some(seq) = seqs.next() {
++                add_reverse_utf8_seq(
++                    &mut builder,
++                    &mut cache,
++                    &mut memo,
++                    union,
++                    alt_end,
++                    seq.as_slice(),
++                )?;
+             }
+         }
+         Ok(ThompsonRef { start: union, end: alt_end })
+@@ -1724,6 +1760,77 @@ pub(crate) struct ThompsonRef {
+     pub(crate) end: StateID,
+ }
+ 
++/// Compiles a single UTF-8 sequence of a character class in reverse, re-using
++/// the states that were cached for the suffixes of previous sequences.
++fn add_reverse_utf8_seq(
++    builder: &mut Builder,
++    cache: &mut Utf8SuffixMap,
++    memo: &mut [Option<(Utf8SuffixKey, StateID)>; MAX_UTF8_RANGES],
++    union: StateID,
++    alt_end: StateID,
++    seq: &[Utf8Range],
++) -> Result<(), BuildError> {
++    let mut end = alt_end;
++    for (i, brng) in seq.iter().enumerate() {
++        let key =
++            Utf8SuffixKey { from: end, start: brng.start, end: brng.end };
++        // The ranges of a class are in ascending order, so consecutive
++        // sequences tend to start with the same byte ranges. Remembering the
++        // last key we saw at each position avoids most of the lookups. (A
++        // UTF-8 sequence never has more than `MAX_UTF8_RANGES` byte ranges,
++        // but we don't assume that here.)
++        let mut slot = memo.get_mut(i);
++        if let Some((prev_key, prev_id)) = slot.as_ref().and_then(|s| **s) {
++            if prev_key == key {
++                end = prev_id;
++                continue;
++            }
++        }
++        let hash = cache.hash(&key);
++        if let Some(id) = cache.get(&key, hash) {
++            if let Some(slot) = slot.as_mut() {
++                **slot = Some((key, id));
++            }
++            end = id;
++            continue;
++        }
++
++        // We know where this state needs to go, so we add it with its
++        // transition already in place.
++        end = builder.add_range(Transition {
++            start: brng.start,
++            end: brng.end,
++            next: end,
++        })?;
++        cache.set(key, hash, end);
++        if let Some(slot) = slot.as_mut() {
++            **slot = Some((key, end));
++        }
++    }
++    builder.patch(union, end)?;
++    Ok(())
++}
++
++/// The maximum number of byte ranges in a single UTF-8 sequence.
++const MAX_UTF8_RANGES: usize = 4;
++
++/// Returns the UTF-8 sequence for a range consisting of a single codepoint.
++///
++/// Classes that list many individual characters are mostly made up of such
++/// ranges, and encoding them directly is quite a bit cheaper than going
++/// through `Utf8Sequences`.
++fn utf8_sequence(c: char) -> Utf8Sequence {
++    let mut buf = [0; 4];
++    let n = c.encode_utf8(&mut buf).len();
++    let range = |i: usize| Utf8Range { start: buf[i], end: buf[i] };
++    match n {
++        1 => Utf8Sequence::One(range(0)),
++        2 => Utf8Sequence::Two([range(0), range(1)]),
++        3 => Utf8Sequence::Three([range(0), range(1), range(2)]),
++        _ => Utf8Sequence::Four([range(0), range(1), range(2), range(3)]),
++    }
++}
++
+ /// A UTF-8 compiler based on Daciuk's algorithm for compiling minimal DFAs
+ /// from a lexicographically sorted sequence of strings in linear time.
+ ///
+@@ -1759,10 +1866,64 @@ struct Utf8State {
+ 
+ #[derive(Clone, Debug)]
+ struct Utf8Node {
+-    trans: Vec<Transition>,
++    trans: NodeTransitions,
+     last: Option<Utf8LastTransition>,
+ }
+ 
++/// The maximum number of transitions that a node in the UTF-8 compiler
++/// stores inline before spilling on to the heap.
++///
++/// Nodes in the UTF-8 automata of big character classes tend to have very
++/// few transitions, so keeping them inline avoids an allocation for (nearly)
++/// every state that gets compiled.
++const INLINE_TRANSITIONS: usize = 4;
++
++/// The transitions of a node that has yet to be compiled.
++///
++/// The first `INLINE_TRANSITIONS` transitions are stored inline. Once there
++/// are more than that, all of the transitions are moved to the heap. This
++/// keeps the transitions contiguous, which makes them cheap to read.
++#[derive(Clone, Debug)]
++struct NodeTransitions {
++    len: usize,
++    inline: [Transition; INLINE_TRANSITIONS],
++    spill: Vec<Transition>,
++}
++
++impl NodeTransitions {
++    fn new() -> NodeTransitions {
++        NodeTransitions {
++            len: 0,
++            inline: [Transition {
++                start: 0,
++                end: 0,
++                next: StateID::ZERO,
++            }; INLINE_TRANSITIONS],
++            spill: vec![],
++        }
++    }
++
++    fn push(&mut self, trans: Transition) {
++        if self.len < INLINE_TRANSITIONS {
++            self.inline[self.len] = trans;
++        } else {
++            if self.spill.is_empty() {
++                self.spill.extend_from_slice(&self.inline);
++            }
++            self.spill.push(trans);
++        }
++        self.len += 1;
++    }
++
++    fn as_slice(&self) -> &[Transition] {
++        if self.len <= INLINE_TRANSITIONS {
++            &self.inline[..self.len]
++        } else {
++            &self.spill
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ struct Utf8LastTransition {
+     start: u8,
+@@ -1827,14 +1988,24 @@ impl<'a> Utf8Compiler<'a> {
+ 
+     fn compile(
+         &mut self,
+-        node: Vec<Transition>,
++        node: NodeTransitions,
+     ) -> Result<StateID, BuildError> {
+-        let hash = self.state.compiled.hash(&node);
+-        if let Some(id) = self.state.compiled.get(&node, hash) {
++        let trans = node.as_slice();
++        let hash = self.state.compiled.hash(trans);
++        if let Some(id) = self
++            .state
++            .compiled
++            .get(hash, |id| self.builder.sparse_eq(id, trans))
++        {
+             return Ok(id);
+         }
+-        let id = self.builder.add_sparse(node.clone())?;
+-        self.state.compiled.set(node, hash, id);
++        let id = match *trans {
++            // A node with a single transition is just a byte range state,
++            // which doesn't need any heap allocation at all.
++            [trans] => self.builder.add_range(trans)?,
++            _ => self.builder.add_sparse(trans.to_vec())?,
++        };
++        self.state.compiled.set(hash, id);
+         Ok(id)
+     }
+ 
+@@ -1853,23 +2024,26 @@ impl<'a> Utf8Compiler<'a> {
+         });
+         for r in &ranges[1..] {
+             self.state.uncompiled.push(Utf8Node {
+-                trans: vec![],
++                trans: NodeTransitions::new(),
+                 last: Some(Utf8LastTransition { start: r.start, end: r.end }),
+             });
+         }
+     }
+ 
+     fn add_empty(&mut self) {
+-        self.state.uncompiled.push(Utf8Node { trans: vec![], last: None });
++        self.state.uncompiled.push(Utf8Node {
++            trans: NodeTransitions::new(),
++            last: None,
++        });
+     }
+ 
+-    fn pop_freeze(&mut self, next: StateID) -> Vec<Transition> {
++    fn pop_freeze(&mut self, next: StateID) -> NodeTransitions {
+         let mut uncompiled = self.state.uncompiled.pop().unwrap();
+         uncompiled.set_last_transition(next);
+         uncompiled.trans
+     }
+ 
+-    fn pop_root(&mut self) -> Vec<Transition> {
++    fn pop_root(&mut self) -> NodeTransitions {
+         assert_eq!(self.state.uncompiled.len(), 1);
+         assert!(self.state.uncompiled[0].last.is_none());
+         self.state.uncompiled.pop().expect("non-empty nodes").trans
+diff --git a/regex-automata/src/nfa/thompson/map.rs b/regex-automata/src/nfa/thompson/map.rs
+index 7f074a3..1578d34 100644
+--- a/regex-automata/src/nfa/thompson/map.rs
++++ b/regex-automata/src/nfa/thompson/map.rs
+@@ -35,13 +35,7 @@
+ 
+ use alloc::{vec, vec::Vec};
+ 
+-use crate::{
+-    nfa::thompson::Transition,
+-    util::{
+-        int::{Usize, U64},
+-        primitives::StateID,
+-    },
+-};
++use crate::{nfa::thompson::Transition, util::primitives::StateID};
+ 
+ // Basic FNV-1a hash constants as described in:
+ // https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function
+@@ -88,37 +82,46 @@ pub struct Utf8BoundedMap {
+     version: u16,
+     /// The total number of entries this map can store.
+     capacity: usize,
++    /// The number of entries in `map` that are in use for the current
++    /// version of this map.
++    len: usize,
+     /// The actual entries, keyed by hash. Collisions between different states
+     /// result in the old state being dropped.
++    ///
++    /// This starts out empty and grows as needed, up to `capacity` entries.
++    /// (Most regexes never need more than a handful of entries, so allocating
++    /// the full capacity up front would be wasteful.)
+     map: Vec<Utf8BoundedEntry>,
+ }
+ 
+ /// An entry in this map.
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Copy, Debug, Default)]
+ struct Utf8BoundedEntry {
+     /// The version of the map used to produce this entry. If this entry's
+     /// version does not match the current version of the map, then the map
+     /// should behave as if this entry does not exist.
+     version: u16,
+-    /// The key, which is a sorted sequence of non-overlapping NFA transitions.
+-    key: Vec<Transition>,
++    /// The hash of the key corresponding to this entry.
++    hash: u64,
+     /// The state ID corresponding to the state containing the transitions in
+     /// this entry.
+     val: StateID,
+ }
+ 
+ impl Utf8BoundedMap {
+-    /// Create a new bounded map with the given capacity. The map will never
+-    /// grow beyond the given size.
++    /// Create a new bounded map with the given capacity. The number of slots
++    /// in the map never exceeds the given capacity, rounded up to the next
++    /// power of two.
+     ///
+-    /// Note that this does not allocate. Instead, callers must call `clear`
+-    /// before using this map. `clear` will allocate space if necessary.
++    /// Note that this does not allocate. The map allocates lazily, as entries
++    /// are added to it.
+     ///
+     /// This avoids the need to pay for the allocation of this map when
+     /// compiling regexes that lack large Unicode character classes.
+     pub fn new(capacity: usize) -> Utf8BoundedMap {
+         assert!(capacity > 0);
+-        Utf8BoundedMap { version: 0, capacity, map: vec![] }
++        // Version 0 is reserved for entries that have never been used.
++        Utf8BoundedMap { version: 1, capacity, len: 0, map: vec![] }
+     }
+ 
+     /// Clear this map of all entries, but permit the reuse of allocation
+@@ -126,62 +129,180 @@ impl Utf8BoundedMap {
+     ///
+     /// This must be called before the map can be used.
+     pub fn clear(&mut self) {
++        self.len = 0;
+         if self.map.is_empty() {
+-            self.map = vec![Utf8BoundedEntry::default(); self.capacity];
+-        } else {
+-            self.version = self.version.wrapping_add(1);
+-            // If we loop back to version 0, then we forcefully clear the
+-            // entire map. Otherwise, it might be possible to incorrectly
+-            // match entries used to generate other NFAs.
+-            if self.version == 0 {
+-                self.map = vec![Utf8BoundedEntry::default(); self.capacity];
+-            }
++            return;
++        }
++        self.version = self.version.wrapping_add(1);
++        // If we loop back to version 0, then we forcefully clear the
++        // entire map. Otherwise, it might be possible to incorrectly
++        // match entries used to generate other NFAs.
++        if self.version == 0 {
++            self.map.clear();
++            self.version = 1;
+         }
+     }
+ 
++    /// Returns the largest number of slots that this map will ever have.
++    ///
++    /// The number of slots is always a power of two, so the capacity given
++    /// to `new` is rounded up to the next power of two.
++    fn max_len(&self) -> usize {
++        self.capacity.next_power_of_two().max(MIN_LEN)
++    }
++
+     /// Return a hash of the given transitions.
+-    pub fn hash(&self, key: &[Transition]) -> usize {
++    pub fn hash(&self, key: &[Transition]) -> u64 {
+         let mut h = INIT;
+         for t in key {
+             h = (h ^ u64::from(t.start)).wrapping_mul(PRIME);
+             h = (h ^ u64::from(t.end)).wrapping_mul(PRIME);
+             h = (h ^ t.next.as_u64()).wrapping_mul(PRIME);
+         }
+-        (h % self.map.len().as_u64()).as_usize()
++        h
+     }
+ 
+     /// Retrieve the cached state ID corresponding to the given key. The hash
+     /// given must have been computed with `hash` using the same key value.
+     ///
++    /// Since this map only stores hashes and state IDs (and not the keys
++    /// themselves), callers must confirm that the state returned actually
++    /// corresponds to the key given. This is done via the `eq` closure, which
++    /// is given the candidate state ID and should return true if and only if
++    /// that state has exactly the transitions in the key.
++    ///
+     /// If there is no cached state with the given transitions, then None is
+     /// returned.
+-    pub fn get(&mut self, key: &[Transition], hash: usize) -> Option<StateID> {
+-        let entry = &self.map[hash];
+-        if entry.version != self.version {
++    pub fn get(
++        &self,
++        hash: u64,
++        eq: impl FnOnce(StateID) -> bool,
++    ) -> Option<StateID> {
++        if self.map.is_empty() {
+             return None;
+         }
+-        // There may be a hash collision, so we need to confirm real equality.
+-        if entry.key != key {
+-            return None;
++        let len = self.map.len();
++        let mut idx = slot(hash, len);
++        for _ in 0..MAX_PROBE {
++            let entry = &self.map[idx];
++            if entry.version != self.version {
++                // An unused slot, which means the key isn't in this map.
++                return None;
++            }
++            if entry.hash == hash {
++                // There may be a hash collision, so confirm real equality.
++                return if eq(entry.val) { Some(entry.val) } else { None };
++            }
++            idx = (idx + 1) & (len - 1);
+         }
+-        Some(entry.val)
++        None
+     }
+ 
+     /// Add a cached state to this map with the given key. Callers should
+     /// ensure that `state_id` points to a state that contains precisely the
+-    /// NFA transitions given.
+-    ///
+-    /// `hash` must have been computed using the `hash` method with the same
+-    /// key.
+-    pub fn set(
+-        &mut self,
+-        key: Vec<Transition>,
+-        hash: usize,
+-        state_id: StateID,
+-    ) {
+-        self.map[hash] =
+-            Utf8BoundedEntry { version: self.version, key, val: state_id };
++    /// NFA transitions that `hash` was computed from.
++    pub fn set(&mut self, hash: u64, state_id: StateID) {
++        if self.map.is_empty() {
++            self.map =
++                vec![Utf8BoundedEntry::default(); self.capacity.min(MIN_LEN)];
++        } else if self.len >= self.map.len() / MAX_LOAD_DIVISOR
++            && self.map.len() < self.max_len()
++        {
++            self.grow();
++        }
++        let len = self.map.len();
++        let home = slot(hash, len);
++        let mut idx = home;
++        for _ in 0..MAX_PROBE {
++            if self.map[idx].version != self.version {
++                self.len += 1;
++                self.map[idx] = Utf8BoundedEntry {
++                    version: self.version,
++                    hash,
++                    val: state_id,
++                };
++                return;
++            }
++            if self.map[idx].hash == hash {
++                self.map[idx].val = state_id;
++                return;
++            }
++            idx = (idx + 1) & (len - 1);
++        }
++        // Every slot we looked at is taken by another key, so we evict the
++        // entry in this key's home slot. (This can only happen when this map
++        // is full.)
++        self.map[home] =
++            Utf8BoundedEntry { version: self.version, hash, val: state_id };
+     }
++
++    /// Increase the number of slots in this map (up to its capacity) and
++    /// re-insert every entry that is in use.
++    fn grow(&mut self) {
++        let new_len = (self.map.len() * GROWTH).min(self.max_len());
++        let mut new_map = vec![Utf8BoundedEntry::default(); new_len];
++        let mut len = 0;
++        for entry in self.map.iter() {
++            if entry.version != self.version {
++                continue;
++            }
++            let home = slot(entry.hash, new_len);
++            let mut idx = home;
++            let mut placed = false;
++            for _ in 0..MAX_PROBE {
++                if new_map[idx].version != self.version {
++                    new_map[idx] = *entry;
++                    len += 1;
++                    placed = true;
++                    break;
++                }
++                if new_map[idx].hash == entry.hash {
++                    new_map[idx] = *entry;
++                    placed = true;
++                    break;
++                }
++                idx = (idx + 1) & (new_len - 1);
++            }
++            if !placed {
++                new_map[home] = *entry;
++            }
++        }
++        self.map = new_map;
++        self.len = len;
++    }
++}
++
++/// The smallest number of slots that a map will allocate.
++const MIN_LEN: usize = 64;
++
++/// The maximum number of slots that are probed when looking for the slot
++/// corresponding to a key.
++///
++/// These maps are kept sparse enough that collisions are rare, so in practice
++/// only the first slot is ever looked at.
++const MAX_PROBE: usize = 8;
++
++/// The factor by which a map grows when it starts getting crowded.
++///
++/// Growing by more than two means that a map that ends up with a few hundred
++/// entries only has to be re-hashed a couple of times.
++const GROWTH: usize = 4;
++
++/// The number of slots that a map tries to keep for every entry in it.
++///
++/// These maps are caches, so a collision between two keys means that one of
++/// them gets evicted, which in turn means that a redundant NFA state might
++/// get created. Keeping the load factor low makes collisions rare.
++const MAX_LOAD_DIVISOR: usize = 2;
++
++/// Map the given hash on to a slot in a table with the given number of
++/// slots.
++///
++/// The number of slots is always a power of two, which makes this a simple
++/// mask instead of a division.
++fn slot(hash: u64, len: usize) -> usize {
++    debug_assert!(len.is_power_of_two());
++    hash as usize & (len - 1)
+ }
+ 
+ /// A cache of suffixes used to modestly compress UTF-8 automata for large
+@@ -191,17 +312,25 @@ pub struct Utf8SuffixMap {
+     /// The current version of this map. Only entries with matching versions
+     /// are considered during lookups. If an entry is found with a mismatched
+     /// version, then the map behaves as if the entry does not exist.
++    ///
++    /// This makes it possible to clear the map by simply incrementing the
++    /// version number instead of actually deallocating any storage.
+     version: u16,
+     /// The total number of entries this map can store.
+     capacity: usize,
++    /// The number of entries in `map` that are in use for the current
++    /// version of this map.
++    len: usize,
+     /// The actual entries, keyed by hash. Collisions between different states
+     /// result in the old state being dropped.
++    ///
++    /// This starts out empty and grows as needed, up to `capacity` entries.
+     map: Vec<Utf8SuffixEntry>,
+ }
+ 
+ /// A key that uniquely identifies an NFA state. It is a triple that represents
+ /// a transition from one state for a particular byte range.
+-#[derive(Clone, Debug, Default, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+ pub struct Utf8SuffixKey {
+     pub from: StateID,
+     pub start: u8,
+@@ -209,7 +338,7 @@ pub struct Utf8SuffixKey {
+ }
+ 
+ /// An entry in this map.
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Copy, Debug, Default)]
+ struct Utf8SuffixEntry {
+     /// The version of the map used to produce this entry. If this entry's
+     /// version does not match the current version of the map, then the map
+@@ -222,17 +351,16 @@ struct Utf8SuffixEntry {
+ }
+ 
+ impl Utf8SuffixMap {
+-    /// Create a new bounded map with the given capacity. The map will never
+-    /// grow beyond the given size.
++    /// Create a new bounded map with the given capacity. The number of slots
++    /// in the map never exceeds the given capacity, rounded up to the next
++    /// power of two.
+     ///
+-    /// Note that this does not allocate. Instead, callers must call `clear`
+-    /// before using this map. `clear` will allocate space if necessary.
+-    ///
+-    /// This avoids the need to pay for the allocation of this map when
+-    /// compiling regexes that lack large Unicode character classes.
++    /// Note that this does not allocate. The map allocates lazily, as entries
++    /// are added to it.
+     pub fn new(capacity: usize) -> Utf8SuffixMap {
+         assert!(capacity > 0);
+-        Utf8SuffixMap { version: 0, capacity, map: vec![] }
++        // Version 0 is reserved for entries that have never been used.
++        Utf8SuffixMap { version: 1, capacity, len: 0, map: vec![] }
+     }
+ 
+     /// Clear this map of all entries, but permit the reuse of allocation
+@@ -240,47 +368,59 @@ impl Utf8SuffixMap {
+     ///
+     /// This must be called before the map can be used.
+     pub fn clear(&mut self) {
++        self.len = 0;
+         if self.map.is_empty() {
+-            self.map = vec![Utf8SuffixEntry::default(); self.capacity];
+-        } else {
+-            self.version = self.version.wrapping_add(1);
+-            if self.version == 0 {
+-                self.map = vec![Utf8SuffixEntry::default(); self.capacity];
+-            }
++            return;
+         }
++        self.version = self.version.wrapping_add(1);
++        if self.version == 0 {
++            self.map.clear();
++            self.version = 1;
++        }
++    }
++
++    /// Returns the largest number of slots that this map will ever have.
++    ///
++    /// The number of slots is always a power of two, so the capacity given
++    /// to `new` is rounded up to the next power of two.
++    fn max_len(&self) -> usize {
++        self.capacity.next_power_of_two().max(MIN_LEN)
+     }
+ 
+     /// Return a hash of the given transition.
+-    pub fn hash(&self, key: &Utf8SuffixKey) -> usize {
++    pub fn hash(&self, key: &Utf8SuffixKey) -> u64 {
+         // Basic FNV-1a hash as described:
+         // https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function
+-        const PRIME: u64 = 1099511628211;
+-        const INIT: u64 = 14695981039346656037;
+-
+         let mut h = INIT;
+         h = (h ^ key.from.as_u64()).wrapping_mul(PRIME);
+         h = (h ^ u64::from(key.start)).wrapping_mul(PRIME);
+         h = (h ^ u64::from(key.end)).wrapping_mul(PRIME);
+-        (h % self.map.len().as_u64()).as_usize()
++        h
+     }
+ 
+     /// Retrieve the cached state ID corresponding to the given key. The hash
+     /// given must have been computed with `hash` using the same key value.
+     ///
+-    /// If there is no cached state with the given key, then None is returned.
+-    pub fn get(
+-        &mut self,
+-        key: &Utf8SuffixKey,
+-        hash: usize,
+-    ) -> Option<StateID> {
+-        let entry = &self.map[hash];
+-        if entry.version != self.version {
++    /// If there is no cached state with the given transition, then None is
++    /// returned.
++    pub fn get(&self, key: &Utf8SuffixKey, hash: u64) -> Option<StateID> {
++        if self.map.is_empty() {
+             return None;
+         }
+-        if key != &entry.key {
+-            return None;
++        let len = self.map.len();
++        let mut idx = slot(hash, len);
++        for _ in 0..MAX_PROBE {
++            let entry = &self.map[idx];
++            if entry.version != self.version {
++                // An unused slot, which means the key isn't in this map.
++                return None;
++            }
++            if key == &entry.key {
++                return Some(entry.val);
++            }
++            idx = (idx + 1) & (len - 1);
+         }
+-        Some(entry.val)
++        None
+     }
+ 
+     /// Add a cached state to this map with the given key. Callers should
+@@ -289,8 +429,74 @@ impl Utf8SuffixMap {
+     ///
+     /// `hash` must have been computed using the `hash` method with the same
+     /// key.
+-    pub fn set(&mut self, key: Utf8SuffixKey, hash: usize, state_id: StateID) {
+-        self.map[hash] =
++    pub fn set(&mut self, key: Utf8SuffixKey, hash: u64, state_id: StateID) {
++        if self.map.is_empty() {
++            self.map =
++                vec![Utf8SuffixEntry::default(); self.capacity.min(MIN_LEN)];
++        } else if self.len >= self.map.len() / MAX_LOAD_DIVISOR
++            && self.map.len() < self.max_len()
++        {
++            self.grow();
++        }
++        let len = self.map.len();
++        let home = slot(hash, len);
++        let mut idx = home;
++        for _ in 0..MAX_PROBE {
++            if self.map[idx].version != self.version {
++                self.len += 1;
++                self.map[idx] = Utf8SuffixEntry {
++                    version: self.version,
++                    key,
++                    val: state_id,
++                };
++                return;
++            }
++            if self.map[idx].key == key {
++                self.map[idx].val = state_id;
++                return;
++            }
++            idx = (idx + 1) & (len - 1);
++        }
++        // Every slot we looked at is taken by another key, so we evict the
++        // entry in this key's home slot. (This can only happen when this map
++        // is full.)
++        self.map[home] =
+             Utf8SuffixEntry { version: self.version, key, val: state_id };
+     }
++
++    /// Increase the number of slots in this map (up to its capacity) and
++    /// re-insert every entry that is in use.
++    fn grow(&mut self) {
++        let new_len = (self.map.len() * GROWTH).min(self.max_len());
++        let mut new_map = vec![Utf8SuffixEntry::default(); new_len];
++        let mut len = 0;
++        for entry in self.map.iter() {
++            if entry.version != self.version {
++                continue;
++            }
++            let hash = self.hash(&entry.key);
++            let home = slot(hash, new_len);
++            let mut idx = home;
++            let mut placed = false;
++            for _ in 0..MAX_PROBE {
++                if new_map[idx].version != self.version {
++                    new_map[idx] = *entry;
++                    len += 1;
++                    placed = true;
++                    break;
++                }
++                if new_map[idx].key == entry.key {
++                    new_map[idx] = *entry;
++                    placed = true;
++                    break;
++                }
++                idx = (idx + 1) & (new_len - 1);
++            }
++            if !placed {
++                new_map[home] = *entry;
++            }
++        }
++        self.map = new_map;
++        self.len = len;
++    }
+ }
+diff --git a/regex-syntax/src/ast/parse.rs b/regex-syntax/src/ast/parse.rs
+index bdaab72..f7753c7 100644
+--- a/regex-syntax/src/ast/parse.rs
++++ b/regex-syntax/src/ast/parse.rs
+@@ -1926,22 +1926,94 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+                     );
+                 }
+                 _ => {
+-                    union.push(self.parse_set_class_range()?);
++                    self.parse_set_class_range(&mut union)?;
+                 }
+             }
+         }
+     }
+ 
+-    /// Parse a single primitive item in a character class set. The item to
+-    /// be parsed can either be one of a simple literal character, a range
+-    /// between two simple literal characters or a "primitive" character
+-    /// class like \w or \p{Greek}.
++    /// Parse a single primitive item in a character class set and push it
++    /// on to the given union. The item to be parsed can either be one of a
++    /// simple literal character, a range between two simple literal
++    /// characters or a "primitive" character class like \w or \p{Greek}.
+     ///
+     /// If an invalid escape is found, or if a character class is found where
+     /// a simple literal is expected (e.g., in a range), then an error is
+     /// returned.
+     #[inline(never)]
+-    fn parse_set_class_range(&self) -> Result<ast::ClassSetItem> {
++    fn parse_set_class_range(
++        &self,
++        union: &mut ast::ClassSetUnion,
++    ) -> Result<()> {
++        // A verbatim literal is by far the most common item in a character
++        // class, and a single class can contain thousands of them. So we
++        // handle that case without going through `Primitive`, which is a
++        // much bigger type (and thus much more expensive to move around).
++        let c = self.char();
++        if c == '\\' {
++            return self.parse_set_class_range_escaped(union);
++        }
++        let start = self.pos();
++        let mut end = Position {
++            offset: start.offset.checked_add(c.len_utf8()).unwrap(),
++            line: start.line,
++            column: start.column.checked_add(1).unwrap(),
++        };
++        if c == '\n' {
++            end.line = end.line.checked_add(1).unwrap();
++            end.column = 1;
++        }
++        self.parser().pos.set(end);
++        let lit = ast::Literal {
++            span: Span::new(start, end),
++            kind: ast::LiteralKind::Verbatim,
++            c,
++        };
++        self.bump_space();
++        if self.is_eof() {
++            return Err(self.unclosed_class_error());
++        }
++        // If the next char isn't a `-`, then we don't have a range.
++        // There are two exceptions. If the char after a `-` is a `]`, then
++        // `-` is interpreted as a literal `-`. Alternatively, if the char
++        // after a `-` is a `-`, then `--` corresponds to a "difference"
++        // operation.
++        if self.char() != '-'
++            || self.peek_space() == Some(']')
++            || self.peek_space() == Some('-')
++        {
++            union.push(ast::ClassSetItem::Literal(lit));
++            return Ok(());
++        }
++        // OK, now we're parsing a range, so bump past the `-` and parse the
++        // second half of the range.
++        if !self.bump_and_bump_space() {
++            return Err(self.unclosed_class_error());
++        }
++        let prim2 = self.parse_set_class_item()?;
++        let range = ast::ClassSetRange {
++            span: Span::new(lit.span.start, prim2.span().end),
++            start: lit,
++            end: prim2.into_class_literal(self)?,
++        };
++        if !range.is_valid() {
++            return Err(
++                self.error(range.span, ast::ErrorKind::ClassRangeInvalid)
++            );
++        }
++        union.push(ast::ClassSetItem::Range(range));
++        Ok(())
++    }
++
++    /// Parse a single item in a character class, where the item begins with
++    /// an escape sequence.
++    ///
++    /// This is the general case of `parse_set_class_range`.
++    #[inline(never)]
++    fn parse_set_class_range_escaped(
++        &self,
++        union: &mut ast::ClassSetUnion,
++    ) -> Result<()> {
+         let prim1 = self.parse_set_class_item()?;
+         self.bump_space();
+         if self.is_eof() {
+@@ -1956,7 +2028,8 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+             || self.peek_space() == Some(']')
+             || self.peek_space() == Some('-')
+         {
+-            return prim1.into_class_set_item(self);
++            union.push(prim1.into_class_set_item(self)?);
++            return Ok(());
+         }
+         // OK, now we're parsing a range, so bump past the `-` and parse the
+         // second half of the range.
+@@ -1974,7 +2047,8 @@ impl<'s, P: Borrow<Parser>> ParserI<'s, P> {
+                 self.error(range.span, ast::ErrorKind::ClassRangeInvalid)
+             );
+         }
+-        Ok(ast::ClassSetItem::Range(range))
++        union.push(ast::ClassSetItem::Range(range));
++        Ok(())
+     }
+ 
+     /// Parse a single item in a character class as a primitive, where the
+diff --git a/regex-syntax/src/ast/visitor.rs b/regex-syntax/src/ast/visitor.rs
+index 36cd713..b656c8d 100644
+--- a/regex-syntax/src/ast/visitor.rs
++++ b/regex-syntax/src/ast/visitor.rs
+@@ -328,10 +328,24 @@ impl<'a> HeapVisitor<'a> {
+             // At this point, we now try to pop our call stack until it is
+             // either empty or we hit another inductive case.
+             loop {
+-                let (post_ast, frame) = match self.stack_class.pop() {
++                // A union with more items to visit is advanced in place.
++                // Since a union can contain a huge number of items (e.g.,
++                // when a class lists thousands of characters), this avoids
++                // popping and pushing its frame for every single one of
++                // them.
++                match self.stack_class.last_mut() {
+                     None => return Ok(()),
+-                    Some((post_ast, frame)) => (post_ast, frame),
+-                };
++                    Some((_, ClassFrame::Union { head, tail }))
++                        if !tail.is_empty() =>
++                    {
++                        *head = &tail[0];
++                        *tail = &tail[1..];
++                        ast = ClassInduct::Item(*head);
++                        break;
++                    }
++                    _ => {}
++                }
++                let (post_ast, frame) = self.stack_class.pop().unwrap();
+                 // If this is a union or a binary op, then we might have
+                 // additional inductive steps to process.
+                 if let Some(x) = self.pop_class(frame) {
+diff --git a/regex-syntax/src/hir/interval.rs b/regex-syntax/src/hir/interval.rs
+index d507ee7..fb5771b 100644
+--- a/regex-syntax/src/hir/interval.rs
++++ b/regex-syntax/src/hir/interval.rs
+@@ -81,10 +81,48 @@ impl<I: Interval> IntervalSet<I> {
+ 
+     /// Add a new interval to this set.
+     pub fn push(&mut self, interval: I) {
+-        // TODO: This could be faster. e.g., Push the interval such that
+-        // it preserves canonicalization.
+-        self.ranges.push(interval);
+-        self.canonicalize();
++        // This preserves the canonical ordering of the set without having to
++        // re-canonicalize the entire set. That is, we find the point at which
++        // the new interval belongs via a binary search and then merge it with
++        // the (at most few) intervals that are contiguous with it.
++        //
++        // The common case of appending an interval that comes after every
++        // interval already in the set (and isn't contiguous with the last
++        // one) is handled without any shifting at all.
++        if let Some(last) = self.ranges.last() {
++            if !last.is_contiguous(&interval) && *last < interval {
++                self.ranges.push(interval);
++                self.folded = false;
++                return;
++            }
++        } else {
++            self.ranges.push(interval);
++            self.folded = false;
++            return;
++        }
++        // Find the first interval that could be contiguous with the new
++        // interval. Since the set is in canonical order, every interval before
++        // it ends before the new interval starts.
++        let start = self.ranges.partition_point(|r| {
++            r.upper().as_u32().saturating_add(1) < interval.lower().as_u32()
++        });
++        // Merge the new interval with every interval it is contiguous with.
++        // Note that merging can extend the new interval such that it becomes
++        // contiguous with a subsequent interval, which is why this is a loop.
++        let mut merged = interval;
++        let mut end = start;
++        while end < self.ranges.len()
++            && merged.is_contiguous(&self.ranges[end])
++        {
++            merged = merged.union(&self.ranges[end]).unwrap();
++            end += 1;
++        }
++        if start == end {
++            self.ranges.insert(start, merged);
++        } else {
++            self.ranges[start] = merged;
++            self.ranges.drain(start + 1..end);
++        }
+         // We don't know whether the new interval added here is considered
+         // case folded, so we conservatively assume that the entire set is
+         // no longer case folded if it was previously.
+@@ -134,9 +172,33 @@ impl<I: Interval> IntervalSet<I> {
+         if other.ranges.is_empty() || self.ranges == other.ranges {
+             return;
+         }
+-        // This could almost certainly be done more efficiently.
+-        self.ranges.extend(&other.ranges);
+-        self.canonicalize();
++        if self.ranges.is_empty() {
++            self.ranges.extend(&other.ranges);
++            self.folded = other.folded;
++            return;
++        }
++        // Both sets are in canonical order, so we can just merge them. This
++        // is a linear scan, where the result is built in a new vector. (An
++        // in-place merge is possible, but it isn't clear that the extra
++        // complexity is worth it.)
++        let mut union = Vec::with_capacity(
++            self.ranges.len() + other.ranges.len(),
++        );
++        let (mut a, mut b) = (0, 0);
++        while a < self.ranges.len() && b < other.ranges.len() {
++            let range = if self.ranges[a] < other.ranges[b] {
++                a += 1;
++                self.ranges[a - 1]
++            } else {
++                b += 1;
++                other.ranges[b - 1]
++            };
++            push_merged(&mut union, range);
++        }
++        for range in self.ranges[a..].iter().chain(&other.ranges[b..]) {
++            push_merged(&mut union, *range);
++        }
++        self.ranges = union;
+         self.folded = self.folded && other.folded;
+     }
+ 
+@@ -344,27 +406,27 @@ impl<I: Interval> IntervalSet<I> {
+         if self.is_canonical() {
+             return;
+         }
+-        self.ranges.sort();
+-        assert!(!self.ranges.is_empty());
+-
+-        // Is there a way to do this in-place with constant memory? I couldn't
+-        // figure out a way to do it. So just append the canonicalization to
+-        // the end of this range, and then drain it before we're done.
+-        let drain_end = self.ranges.len();
+-        for oldi in 0..drain_end {
+-            // If we've added at least one new range, then check if we can
+-            // merge this range in the previously added range.
+-            if self.ranges.len() > drain_end {
+-                let (last, rest) = self.ranges.split_last_mut().unwrap();
+-                if let Some(union) = last.union(&rest[oldi]) {
+-                    *last = union;
+-                    continue;
++        // The canonical form is unique, so an unstable sort is fine here. And
++        // since interval sets can get quite big, avoiding the extra allocation
++        // done by a stable sort is worthwhile.
++        self.ranges.sort_unstable();
++
++        // Now merge all contiguous ranges in place. Note that this is done by
++        // compacting the ranges toward the front of the vector, which keeps
++        // this to a single pass with no additional memory.
++        let len = self.ranges.len();
++        let mut w = 0;
++        for r in 1..len {
++            let range = self.ranges[r];
++            match self.ranges[w].union(&range) {
++                Some(union) => self.ranges[w] = union,
++                None => {
++                    w += 1;
++                    self.ranges[w] = range;
+                 }
+             }
+-            let range = self.ranges[oldi];
+-            self.ranges.push(range);
+         }
+-        self.ranges.drain(..drain_end);
++        self.ranges.truncate(w + 1);
+     }
+ 
+     /// Returns true if and only if this class is in a canonical ordering.
+@@ -381,6 +443,17 @@ impl<I: Interval> IntervalSet<I> {
+     }
+ }
+ 
++/// Push the given interval on to the given canonical sequence of intervals,
++/// merging it with the last interval in the sequence if they are contiguous.
++fn push_merged<I: Interval>(ranges: &mut Vec<I>, range: I) {
++    match ranges.last_mut() {
++        Some(last) if last.is_contiguous(&range) => {
++            *last = last.union(&range).unwrap();
++        }
++        _ => ranges.push(range),
++    }
++}
++
+ /// An iterator over intervals.
+ #[derive(Debug)]
+ pub struct IntervalSetIter<'a, I>(slice::Iter<'a, I>);
+diff --git a/regex-syntax/src/hir/translate.rs b/regex-syntax/src/hir/translate.rs
+index 91a5e17..cf4d84d 100644
+--- a/regex-syntax/src/hir/translate.rs
++++ b/regex-syntax/src/hir/translate.rs
+@@ -193,18 +193,25 @@ enum HirFrame {
+     /// If it's a literal, then we add to it. Otherwise, we push a new literal.
+     /// When it comes time to pop it, we convert it to an Hir via Hir::literal.
+     Literal(Vec<u8>),
+-    /// A Unicode character class. This frame is mutated as we descend into
+-    /// the Ast of a character class (which is itself its own mini recursive
+-    /// structure).
+-    ClassUnicode(hir::ClassUnicode),
+-    /// A byte-oriented character class. This frame is mutated as we descend
+-    /// into the Ast of a character class (which is itself its own mini
+-    /// recursive structure).
++    /// The ranges of a Unicode character class that is being built. This
++    /// frame is mutated as we descend into the Ast of a character class
++    /// (which is itself its own mini recursive structure).
++    ///
++    /// The ranges are accumulated here in whatever order they appear in the
++    /// Ast, and are only sorted and merged into a canonical class when the
++    /// class itself is needed. Doing it this way avoids quadratic behavior
++    /// for classes containing many items, which happens in practice (e.g.,
++    /// when a lexer generator emits a class containing thousands of
++    /// characters).
++    ClassUnicode(Vec<hir::ClassUnicodeRange>),
++    /// The ranges of a byte-oriented character class that is being built.
++    /// This frame is mutated as we descend into the Ast of a character class
++    /// (which is itself its own mini recursive structure).
+     ///
+     /// Byte character classes are created when Unicode mode (`u`) is disabled.
+     /// If `utf8` is enabled (the default), then a byte character is only
+     /// permitted to match ASCII text.
+-    ClassBytes(hir::ClassBytes),
++    ClassBytes(Vec<hir::ClassBytesRange>),
+     /// This is pushed whenever a repetition is observed. After visiting every
+     /// sub-expression in the repetition, the translator's stack is expected to
+     /// have this sentinel at the top.
+@@ -262,7 +269,7 @@ impl HirFrame {
+     /// return it.
+     fn unwrap_class_unicode(self) -> hir::ClassUnicode {
+         match self {
+-            HirFrame::ClassUnicode(cls) => cls,
++            HirFrame::ClassUnicode(ranges) => hir::ClassUnicode::new(ranges),
+             _ => panic!(
+                 "tried to unwrap Unicode class \
+                  from HirFrame, got: {:?}",
+@@ -275,7 +282,7 @@ impl HirFrame {
+     /// return it.
+     fn unwrap_class_bytes(self) -> hir::ClassBytes {
+         match self {
+-            HirFrame::ClassBytes(cls) => cls,
++            HirFrame::ClassBytes(ranges) => hir::ClassBytes::new(ranges),
+             _ => panic!(
+                 "tried to unwrap byte class \
+                  from HirFrame, got: {:?}",
+@@ -335,11 +342,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             Ast::ClassBracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.push(HirFrame::ClassUnicode(vec![]));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.push(HirFrame::ClassBytes(vec![]));
+                 }
+             }
+             Ast::Repetition(_) => self.push(HirFrame::Repetition),
+@@ -477,11 +482,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         match *ast {
+             ast::ClassSetItem::Bracketed(_) => {
+                 if self.flags().unicode() {
+-                    let cls = hir::ClassUnicode::empty();
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.push(HirFrame::ClassUnicode(vec![]));
+                 } else {
+-                    let cls = hir::ClassBytes::empty();
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.push(HirFrame::ClassBytes(vec![]));
+                 }
+             }
+             // We needn't handle the Union case here since the visitor will
+@@ -499,84 +502,68 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+             ast::ClassSetItem::Empty(_) => {}
+             ast::ClassSetItem::Literal(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.push(hir::ClassUnicodeRange::new(x.c, x.c));
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.push_class_unicode_range(hir::ClassUnicodeRange::new(
++                        x.c, x.c,
++                    ));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+                     let byte = self.class_literal_byte(x)?;
+-                    cls.push(hir::ClassBytesRange::new(byte, byte));
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.push_class_bytes_range(hir::ClassBytesRange::new(
++                        byte, byte,
++                    ));
+                 }
+             }
+             ast::ClassSetItem::Range(ref x) => {
+                 if self.flags().unicode() {
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.push(hir::ClassUnicodeRange::new(x.start.c, x.end.c));
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.push_class_unicode_range(hir::ClassUnicodeRange::new(
++                        x.start.c, x.end.c,
++                    ));
+                 } else {
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+                     let start = self.class_literal_byte(&x.start)?;
+                     let end = self.class_literal_byte(&x.end)?;
+-                    cls.push(hir::ClassBytesRange::new(start, end));
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.push_class_bytes_range(hir::ClassBytesRange::new(
++                        start, end,
++                    ));
+                 }
+             }
+             ast::ClassSetItem::Ascii(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_ascii_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.union_class_unicode(&xcls);
+                 } else {
+                     let xcls = self.hir_ascii_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.union_class_bytes(&xcls);
+                 }
+             }
+             ast::ClassSetItem::Unicode(ref x) => {
+                 let xcls = self.hir_unicode_class(x)?;
+-                let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                cls.union(&xcls);
+-                self.push(HirFrame::ClassUnicode(cls));
++                self.union_class_unicode(&xcls);
+             }
+             ast::ClassSetItem::Perl(ref x) => {
+                 if self.flags().unicode() {
+                     let xcls = self.hir_perl_unicode_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassUnicode(cls));
++                    self.union_class_unicode(&xcls);
+                 } else {
+                     let xcls = self.hir_perl_byte_class(x)?;
+-                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+-                    cls.union(&xcls);
+-                    self.push(HirFrame::ClassBytes(cls));
++                    self.union_class_bytes(&xcls);
+                 }
+             }
+             ast::ClassSetItem::Bracketed(ref ast) => {
+                 if self.flags().unicode() {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_unicode();
++                    let mut cls = self.pop().unwrap().unwrap_class_unicode();
+                     self.unicode_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+-                        &mut cls1,
++                        &mut cls,
+                     )?;
+-
+-                    let mut cls2 = self.pop().unwrap().unwrap_class_unicode();
+-                    cls2.union(&cls1);
+-                    self.push(HirFrame::ClassUnicode(cls2));
++                    self.union_class_unicode(&cls);
+                 } else {
+-                    let mut cls1 = self.pop().unwrap().unwrap_class_bytes();
++                    let mut cls = self.pop().unwrap().unwrap_class_bytes();
+                     self.bytes_fold_and_negate(
+                         &ast.span,
+                         ast.negated,
+-                        &mut cls1,
++                        &mut cls,
+                     )?;
+-
+-                    let mut cls2 = self.pop().unwrap().unwrap_class_bytes();
+-                    cls2.union(&cls1);
+-                    self.push(HirFrame::ClassBytes(cls2));
++                    self.union_class_bytes(&cls);
+                 }
+             }
+             // This is handled automatically by the visitor.
+@@ -590,11 +577,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
+-            self.push(HirFrame::ClassUnicode(cls));
++            self.push(HirFrame::ClassUnicode(vec![]));
+         } else {
+-            let cls = hir::ClassBytes::empty();
+-            self.push(HirFrame::ClassBytes(cls));
++            self.push(HirFrame::ClassBytes(vec![]));
+         }
+         Ok(())
+     }
+@@ -604,11 +589,9 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         _op: &ast::ClassSetBinaryOp,
+     ) -> Result<()> {
+         if self.flags().unicode() {
+-            let cls = hir::ClassUnicode::empty();
+-            self.push(HirFrame::ClassUnicode(cls));
++            self.push(HirFrame::ClassUnicode(vec![]));
+         } else {
+-            let cls = hir::ClassBytes::empty();
+-            self.push(HirFrame::ClassBytes(cls));
++            self.push(HirFrame::ClassBytes(vec![]));
+         }
+         Ok(())
+     }
+@@ -622,7 +605,6 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+         if self.flags().unicode() {
+             let mut rhs = self.pop().unwrap().unwrap_class_unicode();
+             let mut lhs = self.pop().unwrap().unwrap_class_unicode();
+-            let mut cls = self.pop().unwrap().unwrap_class_unicode();
+             if self.flags().case_insensitive() {
+                 rhs.try_case_fold_simple().map_err(|_| {
+                     self.error(
+@@ -642,12 +624,13 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                 Difference => lhs.difference(&rhs),
+                 SymmetricDifference => lhs.symmetric_difference(&rhs),
+             }
+-            cls.union(&lhs);
+-            self.push(HirFrame::ClassUnicode(cls));
++            // Note that the class frame for the left hand side of this
++            // operation is still on the stack, and it is what the result
++            // gets unioned into.
++            self.union_class_unicode(&lhs);
+         } else {
+             let mut rhs = self.pop().unwrap().unwrap_class_bytes();
+             let mut lhs = self.pop().unwrap().unwrap_class_bytes();
+-            let mut cls = self.pop().unwrap().unwrap_class_bytes();
+             if self.flags().case_insensitive() {
+                 rhs.case_fold_simple();
+                 lhs.case_fold_simple();
+@@ -657,8 +640,7 @@ impl<'t, 'p> Visitor for TranslatorI<'t, 'p> {
+                 Difference => lhs.difference(&rhs),
+                 SymmetricDifference => lhs.symmetric_difference(&rhs),
+             }
+-            cls.union(&lhs);
+-            self.push(HirFrame::ClassBytes(cls));
++            self.union_class_bytes(&lhs);
+         }
+         Ok(())
+     }
+@@ -727,6 +709,69 @@ impl<'t, 'p> TranslatorI<'t, 'p> {
+         self.trans().stack.borrow_mut().pop()
+     }
+ 
++    /// Push the given range on to the Unicode class at the top of the stack.
++    ///
++    /// The class is left in a non-canonical state. It is only canonicalized
++    /// when the class itself is needed, which happens at most once per class
++    /// frame. This avoids quadratic behavior for classes with many items.
++    fn push_class_unicode_range(&self, range: hir::ClassUnicodeRange) {
++        let mut stack = self.trans().stack.borrow_mut();
++        match stack.last_mut() {
++            Some(HirFrame::ClassUnicode(ranges)) => ranges.push(range),
++            _ => panic!(
++                "tried to push a Unicode class range, \
++                 but the top of the stack isn't a Unicode class",
++            ),
++        }
++    }
++
++    /// Push the given range on to the byte class at the top of the stack.
++    ///
++    /// See `push_class_unicode_range` for more details.
++    fn push_class_bytes_range(&self, range: hir::ClassBytesRange) {
++        let mut stack = self.trans().stack.borrow_mut();
++        match stack.last_mut() {
++            Some(HirFrame::ClassBytes(ranges)) => ranges.push(range),
++            _ => panic!(
++                "tried to push a byte class range, \
++                 but the top of the stack isn't a byte class",
++            ),
++        }
++    }
++
++    /// Union the given class into the Unicode class at the top of the stack.
++    ///
++    /// As with `push_class_unicode_range`, canonicalization of the class on
++    /// the stack is deferred until the class itself is needed.
++    fn union_class_unicode(&self, cls: &hir::ClassUnicode) {
++        let mut stack = self.trans().stack.borrow_mut();
++        match stack.last_mut() {
++            Some(HirFrame::ClassUnicode(ranges)) => {
++                ranges.extend_from_slice(cls.ranges())
++            }
++            _ => panic!(
++                "tried to union a Unicode class, \
++                 but the top of the stack isn't a Unicode class",
++            ),
++        }
++    }
++
++    /// Union the given class into the byte class at the top of the stack.
++    ///
++    /// See `union_class_unicode` for more details.
++    fn union_class_bytes(&self, cls: &hir::ClassBytes) {
++        let mut stack = self.trans().stack.borrow_mut();
++        match stack.last_mut() {
++            Some(HirFrame::ClassBytes(ranges)) => {
++                ranges.extend_from_slice(cls.ranges())
++            }
++            _ => panic!(
++                "tried to union a byte class, \
++                 but the top of the stack isn't a byte class",
++            ),
++        }
++    }
++
+     /// Pop an HIR expression from the top of the stack for a concatenation.
+     ///
+     /// This returns None if the stack is empty or when a concat frame is seen.
+diff --git a/regex-syntax/src/utf8.rs b/regex-syntax/src/utf8.rs
+index 537035e..a8d47b3 100644
+--- a/regex-syntax/src/utf8.rs
++++ b/regex-syntax/src/utf8.rs
+@@ -339,6 +339,24 @@ impl Iterator for Utf8Sequences {
+     fn next(&mut self) -> Option<Self::Item> {
+         'TOP: while let Some(mut r) = self.range_stack.pop() {
+             'INNER: loop {
++                // A range consisting of a single scalar value is by far the
++                // most common case when a class contains many individual
++                // characters, so we encode it directly. (The general case
++                // below has to do a fair bit of work to figure out how to
++                // split up a range.)
++                if r.start == r.end {
++                    let mut buf = [0; MAX_UTF8_BYTES];
++                    let c = char::from_u32(r.start).unwrap();
++                    let n = c.encode_utf8(&mut buf).len();
++                    return Some(if n == 1 {
++                        Utf8Sequence::One(Utf8Range::new(buf[0], buf[0]))
++                    } else {
++                        Utf8Sequence::from_encoded_range(
++                            &buf[0..n],
++                            &buf[0..n],
++                        )
++                    });
++                }
+                 if let Some((r1, r2)) = r.split() {
+                     self.push(r2.start, r2.end);
+                     r.start = r1.start;

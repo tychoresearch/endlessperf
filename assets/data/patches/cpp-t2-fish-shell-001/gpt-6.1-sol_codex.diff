@@ -1,0 +1,287 @@
+diff --git a/src/builtins/complete.cpp b/src/builtins/complete.cpp
+index 026fab3..38df00e 100644
+--- a/src/builtins/complete.cpp
++++ b/src/builtins/complete.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <unistd.h>
+ 
++#include <cstdlib>
+ #include <functional>
+ #include <string>
+ #include <utility>
+@@ -394,6 +395,18 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+             completion_list_t comp = complete(
+                 do_complete_param, completion_request_options_t::normal(), parser.context());
+ 
++            // Amortize conversion and writes across results. Stateful encodings must retain
++            // the original conversion boundaries between the completion and its description.
++            const bool buffer_output = std::mblen(nullptr, 0) == 0;
++            wcstring output;
++            auto append_output = [&](const wchar_t *str, size_t len) {
++                if (buffer_output) {
++                    output.append(str, len);
++                } else {
++                    streams.out.append(str, len);
++                }
++            };
++
+             for (const auto &next : comp) {
+                 // Make a fake commandline, and then apply the completion to it.
+                 const wcstring faux_cmdline = token;
+@@ -416,15 +429,21 @@ maybe_t<int> builtin_complete(parser_t &parser, io_streams_t &streams, const wch
+                     // we need to unescape the command line. See #1127.
+                     unescape_string_in_place(&faux_cmdline_with_completion, UNESCAPE_DEFAULT);
+                 }
+-                streams.out.append(faux_cmdline_with_completion);
++                append_output(faux_cmdline_with_completion.data(),
++                              faux_cmdline_with_completion.size());
+ 
+                 // Append any description.
+                 if (!next.description.empty()) {
+-                    streams.out.push_back(L'\t');
+-                    streams.out.append(next.description);
++                    append_output(L"\t", 1);
++                    append_output(next.description.data(), next.description.size());
++                }
++                append_output(L"\n", 1);
++                if (output.size() >= 4096) {
++                    streams.out.append(output);
++                    output.clear();
+                 }
+-                streams.out.push_back(L'\n');
+             }
++            if (!output.empty()) streams.out.append(output);
+ 
+             parser.libdata().builtin_complete_current_commandline = false;
+         }
+diff --git a/src/wcstringutil.h b/src/wcstringutil.h
+index 4a768c0..0ec5964 100644
+--- a/src/wcstringutil.h
++++ b/src/wcstringutil.h
+@@ -248,6 +248,19 @@ bool wcs2string_callback(const wchar_t *input, size_t len, const Func &func) {
+ 
+     for (size_t i = 0; i < len; i++) {
+         wchar_t wc = input[i];
++        // ASCII needs no locale conversion while in the initial shift state. Pass runs to the
++        // callback together instead of calling wcrtomb and the callback for every character.
++        if (static_cast<uint32_t>(wc) <= 0x7F && std::mbsinit(&state)) {
++            char ascii[128];
++            size_t count = 0;
++            do {
++                ascii[count++] = static_cast<char>(input[i++]);
++            } while (i < len && count < sizeof ascii &&
++                     static_cast<uint32_t>(input[i]) <= 0x7F);
++            if (!func(ascii, count)) return false;
++            --i;
++            continue;
++        }
+         // TODO: this doesn't seem sound.
+         if (wc == INTERNAL_SEPARATOR) {
+             // do nothing
+diff --git a/src/wildcard.cpp b/src/wildcard.cpp
+index 2c957b6..730ba6d 100644
+--- a/src/wildcard.cpp
++++ b/src/wildcard.cpp
+@@ -6,12 +6,15 @@
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
+ #include <stdint.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cwchar>
+ #include <functional>
+ #include <string>
+@@ -433,9 +436,11 @@ static const wchar_t *file_get_desc(int lstat_res, const struct stat &lbuf, int
+ /// Test if the given file is an executable (if executables_only) or directory (if
+ /// directories_only). If it matches, call wildcard_complete() with some description that we make
+ /// up. Note that the filename came from a readdir() call, so we know it exists.
+-static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wcstring &filename,
++static bool wildcard_test_flags_then_complete(int dir_fd, const wcstring &filepath,
++                                              const wcstring &filename,
+                                               const wchar_t *wc, expand_flags_t expand_flags,
+-                                              completion_receiver_t *out) {
++                                              completion_receiver_t *out,
++                                              maybe_t<bool> known_is_dir) {
+     // Check if it will match before stat().
+     if (wildcard_complete(filename, wc, {}, nullptr, expand_flags, 0) != wildcard_result_t::match) {
+         return false;
+@@ -444,10 +449,27 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     struct stat lstat_buf = {}, stat_buf = {};
+     int stat_res = -1;
+     int stat_errno = 0;
+-    int lstat_res = lwstat(filepath, &lstat_buf);
++    // A directory entry's type is sufficient unless we need metadata for permissions or a
++    // description. Symlinks and filesystems without d_type still take the stat path.
++    const bool needs_stat = !known_is_dir || (expand_flags & expand_flag::gen_descriptions) ||
++                            (expand_flags & expand_flag::executables_only);
++    std::string narrow_name;
++    int lstat_res = -1;
++    if (needs_stat) {
++        if (dir_fd >= 0) {
++            // Resolve relative to the directory we already opened, avoiding conversion and
++            // traversal of the full path for every entry.
++            narrow_name = wcs2string(filename);
++            lstat_res = fstatat(dir_fd, narrow_name.c_str(), &lstat_buf, AT_SYMLINK_NOFOLLOW);
++        } else {
++            // cd's logical . and .. may refer outside the opened directory.
++            lstat_res = lwstat(filepath, &lstat_buf);
++        }
++    }
+     if (lstat_res >= 0) {
+         if (S_ISLNK(lstat_buf.st_mode)) {
+-            stat_res = wstat(filepath, &stat_buf);
++            stat_res = dir_fd >= 0 ? fstatat(dir_fd, narrow_name.c_str(), &stat_buf, 0)
++                                  : wstat(filepath, &stat_buf);
+ 
+             if (stat_res < 0) {
+                 // In order to differentiate between e.g. broken symlinks and symlink loops, we also
+@@ -461,7 +483,7 @@ static bool wildcard_test_flags_then_complete(const wcstring &filepath, const wc
+     }
+ 
+     const long long file_size = stat_res == 0 ? stat_buf.st_size : 0;
+-    const bool is_directory = stat_res == 0 && S_ISDIR(stat_buf.st_mode);
++    const bool is_directory = needs_stat ? stat_res == 0 && S_ISDIR(stat_buf.st_mode) : *known_is_dir;
+     const bool is_executable = stat_res == 0 && S_ISREG(stat_buf.st_mode);
+ 
+     const bool need_directory = expand_flags & expand_flag::directories_only;
+@@ -618,20 +640,43 @@ class wildcard_expander_t {
+         return unique_hierarchy;
+     }
+ 
+-    void try_add_completion_result(const wcstring &filepath, const wcstring &filename,
+-                                   const wcstring &wildcard, const wcstring &prefix) {
++    void try_add_completion_result(int dir_fd, const wcstring &base_dir, const wcstring &filename,
++                                   const wcstring &wildcard, const wcstring &prefix,
++                                   maybe_t<bool> known_is_dir) {
+         // This function is only for the completions case.
+         assert(this->flags & expand_flag::for_completions);
+ 
+-        wcstring abs_path = this->working_directory;
+-        append_path_component(abs_path, filepath);
++        if ((flags & expand_flag::directories_only) && known_is_dir && !*known_is_dir) {
++            return;
++        }
+ 
+-        // We must normalize the path to allow 'cd ..' to operate on logical paths.
+-        if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        // Most completions only need the entry's name and type. Metadata can also use dir_fd,
++        // except for cd's logical dot components. Autosuggestion needs a path for its hierarchy.
++        const bool logical_dot = (flags & expand_flag::special_for_cd) &&
++                                 (filename == L"." || filename == L"..");
++        // A name relative to dir_fd can succeed even when the original full path exceeds
++        // PATH_MAX. Preserve the full-path lookup's failure in that case. Usually a bound on
++        // the encoded length lets us skip constructing or converting the path altogether.
++        const bool maybe_too_long =
++            working_directory.size() + base_dir.size() + filename.size() + 2 >= PATH_MAX / MB_CUR_MAX;
++        wcstring abs_path;
++        if (logical_dot || maybe_too_long || (flags & expand_flag::special_for_cd_autosuggestion)) {
++            abs_path = this->working_directory;
++            append_path_component(abs_path, base_dir);
++            append_path_component(abs_path, filename);
++
++            // We must normalize the path to allow 'cd ..' to operate on logical paths.
++            if (flags & expand_flag::special_for_cd) abs_path = normalize_path(abs_path);
++        }
++        if (maybe_too_long && wcs2string(abs_path).size() >= PATH_MAX) {
++            dir_fd = -1;
++            known_is_dir = none();
++        }
+ 
+         size_t before = this->resolved_completions->size();
+-        if (wildcard_test_flags_then_complete(abs_path, filename, wildcard.c_str(), this->flags,
+-                                              this->resolved_completions)) {
++        if (wildcard_test_flags_then_complete(logical_dot ? -1 : dir_fd, abs_path, filename,
++                                              wildcard.c_str(), this->flags,
++                                              this->resolved_completions, known_is_dir)) {
+             // Hack. We added this completion result based on the last component of the wildcard.
+             // Prepend our prefix to each wildcard that replaces its token.
+             // Note that prepend_token_prefix is a no-op unless COMPLETE_REPLACES_TOKEN is set
+@@ -718,12 +763,7 @@ void wildcard_expander_t::expand_trailing_slash(const wcstring &base_dir, const
+         // Trailing slashes and accepting incomplete, e.g. `echo /xyz/<tab>`. Everything is added.
+         DIR *dir = open_dir(base_dir);
+         if (dir) {
+-            wcstring next;
+-            while (wreaddir(dir, next) && !interrupted_or_overflowed()) {
+-                if (!next.empty() && next.at(0) != L'.') {
+-                    this->try_add_completion_result(base_dir + next, next, L"", prefix);
+-                }
+-            }
++            this->expand_last_segment(base_dir, dir, L"", prefix);
+             closedir(dir);
+         }
+     }
+@@ -836,9 +876,21 @@ void wildcard_expander_t::expand_literal_intermediate_segment_with_fuzz(const wc
+ void wildcard_expander_t::expand_last_segment(const wcstring &base_dir, DIR *base_dir_fp,
+                                               const wcstring &wc, const wcstring &prefix) {
+     wcstring name_str;
+-    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str)) {
++    maybe_t<bool> is_dir;
++    const int dir_fd = dirfd(base_dir_fp);
++    struct stat buf;
++    // Reading a directory does not imply permission to search it. In that case keep stat'ing
++    // entries so inaccessible directories are not offered as cd completions.
++    const bool can_search = (flags & expand_flag::for_completions) &&
++                            fstatat(dir_fd, ".", &buf, 0) == 0;
++    while (!interrupted_or_overflowed() && wreaddir(base_dir_fp, name_str, is_dir)) {
+         if (flags & expand_flag::for_completions) {
+-            this->try_add_completion_result(base_dir + name_str, name_str, wc, prefix);
++            // cd normalizes . and .. logically, which can refer outside the opened directory.
++            if (!can_search || ((flags & expand_flag::special_for_cd) &&
++                                (name_str == L"." || name_str == L".."))) {
++                is_dir = none();
++            }
++            this->try_add_completion_result(dir_fd, base_dir, name_str, wc, prefix, is_dir);
+         } else {
+             // Normal wildcard expansion, not for completions.
+             if (wildcard_match(name_str, wc, true /* skip files with leading dots */)) {
+diff --git a/src/wutil.cpp b/src/wutil.cpp
+index 406dc00..48bc15b 100644
+--- a/src/wutil.cpp
++++ b/src/wutil.cpp
+@@ -94,6 +94,12 @@ bool wreaddir_resolving(DIR *dir, const wcstring &dir_path, wcstring &out_name,
+ }
+ 
+ bool wreaddir(DIR *dir, wcstring &out_name) {
++    maybe_t<bool> is_dir;
++    return wreaddir(dir, out_name, is_dir);
++}
++
++bool wreaddir(DIR *dir, wcstring &out_name, maybe_t<bool> &out_is_dir) {
++    out_is_dir = none();
+     struct dirent *result = readdir(dir);
+     if (!result) {
+         out_name.clear();
+@@ -101,6 +107,11 @@ bool wreaddir(DIR *dir, wcstring &out_name) {
+     }
+ 
+     out_name = str2wcstring(result->d_name);
++#ifdef HAVE_STRUCT_DIRENT_D_TYPE
++    if (result->d_type != DT_UNKNOWN && result->d_type != DT_LNK) {
++        out_is_dir = (result->d_type == DT_DIR);
++    }
++#endif
+     return true;
+ }
+ 
+diff --git a/src/wutil.h b/src/wutil.h
+index 84a77e6..42acf13 100644
+--- a/src/wutil.h
++++ b/src/wutil.h
+@@ -64,6 +64,9 @@ wcstring path_normalize_for_cd(const wcstring &wd, const wcstring &path);
+ 
+ /// Wide character version of readdir().
+ bool wreaddir(DIR *dir, wcstring &out_name);
++/// Also report whether the entry is a directory, if its type is known without a stat call.
++/// Symlinks and entries with unknown types leave out_is_dir empty.
++bool wreaddir(DIR *dir, wcstring &out_name, maybe_t<bool> &out_is_dir);
+ bool wreaddir_resolving(DIR *dir, const std::wstring &dir_path, wcstring &out_name,
+                         bool *out_is_dir);
+ 

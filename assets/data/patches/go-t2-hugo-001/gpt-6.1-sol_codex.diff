@@ -1,0 +1,184 @@
+diff --git a/hugolib/content_map_page.go b/hugolib/content_map_page.go
+index 0ce43ea..803d21c 100644
+--- a/hugolib/content_map_page.go
++++ b/hugolib/content_map_page.go
+@@ -97,6 +97,7 @@ type pageMap struct {
+ 
+ 	cachePages1            *dynacache.Partition[string, page.Pages]
+ 	cachePages2            *dynacache.Partition[string, page.Pages]
++	cacheTaxonomyTerms     *dynacache.Partition[string, map[string]page.Pages]
+ 	cacheResources         *dynacache.Partition[string, resource.Resources]
+ 	cacheContentRendered   *dynacache.Partition[string, *resources.StaleValue[contentSummary]]
+ 	cacheContentPlain      *dynacache.Partition[string, *resources.StaleValue[contentPlainPlainWords]]
+@@ -451,20 +452,35 @@ func (m *pageMap) getTermsForPageInTaxonomy(path, taxonomy string) page.Pages {
+ 	v, err := m.cachePages1.GetOrCreate(prefix+path, func(string) (page.Pages, error) {
+ 		var pas page.Pages
+ 
+-		err := m.treeTaxonomyEntries.WalkPrefix(
+-			doctree.LockTypeNone,
+-			paths.AddTrailingSlash(prefix),
+-			func(s string, n *weightedContentNode) (bool, error) {
+-				if strings.HasSuffix(s, path) {
+-					pas = append(pas, n.term)
+-				}
+-				return false, nil
+-			},
+-		)
++		terms, err := m.cacheTaxonomyTerms.GetOrCreate(prefix, func(string) (map[string]page.Pages, error) {
++			terms := make(map[string]page.Pages)
++			err := m.treeTaxonomyEntries.WalkPrefix(
++				doctree.LockTypeNone,
++				paths.AddTrailingSlash(prefix),
++				func(s string, n *weightedContentNode) (bool, error) {
++					// Index all path suffixes to preserve the suffix matching used by
++					// GetTerms, including pages with paths nested below other pages.
++					// Walking the entries in key order also preserves the order of ties.
++					terms[""] = append(terms[""], n.term)
++					for i := 0; i < len(s); i++ {
++						if s[i] == '/' {
++							key := s[i:]
++							terms[key] = append(terms[key], n.term)
++						}
++					}
++					return false, nil
++				},
++			)
++			return terms, err
++		})
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
++		// Keep the index immutable: cache entries may be evicted and recreated
++		// concurrently with other lookups.
++		pas = append(pas, terms[path]...)
++
+ 		page.SortByDefault(pas)
+ 
+ 		return pas, nil
+@@ -898,6 +914,7 @@ func newPageMap(i int, s *Site, mcache *dynacache.Cache, pageTrees *pageTrees) *
+ 		pageTrees:              pageTrees.Shape(0, i),
+ 		cachePages1:            dynacache.GetOrCreatePartition[string, page.Pages](mcache, fmt.Sprintf("/pag1/%d", i), dynacache.OptionsPartition{Weight: 10, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cachePages2:            dynacache.GetOrCreatePartition[string, page.Pages](mcache, fmt.Sprintf("/pag2/%d", i), dynacache.OptionsPartition{Weight: 10, ClearWhen: dynacache.ClearOnRebuild}),
++		cacheTaxonomyTerms:     dynacache.GetOrCreatePartition[string, map[string]page.Pages](mcache, fmt.Sprintf("/term/%d", i), dynacache.OptionsPartition{Weight: 10, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cacheResources:         dynacache.GetOrCreatePartition[string, resource.Resources](mcache, fmt.Sprintf("/ress/%d", i), dynacache.OptionsPartition{Weight: 60, ClearWhen: dynacache.ClearOnRebuild}),
+ 		cacheContentRendered:   dynacache.GetOrCreatePartition[string, *resources.StaleValue[contentSummary]](mcache, fmt.Sprintf("/cont/ren/%d", i), dynacache.OptionsPartition{Weight: 70, ClearWhen: dynacache.ClearOnChange}),
+ 		cacheContentPlain:      dynacache.GetOrCreatePartition[string, *resources.StaleValue[contentPlainPlainWords]](mcache, fmt.Sprintf("/cont/pla/%d", i), dynacache.OptionsPartition{Weight: 70, ClearWhen: dynacache.ClearOnChange}),
+diff --git a/hugolib/doctree/support.go b/hugolib/doctree/support.go
+index adcc3b0..72bafe5 100644
+--- a/hugolib/doctree/support.go
++++ b/hugolib/doctree/support.go
+@@ -15,6 +15,7 @@ package doctree
+ 
+ import (
+ 	"fmt"
++	"sort"
+ 	"strings"
+ 	"sync"
+ 
+@@ -35,8 +36,10 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 	if ctx.eventHandlers == nil {
+ 		ctx.eventHandlers = make(eventHandlers[T])
+ 	}
+-	if ctx.eventHandlers[event] == nil {
+-		ctx.eventHandlers[event] = make([]func(*Event[T]), 0)
++	handlers := ctx.eventHandlers[event]
++	if handlers == nil {
++		handlers = &eventHandlerTree[T]{paths: radix.New()}
++		ctx.eventHandlers[event] = handlers
+ 	}
+ 
+ 	// We want to match all above the path, so we need to exclude any similar named siblings.
+@@ -44,14 +47,17 @@ func (ctx *WalkContext[T]) AddEventListener(event, path string, handler func(*Ev
+ 		path += "/"
+ 	}
+ 
+-	ctx.eventHandlers[event] = append(
+-		ctx.eventHandlers[event], func(e *Event[T]) {
+-			// Propagate events up the tree only.
+-			if strings.HasPrefix(e.Path, path) {
+-				handler(e)
+-			}
+-		},
+-	)
++	var indices []int
++	if v, found := handlers.paths.Get(path); found {
++		indices = v.([]int)
++	}
++	indices = append(indices, len(handlers.handlers))
++	handlers.paths.Insert(path, indices)
++	handlers.handlers = append(handlers.handlers, func(e *Event[T]) {
++		if strings.HasPrefix(e.Path, path) {
++			handler(e)
++		}
++	})
+ }
+ 
+ // AddPostHook adds a post hook to the tree.
+@@ -199,7 +205,12 @@ type WalkContext[T any] struct {
+ 	HooksPost []func() error
+ }
+ 
+-type eventHandlers[T any] map[string][]func(*Event[T])
++type eventHandlers[T any] map[string]*eventHandlerTree[T]
++
++type eventHandlerTree[T any] struct {
++	paths    *radix.Tree
++	handlers []func(*Event[T])
++}
+ 
+ func cleanKey(key string) string {
+ 	if key == "/" {
+@@ -213,18 +224,47 @@ func cleanKey(key string) string {
+ }
+ 
+ func (ctx *WalkContext[T]) HandleEvents() error {
++	var indices []int
+ 	for len(ctx.events) > 0 {
+ 		event := ctx.events[0]
+ 		ctx.events = ctx.events[1:]
+ 
+-		// Loop the event handlers in reverse order so
+-		// that events created by the handlers themselves will
+-		// be picked up further up the tree.
+-		for i := len(ctx.eventHandlers[event.Name]) - 1; i >= 0; i-- {
+-			ctx.eventHandlers[event.Name][i](event)
++		handlers := ctx.eventHandlers[event.Name]
++		if handlers == nil {
++			continue
++		}
++		if event.stopPropagation {
++			handlers.handlers[len(handlers.handlers)-1](event)
++			continue
++		}
++
++		// Only ancestors of the event path can receive it. Looking them up in
++		// the tree avoids testing every listener for every event.
++		indices = indices[:0]
++		handlers.paths.WalkPath(event.Path, func(_ string, v any) bool {
++			indices = append(indices, v.([]int)...)
++			return false
++		})
++		// Preserve reverse registration order, even when listeners for a path
++		// were registered after listeners for its descendants.
++		sort.Ints(indices)
++		path, name := event.Path, event.Name
++		for i := len(indices) - 1; i >= 0; i-- {
++			handlers.handlers[indices[i]](event)
+ 			if event.stopPropagation {
+ 				break
+ 			}
++			if event.Path != path || event.Name != name {
++				// A handler may redirect an event. Recheck the remaining listeners
++				// in registration order against its updated name and path.
++				for j := indices[i] - 1; j >= 0; j-- {
++					ctx.eventHandlers[event.Name].handlers[j](event)
++					if event.stopPropagation {
++						break
++					}
++				}
++				break
++			}
+ 		}
+ 	}
+ 	return nil

@@ -1,0 +1,243 @@
+diff --git a/src/read.rs b/src/read.rs
+index e03e13f..61d8da1 100644
+--- a/src/read.rs
++++ b/src/read.rs
+@@ -425,9 +425,116 @@ impl<'a> SliceRead<'a> {
+         }
+     }
+ 
++    // Leave the index at the next quote, backslash, or control character.
++    // The caller handles that byte so that error positions and escape decoding
++    // stay the same for parsed and ignored strings. Also report whether the
++    // contents are ASCII, avoiding a separate UTF-8 check in that common case.
++    #[inline]
++    fn skip_string_contents(&mut self) -> bool {
++        let mut index = self.index;
++        let mut ascii = true;
++        #[cfg(any(
++            target_arch = "x86_64",
++            all(target_arch = "x86", target_feature = "sse2")
++        ))]
++        {
++            #[cfg(target_arch = "x86")]
++            use core::arch::x86::*;
++            #[cfg(target_arch = "x86_64")]
++            use core::arch::x86_64::*;
++
++            // SAFETY: SSE2 is available on these targets. Every unaligned load
++            // is bounded by the input slice, including at the end of a string.
++            unsafe {
++                let quote = _mm_set1_epi8(b'"' as i8);
++                let slash = _mm_set1_epi8(b'\\' as i8);
++                let control = _mm_set1_epi8(0x1f);
++                let mut non_ascii = _mm_setzero_si128();
++                while self.slice.len() - index >= 16 {
++                    let bytes = _mm_loadu_si128(self.slice.as_ptr().add(index).cast());
++                    non_ascii = _mm_or_si128(non_ascii, bytes);
++                    let quotes = _mm_cmpeq_epi8(bytes, quote);
++                    let slashes = _mm_cmpeq_epi8(bytes, slash);
++                    let controls = _mm_cmpeq_epi8(_mm_max_epu8(bytes, control), control);
++                    let mask = _mm_movemask_epi8(_mm_or_si128(
++                        _mm_or_si128(quotes, slashes),
++                        controls,
++                    ));
++                    if mask != 0 {
++                        index += mask.trailing_zeros() as usize;
++                        // Bytes after the string may conservatively cause an
++                        // extra UTF-8 check, but cannot hide a non-ASCII byte.
++                        self.index = index;
++                        return _mm_movemask_epi8(non_ascii) == 0;
++                    }
++                    index += 16;
++                }
++                ascii &= _mm_movemask_epi8(non_ascii) == 0;
++            }
++        }
++
++        #[cfg(not(any(
++            target_arch = "x86_64",
++            all(target_arch = "x86", target_feature = "sse2")
++        )))]
++        {
++            const STEP: usize = core::mem::size_of::<usize>();
++            const LO: usize = usize::MAX / 255;
++            const HI: usize = LO * 0x80;
++
++            while self.slice.len() - index >= STEP {
++                // SAFETY: the loop condition guarantees a full word is available;
++                // read_unaligned does not impose an alignment requirement.
++                let word = unsafe {
++                    self.slice.as_ptr().add(index).cast::<usize>().read_unaligned()
++                };
++                let quote = word ^ (LO * b'"' as usize);
++                let slash = word ^ (LO * b'\\' as usize);
++                // Subtraction sets a high bit for a matching byte. Borrows
++                // can set additional bits, so locate the byte with the scalar
++                // loop below rather than treating this as an exact bit mask.
++                let special = (quote.wrapping_sub(LO) & !quote)
++                    | (slash.wrapping_sub(LO) & !slash)
++                    | (word.wrapping_sub(LO * 0x20) & !word);
++                if special & HI != 0 {
++                    break;
++                }
++                ascii &= word & HI == 0;
++                index += STEP;
++            }
++        }
++
++        while index < self.slice.len() && !ESCAPE[self.slice[index] as usize] {
++            ascii &= self.slice[index].is_ascii();
++            index += 1;
++        }
++        self.index = index;
++        ascii
++    }
++
++    #[inline]
++    fn skip_string_contents_after_escape(&mut self) {
++        // Closely spaced escapes are cheaper to scan without setting up SIMD.
++        let end = self.index + cmp::min(16, self.slice.len() - self.index);
++        while self.index < end {
++            if ESCAPE[self.slice[self.index] as usize] {
++                return;
++            }
++            self.index += 1;
++        }
++        self.skip_string_contents_long();
++    }
++
++    // Keep SIMD constants out of the loop that handles closely spaced escapes.
++    #[inline(never)]
++    fn skip_string_contents_long(&mut self) {
++        self.skip_string_contents();
++    }
++
+     /// The big optimization here over IoRead is that if the string contains no
+     /// backslash escape sequences, the returned &str is a slice of the raw JSON
+     /// data so we avoid copying into the scratch space.
++    #[inline]
+     fn parse_str_bytes<'s, T, F>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+@@ -436,15 +543,31 @@ impl<'a> SliceRead<'a> {
+     ) -> Result<Reference<'a, 's, T>>
+     where
+         T: ?Sized + 's,
+-        F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
+     {
+-        // Index of the first byte not yet copied into the scratch space.
+-        let mut start = self.index;
++        // Keep escape handling out of this frequently inlined path.
++        let start = self.index;
++        let ascii = self.skip_string_contents();
++        if self.index < self.slice.len() && self.slice[self.index] == b'"' && scratch.is_empty() {
++            let borrowed = &self.slice[start..self.index];
++            self.index += 1;
++            return result(self, borrowed, ascii).map(Reference::Borrowed);
++        }
++        self.parse_str_bytes_slow(scratch, validate, result, start)
++    }
+ 
++    fn parse_str_bytes_slow<'s, T, F>(
++        &'s mut self,
++        scratch: &'s mut Vec<u8>,
++        validate: bool,
++        result: F,
++        mut start: usize,
++    ) -> Result<Reference<'a, 's, T>>
++    where
++        T: ?Sized + 's,
++        F: for<'f> FnOnce(&'s Self, &'f [u8], bool) -> Result<&'f T>,
++    {
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -455,11 +578,11 @@ impl<'a> SliceRead<'a> {
+                         // copying.
+                         let borrowed = &self.slice[start..self.index];
+                         self.index += 1;
+-                        return result(self, borrowed).map(Reference::Borrowed);
++                        return result(self, borrowed, false).map(Reference::Borrowed);
+                     } else {
+                         scratch.extend_from_slice(&self.slice[start..self.index]);
+                         self.index += 1;
+-                        return result(self, scratch).map(Reference::Copied);
++                        return result(self, scratch, false).map(Reference::Copied);
+                     }
+                 }
+                 b'\\' => {
+@@ -475,6 +598,7 @@ impl<'a> SliceRead<'a> {
+                     }
+                 }
+             }
++            self.skip_string_contents();
+         }
+     }
+ }
+@@ -525,22 +649,29 @@ impl<'a> Read<'a> for SliceRead<'a> {
+         self.index
+     }
+ 
++    #[inline]
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.parse_str_bytes(scratch, true, as_str)
++        self.parse_str_bytes(scratch, true, |read, bytes, ascii| {
++            if ascii {
++                // SAFETY: the scanner checked that every byte is ASCII.
++                Ok(unsafe { str::from_utf8_unchecked(bytes) })
++            } else {
++                as_str(read, bytes)
++            }
++        })
+     }
+ 
++    #[inline]
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,
+     ) -> Result<Reference<'a, 's, [u8]>> {
+-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
++        self.parse_str_bytes(scratch, false, |_, bytes, _| Ok(bytes))
+     }
+ 
+     fn ignore_str(&mut self) -> Result<()> {
++        self.skip_string_contents();
+         loop {
+-            while self.index < self.slice.len() && !ESCAPE[self.slice[self.index] as usize] {
+-                self.index += 1;
+-            }
+             if self.index == self.slice.len() {
+                 return error(self, ErrorCode::EofWhileParsingString);
+             }
+@@ -557,6 +688,7 @@ impl<'a> Read<'a> for SliceRead<'a> {
+                     return error(self, ErrorCode::ControlCharacterWhileParsingString);
+                 }
+             }
++            self.skip_string_contents_after_escape();
+         }
+     }
+ 
+@@ -652,8 +784,9 @@ impl<'a> Read<'a> for StrRead<'a> {
+         self.delegate.byte_offset()
+     }
+ 
++    #[inline]
+     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
++        self.delegate.parse_str_bytes(scratch, true, |_, bytes, _| {
+             // The deserialization input came in as &str with a UTF-8 guarantee,
+             // and the \u-escapes are checked along the way, so don't need to
+             // check here.
+@@ -661,6 +794,7 @@ impl<'a> Read<'a> for StrRead<'a> {
+         })
+     }
+ 
++    #[inline]
+     fn parse_str_raw<'s>(
+         &'s mut self,
+         scratch: &'s mut Vec<u8>,

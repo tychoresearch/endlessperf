@@ -1,0 +1,773 @@
+diff --git a/src/main/java/org/jsoup/internal/StringUtil.java b/src/main/java/org/jsoup/internal/StringUtil.java
+index cb2ebec..90e47a5 100644
+--- a/src/main/java/org/jsoup/internal/StringUtil.java
++++ b/src/main/java/org/jsoup/internal/StringUtil.java
+@@ -337,20 +337,33 @@ public final class StringUtil {
+         return controlChars.matcher(input).replaceAll("");
+     }
+ 
+-    private static final ThreadLocal<Stack<StringBuilder>> threadLocalBuilders = ThreadLocal.withInitial(Stack::new);
++    /** Per-thread pool of builders to reuse: a stack of regular sized ones, and one larger one. */
++    private static final class BuilderPool {
++        final Stack<StringBuilder> builders = new Stack<>();
++        @Nullable StringBuilder large; // a builder that has grown beyond the regular size; at most one is kept
++    }
++
++    private static final ThreadLocal<BuilderPool> threadLocalBuilders = ThreadLocal.withInitial(BuilderPool::new);
+ 
+     /**
+      * Maintains cached StringBuilders in a flyweight pattern, to minimize new StringBuilder GCs. The StringBuilder is
+-     * prevented from growing too large.
++     * prevented from growing too large: builders that have grown past the regular size are not kept, beyond one larger
++     * one per thread (up to {@link #MaxLargeCachedBuilderSize}), which saves growing a new builder from scratch when
++     * writing out big documents.
+      * <p>
+      * Care must be taken to release the builder once its work has been completed, with {@link #releaseBuilder}
+      * @return an empty StringBuilder
+      */
+     public static StringBuilder borrowBuilder() {
+-        Stack<StringBuilder> builders = threadLocalBuilders.get();
+-        return builders.empty() ?
++        BuilderPool pool = threadLocalBuilders.get();
++        StringBuilder large = pool.large;
++        if (large != null) {
++            pool.large = null;
++            return large;
++        }
++        return pool.builders.empty() ?
+             new StringBuilder(MaxCachedBuilderSize) :
+-            builders.pop();
++            pool.builders.pop();
+     }
+ 
+     /**
+@@ -363,16 +376,19 @@ public final class StringUtil {
+         Validate.notNull(sb);
+         String string = sb.toString();
+ 
+-        if (sb.length() > MaxCachedBuilderSize)
+-            sb = new StringBuilder(MaxCachedBuilderSize); // make sure it hasn't grown too big
+-        else
+-            sb.delete(0, sb.length()); // make sure it's emptied on release
+-
+-        Stack<StringBuilder> builders = threadLocalBuilders.get();
+-        builders.push(sb);
+-
+-        while (builders.size() > MaxIdleBuilders) {
+-            builders.pop();
++        BuilderPool pool = threadLocalBuilders.get();
++        if (sb.capacity() > MaxCachedBuilderSize) {
++            // make sure it hasn't grown too big; but keep one larger builder per thread, so that writing out a big
++            // document (or several in a row) doesn't have to grow a builder from scratch every time
++            if (sb.capacity() <= MaxLargeCachedBuilderSize)
++                pool.large = sb.delete(0, sb.length()); // emptied on release
++        } else {
++            Stack<StringBuilder> builders = pool.builders;
++            builders.push(sb.delete(0, sb.length())); // make sure it's emptied on release
++
++            while (builders.size() > MaxIdleBuilders) {
++                builders.pop();
++            }
+         }
+         return string;
+     }
+@@ -395,5 +411,7 @@ public final class StringUtil {
+     }
+ 
+     private static final int MaxCachedBuilderSize = 8 * 1024;
++    // A builder's capacity grows in steps of 8192 * 2^n + 2, so allow a little slack over the round 8M chars.
++    private static final int MaxLargeCachedBuilderSize = 8 * 1024 * 1024 + 16 * 1024;
+     private static final int MaxIdleBuilders = 8;
+ }
+diff --git a/src/main/java/org/jsoup/nodes/Attribute.java b/src/main/java/org/jsoup/nodes/Attribute.java
+index 3451b23..b13ba04 100644
+--- a/src/main/java/org/jsoup/nodes/Attribute.java
++++ b/src/main/java/org/jsoup/nodes/Attribute.java
+@@ -161,17 +161,25 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+     protected static void html(String key, @Nullable String val, Appendable accum, Document.OutputSettings out) throws IOException {
+         key = getValidKey(key, out.syntax());
+         if (key == null) return; // can't write it :(
+-        htmlNoValidate(key, val, accum, out);
++        if (htmlNoValidate(key, val, accum, out)) accum.append('"');
+     }
+ 
+-    static void htmlNoValidate(String key, @Nullable String val, Appendable accum, Document.OutputSettings out) throws IOException {
++    static boolean htmlNoValidate(String key, @Nullable String val, Appendable accum, Document.OutputSettings out) throws IOException {
++        return htmlNoValidate(key, val, accum, out, Entities.specialChars(Entities.ForAttribute, out.escapeMode(), out.syntax()));
++    }
++
++    /**
++     * Writes the key, and {@code ="value} if the attribute has a value. The closing quote is left to the caller, so
++     * that it can be written along with whatever comes next; returns whether one is still to be written.
++     */
++    static boolean htmlNoValidate(String key, @Nullable String val, Appendable accum, Document.OutputSettings out, int special) throws IOException {
+         // structured like this so that Attributes can check we can write first, so it can add whitespace correctly
+         accum.append(key);
+-        if (!shouldCollapseAttribute(key, val, out)) {
+-            accum.append("=\"");
+-            Entities.escape(accum, Attributes.checkNotNull(val), out, Entities.ForAttribute); // preserves whitespace
+-            accum.append('"');
+-        }
++        if (shouldCollapseAttribute(key, val, out))
++            return false;
++        accum.append("=\"");
++        Entities.escape(accum, Attributes.checkNotNull(val), out, Entities.ForAttribute, special); // preserves whitespace
++        return true;
+     }
+ 
+     private static final Pattern xmlKeyValid = Pattern.compile("[a-zA-Z_:][-a-zA-Z0-9_:.]*");
+@@ -179,6 +187,45 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+     private static final Pattern htmlKeyValid = Pattern.compile("[^\\x00-\\x1f\\x7f-\\x9f \"'/=]+");
+     private static final Pattern htmlKeyReplace = Pattern.compile("[\\x00-\\x1f\\x7f-\\x9f \"'/=]+");
+ 
++    // Char tables for the key validity checks, so the common case of an already-valid key doesn't run a regex over it
++    // (every attribute written out is validated). Indexed by char; chars >= the table length are not invalid.
++    private static final int HtmlKeyTableSize = 0xa0;
++    private static final boolean[] htmlKeyInvalid = new boolean[HtmlKeyTableSize];
++    private static final boolean[] xmlKeyCharValid = new boolean[0x80];
++    static {
++        for (int c = 0; c <= 0x1f; c++) htmlKeyInvalid[c] = true;
++        for (int c = 0x7f; c <= 0x9f; c++) htmlKeyInvalid[c] = true;
++        htmlKeyInvalid[' '] = htmlKeyInvalid['"'] = htmlKeyInvalid['\''] = htmlKeyInvalid['/'] = htmlKeyInvalid['='] = true;
++
++        for (int c = 'a'; c <= 'z'; c++) xmlKeyCharValid[c] = true;
++        for (int c = 'A'; c <= 'Z'; c++) xmlKeyCharValid[c] = true;
++        for (int c = '0'; c <= '9'; c++) xmlKeyCharValid[c] = true;
++        xmlKeyCharValid['_'] = xmlKeyCharValid[':'] = xmlKeyCharValid['-'] = xmlKeyCharValid['.'] = true;
++    }
++
++    // matches htmlKeyValid: one or more chars, none of which are control chars, space, quotes, slash or equals
++    private static boolean isValidHtmlKey(final String key) {
++        final int length = key.length();
++        for (int i = 0; i < length; i++) {
++            final char c = key.charAt(i);
++            if (c < HtmlKeyTableSize && htmlKeyInvalid[c]) return false;
++        }
++        return length > 0;
++    }
++
++    // matches xmlKeyValid: a name start char, then any number of name chars
++    private static boolean isValidXmlKey(final String key) {
++        final int length = key.length();
++        if (length == 0) return false;
++        char c = key.charAt(0);
++        if (c >= 0x80 || !xmlKeyCharValid[c] || (c >= '0' && c <= '9') || c == '-' || c == '.') return false;
++        for (int i = 1; i < length; i++) {
++            c = key.charAt(i);
++            if (c >= 0x80 || !xmlKeyCharValid[c]) return false;
++        }
++        return true;
++    }
++
+     /**
+      * Get a valid attribute key for the given syntax. If the key is not valid, it will be coerced into a valid key.
+      * @param key the original attribute key
+@@ -186,15 +233,21 @@ public class Attribute implements Map.Entry<String, String>, Cloneable  {
+      * @return the original key if it's valid; a key with invalid characters replaced with "_" otherwise; or null if a valid key could not be created.
+      */
+     @Nullable public static String getValidKey(String key, Syntax syntax) {
+-        if (syntax == Syntax.xml && !xmlKeyValid.matcher(key).matches()) {
++        // the common case: the key is already valid, so can be used as-is (kept small, to inline into the callers
++        // that validate every attribute they write out)
++        if (syntax == Syntax.html ? isValidHtmlKey(key) : isValidXmlKey(key))
++            return key;
++        return coerceKey(key, syntax);
++    }
++
++    // replaces the chars that are not valid in a key with "_"; null if that could not make the key valid
++    @Nullable private static String coerceKey(String key, Syntax syntax) {
++        if (syntax == Syntax.xml) {
+             key = xmlKeyReplace.matcher(key).replaceAll("_");
+             return xmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
+         }
+-        else if (syntax == Syntax.html && !htmlKeyValid.matcher(key).matches()) {
+-            key = htmlKeyReplace.matcher(key).replaceAll("_");
+-            return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
+-        }
+-        return key;
++        key = htmlKeyReplace.matcher(key).replaceAll("_");
++        return htmlKeyValid.matcher(key).matches() ? key : null; // null if could not be coerced
+     }
+ 
+     /**
+diff --git a/src/main/java/org/jsoup/nodes/Attributes.java b/src/main/java/org/jsoup/nodes/Attributes.java
+index 0de6a9b..3ab7efb 100644
+--- a/src/main/java/org/jsoup/nodes/Attributes.java
++++ b/src/main/java/org/jsoup/nodes/Attributes.java
+@@ -4,6 +4,7 @@ import org.jsoup.SerializationException;
+ import org.jsoup.helper.Validate;
+ import org.jsoup.internal.SharedConstants;
+ import org.jsoup.internal.StringUtil;
++import org.jsoup.nodes.Document.OutputSettings.Syntax;
+ import org.jsoup.parser.ParseSettings;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -466,14 +467,26 @@ public class Attributes implements Iterable<Attribute>, Cloneable {
+     }
+ 
+     final void html(final Appendable accum, final Document.OutputSettings out) throws IOException {
++        final Syntax syntax = out.syntax();
++        // which chars need escaping in an attribute value; computed once here, rather than per attribute
++        final int special = Entities.specialChars(Entities.ForAttribute, out.escapeMode(), syntax);
+         final int sz = size;
++        final String[] keys = this.keys;
++        final Object[] vals = this.vals;
++        boolean open = false; // a value has been written, and its closing quote is still to come
+         for (int i = 0; i < sz; i++) {
+-            if (isInternalKey(keys[i]))
++            final String key = keys[i];
++            if (isInternalKey(key))
++                continue;
++            final String validKey = Attribute.getValidKey(key, syntax);
++            if (validKey == null)
+                 continue;
+-            final String key = Attribute.getValidKey(keys[i], out.syntax());
+-            if (key != null)
+-                Attribute.htmlNoValidate(key, (String) vals[i], accum.append(' '), out);
++            // the previous attribute's closing quote and this one's leading space are written together
++            if (open) accum.append("\" ");
++            else accum.append(' ');
++            open = Attribute.htmlNoValidate(validKey, (String) vals[i], accum, out, special);
+         }
++        if (open) accum.append('"');
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/jsoup/nodes/Document.java b/src/main/java/org/jsoup/nodes/Document.java
+index a9a12f0..a600157 100644
+--- a/src/main/java/org/jsoup/nodes/Document.java
++++ b/src/main/java/org/jsoup/nodes/Document.java
+@@ -468,7 +468,7 @@ public class Document extends Element {
+         }
+ 
+         CharsetEncoder prepareEncoder() {
+-            // created at start of OuterHtmlVisitor so each pass has own encoder, so OutputSettings can be shared among threads
++            // created on first use per thread, so that OutputSettings can be shared among threads
+             CharsetEncoder encoder = charset.newEncoder();
+             encoderThreadLocal.set(encoder);
+             return encoder;
+@@ -476,7 +476,8 @@ public class Document extends Element {
+ 
+         CharsetEncoder encoder() {
+             CharsetEncoder encoder = encoderThreadLocal.get();
+-            return encoder != null ? encoder : prepareEncoder();
++            // (may have been created for a charset that has since been changed)
++            return encoder != null && encoder.charset() == charset ? encoder : prepareEncoder();
+         }
+ 
+         /**
+diff --git a/src/main/java/org/jsoup/nodes/Element.java b/src/main/java/org/jsoup/nodes/Element.java
+index d923bb1..a13c957 100644
+--- a/src/main/java/org/jsoup/nodes/Element.java
++++ b/src/main/java/org/jsoup/nodes/Element.java
+@@ -1779,11 +1779,12 @@ public class Element extends Node {
+ 
+     @Override
+     void outerHtmlTail(Appendable accum, int depth, Document.OutputSettings out) throws IOException {
+-        if (!(childNodes.isEmpty() && tag.isSelfClosing())) {
+-            if (out.prettyPrint() && (!childNodes.isEmpty() && (
++        final boolean empty = childNodes.isEmpty();
++        if (!(empty && tag.isSelfClosing())) {
++            if (out.prettyPrint() && !empty && (
+                 (tag.formatAsBlock() && !preserveWhitespace(parentNode)) ||
+                     (out.outline() && (childNodes.size()>1 || (childNodes.size()==1 && (childNodes.get(0) instanceof Element))))
+-            )))
++            ))
+                 indent(accum, depth, out);
+             accum.append("</").append(tagName()).append('>');
+         }
+diff --git a/src/main/java/org/jsoup/nodes/Entities.java b/src/main/java/org/jsoup/nodes/Entities.java
+index 36720ab..6660797 100644
+--- a/src/main/java/org/jsoup/nodes/Entities.java
++++ b/src/main/java/org/jsoup/nodes/Entities.java
+@@ -34,6 +34,34 @@ public class Entities {
+     static final int codepointRadix = 36;
+     private static final char[] codeDelims = {',', ';'};
+     private static final HashMap<String, String> multipoints = new HashMap<>(); // name -> multiple character references
++    private static final int Latin1Count = 0x100;
++
++    // Flags for the ASCII chars that may need special handling when escaping. Chars that are not flagged (and non-ASCII
++    // chars that the output charset can encode) are copied to the output in bulk, rather than one char at a time.
++    private static final int AlwaysEscape = 0x1; // &, and the ascii control chars (other than tab, lf, cr)
++    private static final int EscapeLt = 0x2;
++    private static final int EscapeGt = 0x4;
++    private static final int EscapeQuot = 0x8;
++    private static final int EscapeApos = 0x10;
++    private static final int Whitespace = 0x20; // only special when normalising whitespace
++    private static final int OtherWhitespace = 0x40; // whitespace that isn't a plain space, so normalizes to one
++
++    private static final byte[] asciiFlags = new byte[0x80];
++    static {
++        for (int c = 0; c < 0x20; c++) asciiFlags[c] = AlwaysEscape;
++        asciiFlags['\t'] = asciiFlags['\n'] = asciiFlags['\r'] = Whitespace | OtherWhitespace; // tab, lf, cr are otherwise written as-is
++        asciiFlags['\f'] |= Whitespace | OtherWhitespace; // form feed is a control char, so is escaped (or normalised)
++        asciiFlags[' '] = Whitespace;
++        asciiFlags['&'] = AlwaysEscape;
++        asciiFlags['<'] = EscapeLt;
++        asciiFlags['>'] = EscapeGt;
++        asciiFlags['"'] = EscapeQuot;
++        asciiFlags['\''] = EscapeApos;
++    }
++
++    private static final char[] hexDigits = "0123456789abcdef".toCharArray();
++    private static final int MinScanLength = 8; // shorter strings are not worth scanning for runs
++    private static final int MaxInlineEscapeLength = 64; // longer strings are not worth checking for a quick write-out
+ 
+     public enum EscapeMode {
+         /**
+@@ -56,9 +84,21 @@ public class Entities {
+         // table of codepoints to named entities.
+         private int[] codeKeys; // we don't support multicodepoints to single named value currently
+         private String[] nameVals;
++        // direct lookup of the names for the Latin-1 codepoints; these are the most commonly escaped, and cover the
++        // whole of the xhtml and base sets. Built from codeKeys / nameVals, so resolves the same names.
++        private String[] latin1Names;
++        // as latin1Names, but the complete reference ("&name;") to write out, or null if the codepoint has no name
++        private String[] latin1Refs;
+ 
+         EscapeMode(String file, int size) {
+             load(this, file, size);
++            latin1Names = new String[Latin1Count];
++            latin1Refs = new String[Latin1Count];
++            for (int codepoint = 0; codepoint < Latin1Count; codepoint++) {
++                String name = lookupName(codepoint);
++                latin1Names[codepoint] = name;
++                latin1Refs[codepoint] = name.isEmpty() ? null : "&" + name + ";";
++            }
+         }
+ 
+         int codepointForName(final String name) {
+@@ -67,6 +107,12 @@ public class Entities {
+         }
+ 
+         String nameForCodepoint(final int codepoint) {
++            if (codepoint < Latin1Count) return latin1Names[codepoint]; // includes the not-named codepoints, as ""
++            if (codepoint > codeKeys[codeKeys.length - 1]) return emptyName; // beyond the table; e.g. most emoji
++            return lookupName(codepoint);
++        }
++
++        private String lookupName(final int codepoint) {
+             final int index = Arrays.binarySearch(codeKeys, codepoint);
+             if (index >= 0) {
+                 // the results are ordered so lower case versions of same codepoint come after uppercase, and we prefer to emit lower
+@@ -170,30 +216,150 @@ public class Entities {
+     private static @Nullable OutputSettings DefaultOutput; // lazy-init, to break circular dependency with OutputSettings
+ 
+     static void escape(Appendable accum, String string, OutputSettings out, int options) throws IOException {
++        escape(accum, string, out, options, specialChars(options, out.escapeMode(), out.syntax()));
++    }
++
++    /**
++     * The flags of the ASCII chars that need special handling for these escape options, escape mode and syntax. The
++     * rest can be copied to the output as-is. Callers that escape many strings with the same settings can compute this
++     * once, and pass it to {@link #escape(Appendable, String, OutputSettings, int, int)}.
++     */
++    static int specialChars(int options, EscapeMode escapeMode, Syntax syntax) {
++        int special = AlwaysEscape;
++        if ((options & Normalise) != 0) special |= Whitespace;
++        if ((options & ForText) != 0) special |= EscapeLt | EscapeGt;
++        else if (escapeMode == EscapeMode.xhtml || syntax == Syntax.xml) special |= EscapeLt;
++        if ((options & ForAttribute) != 0) special |= EscapeQuot;
++        if ((options & (ForText | ForAttribute)) == (ForText | ForAttribute)) special |= EscapeApos;
++        return special;
++    }
++
++    static void escape(Appendable accum, String string, OutputSettings out, int options, int special) throws IOException {
++        // Common case: nothing to escape, and no whitespace to normalise, so the string can be written in one go.
++        // This check is kept small and separate so that it can be inlined into callers that escape many short
++        // strings, such as attribute values; everything else goes to escapeRuns. (Longer strings go straight there,
++        // so that a string that does need escaping isn't scanned twice.)
++        int offset = 0;
++        if ((options & Normalise) == 0 && string.length() <= MaxInlineEscapeLength) {
++            final boolean utf = out.coreCharset == CoreCharset.utf;
++            final int length = string.length();
++            while (offset < length) {
++                final char c = string.charAt(offset);
++                if (c < 0x80 ?
++                    (asciiFlags[c] & special) != 0 :
++                    !(utf && c != 0xA0 && (c < Character.MIN_SURROGATE || c > Character.MAX_SURROGATE)))
++                    break;
++                offset++;
++            }
++            if (offset == length) {
++                accum.append(string);
++                return;
++            }
++        }
++        escapeRuns(accum, string, out, options, special, offset); // carries on from where the check above stopped
++    }
++
++    private static void escapeRuns(Appendable accum, String string, OutputSettings out, int options, int special, int from) throws IOException {
+         final EscapeMode escapeMode = out.escapeMode();
+-        final CharsetEncoder encoder = out.encoder();
+         final CoreCharset coreCharset = out.coreCharset; // init in out.prepareEncoder()
++        final CharsetEncoder encoder = coreCharset == CoreCharset.fallback ? out.encoder() : null; // not used by the core charsets
++        final boolean normalise = (options & Normalise) != 0;
++        final boolean trimLeading = (options & TrimLeading) != 0;
++        final boolean trimTrailing = (options & TrimTrailing) != 0;
++        final boolean utf = coreCharset == CoreCharset.utf;
+         final int length = string.length();
+ 
+-        int codePoint;
+         boolean lastWasWhite = false;
+         boolean reachedNonWhite = false;
+-        boolean skipped = false;
+-        for (int offset = 0; offset < length; offset += Character.charCount(codePoint)) {
+-            codePoint = string.codePointAt(offset);
+-
+-            if ((options & Normalise) != 0) {
+-                if (StringUtil.isWhitespace(codePoint)) {
+-                    if ((options & TrimLeading) != 0 && !reachedNonWhite) continue;
+-                    if (lastWasWhite) continue;
+-                    if ((options & TrimTrailing) != 0) {
+-                        skipped = true;
++        boolean skipped = false; // a whitespace was held back, as it may be trailing
++        int runStart = 0; // start of the pending run of chars that can be written as-is
++        int offset = from; // (the caller may have already scanned the plain chars before this)
++        while (offset < length) {
++            if (normalise && length - offset >= MinScanLength) {
++                // Whitespace is common in text, and where it falls is hard to predict, so scan for the next char that
++                // needs handling without branching on it: a char to escape, a second whitespace in a row (collapses),
++                // a whitespace that isn't a plain space (becomes one), or leading whitespace that is being trimmed.
++                final int end = scanNormalised(string, offset, length, special & ~Whitespace, utf,
++                    trimLeading && !reachedNonWhite, lastWasWhite || skipped);
++                if (end > offset) { // the run can be extended over these chars as-is
++                    final char last = string.charAt(end - 1);
++                    lastWasWhite = last == ' ';
++                    if (end - offset > 1 || last != ' ') reachedNonWhite = true; // a lone space doesn't count
++                    offset = end;
++                    if (offset >= length) break;
++                } // and the char now at offset is the one that the scan stopped at, so handle it below
++            }
++            final char c = string.charAt(offset);
++            if (c < 0x80) {
++                if ((asciiFlags[c] & special) == 0) {
++                    offset++; // can be written as-is; keep extending the run
++                    continue;
++                }
++                if (normalise && c == ' ' && (!trimLeading || reachedNonWhite)) {
++                    // A space normalizes to a single space, which is what it already is, so it can stay in the run
++                    // (and is dropped again from the end of the run if nothing follows it and we are trimming trailing
++                    // whitespace). But only if the run doesn't already end in a space, else it must collapse.
++                    final boolean runEndsInSpace = offset > runStart ? string.charAt(offset - 1) == ' ' : lastWasWhite;
++                    if (!runEndsInSpace) {
++                        if (runStart == offset) skipped = false; // this space supersedes one that was held back
++                        lastWasWhite = true;
++                        offset++;
+                         continue;
+                     }
++                }
++            } else if (utf && c != 0xA0) {
++                if (c < Character.MIN_SURROGATE || c > Character.MAX_SURROGATE) {
++                    offset++; // can be written as-is; keep extending the run
++                    continue;
++                }
++                // a surrogate pair is written as-is when the low 16 bits of its code point are not themselves a
++                // surrogate (as per canEncode on the cast char); otherwise it falls through to be escaped
++                if (c <= Character.MAX_HIGH_SURROGATE && offset + 1 < length) {
++                    final char low = string.charAt(offset + 1);
++                    if (low >= Character.MIN_LOW_SURROGATE && low <= Character.MAX_LOW_SURROGATE) {
++                        final char low16 = (char) Character.toCodePoint(c, low);
++                        if (low16 < Character.MIN_SURROGATE || low16 > Character.MAX_SURROGATE) {
++                            offset += 2;
++                            continue;
++                        }
++                    }
++                }
++            }
++
++            // this char needs special handling, so write out the run of plain chars that came before it
++            final boolean white = normalise && StringUtil.isWhitespace(c);
++            if (runStart < offset) {
++                int end = offset;
++                if (normalise) {
++                    if (skipped) {
++                        accum.append(' '); // wasn't the end, so need to place a normalized space
++                        skipped = false;
++                    }
++                    lastWasWhite = false;
++                    reachedNonWhite = true;
++                    if (string.charAt(offset - 1) == ' ') { // a normalized space was kept in the run
++                        if (trimTrailing) {
++                            end = offset - 1; // may be trailing, so hold it back until we know
++                            skipped = true;
++                        } else lastWasWhite = true;
++                    }
++                }
++                if (end > runStart) appendRun(accum, string, runStart, end);
++                runStart = offset;
++            }
++
++            if (white) {
++                if (trimLeading && !reachedNonWhite) { /* skip the leading whitespace */ }
++                else if (lastWasWhite) { /* collapse a run of whitespace */ }
++                else if (trimTrailing) skipped = true; // may be trailing; hold it back until we know
++                else {
+                     accum.append(' ');
+                     lastWasWhite = true;
+-                    continue;
+-                } else {
++                }
++                offset++;
++                runStart = offset;
++            } else {
++                if (normalise) {
+                     lastWasWhite = false;
+                     reachedNonWhite = true;
+                     if (skipped) {
+@@ -201,11 +367,82 @@ public class Entities {
+                         skipped = false;
+                     }
+                 }
++                if (c < 0x80) { // an ASCII char is its own code point
++                    appendEscaped(accum, out, options, c, escapeMode, encoder, coreCharset);
++                    offset++;
++                } else {
++                    final int codePoint = string.codePointAt(offset);
++                    appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
++                    offset += Character.charCount(codePoint);
++                }
++                runStart = offset;
++            }
++        }
++        if (runStart < length) { // write the final run; a trailing space is dropped when trimming trailing whitespace
++            final int end = normalise && trimTrailing && string.charAt(length - 1) == ' ' ? length - 1 : length;
++            if (end > runStart) {
++                if (skipped) accum.append(' '); // wasn't the end, so need to place a normalized space
++                appendRun(accum, string, runStart, end);
+             }
+-            appendEscaped(accum, out, options, codePoint, escapeMode, encoder, coreCharset);
+         }
+     }
+ 
++    // Appends string[start, end). Appending the whole String is quicker than a sub-range when the accumulator is a
++    // StringBuilder and the chars don't match its coder (e.g. a Latin-1 string into a UTF-16 builder), so prefer that.
++    private static void appendRun(Appendable accum, String string, int start, int end) throws IOException {
++        if (end - start == 1) accum.append(string.charAt(start)); // a single char is quicker on its own
++        else if (start == 0 && end == string.length()) accum.append(string);
++        else accum.append(string, start, end);
++    }
++
++    /**
++     * Scans forward from {@code offset} for chars that can be written as-is when normalising whitespace: chars that
++     * need no escaping, and single spaces. Returns the index of the first char that needs handling: one to escape, a
++     * second whitespace in a row (which collapses into one), a whitespace that isn't a plain space (which becomes
++     * one), or leading whitespace when that is being trimmed.
++     */
++    private static int scanNormalised(String string, int offset, int length, int hardSpecial, boolean utf,
++        boolean trimLeadingPending, boolean prevWhite) {
++        boolean prevWs = prevWhite;
++        boolean pending = trimLeadingPending;
++        while (offset < length) {
++            final char c = string.charAt(offset);
++            if (c >= 0x80) { // non-ASCII: written as-is when the output charset can encode it
++                final int advance = plainNonAscii(string, offset, length, utf);
++                if (advance == 0) break;
++                prevWs = false;
++                pending = false;
++                offset += advance;
++                continue;
++            }
++            final int flags = asciiFlags[c];
++            final boolean ws = (flags & Whitespace) != 0;
++            // (non-short-circuit ops, to keep the loop free of branches on the whitespace itself)
++            if (((flags & (hardSpecial | OtherWhitespace)) != 0) | (ws & (prevWs | pending))) break;
++            prevWs = ws;
++            pending &= ws;
++            offset++;
++        }
++        return offset;
++    }
++
++    /**
++     * For a non-ASCII char at {@code offset}, how many chars can be written as-is (1 for a BMP char, 2 for a
++     * surrogate pair), or 0 if it needs escaping: an un-encodable char, a no-break space, or an unpaired surrogate.
++     * A surrogate pair is written as-is when the low 16 bits of its code point are not themselves a surrogate (as per
++     * canEncode on the cast char).
++     */
++    private static int plainNonAscii(String string, int offset, int length, boolean utf) {
++        final char c = string.charAt(offset);
++        if (!utf || c == 0xA0) return 0;
++        if (c < Character.MIN_SURROGATE || c > Character.MAX_SURROGATE) return 1;
++        if (c > Character.MAX_HIGH_SURROGATE || offset + 1 >= length) return 0;
++        final char low = string.charAt(offset + 1);
++        if (low < Character.MIN_LOW_SURROGATE || low > Character.MAX_LOW_SURROGATE) return 0;
++        final char low16 = (char) Character.toCodePoint(c, low);
++        return (low16 >= Character.MIN_SURROGATE && low16 <= Character.MAX_SURROGATE) ? 0 : 2;
++    }
++
+     private static void appendEscaped(Appendable accum, OutputSettings out, int options,
+         int codePoint, EscapeMode escapeMode, CharsetEncoder encoder, CoreCharset coreCharset) throws IOException {
+ 
+@@ -248,8 +485,9 @@ public class Entities {
+             }
+         } else {
+             if (canEncode(coreCharset, c, encoder)) {
+-                String s = new String(Character.toChars(codePoint));
+-                accum.append(s);
++                // write the surrogate pair out directly, without materializing a String for it
++                accum.append((char) ((codePoint >>> 10) + (Character.MIN_HIGH_SURROGATE - (Character.MIN_SUPPLEMENTARY_CODE_POINT >>> 10))))
++                    .append((char) ((codePoint & 0x3ff) + Character.MIN_LOW_SURROGATE));
+             } else appendEncoded(accum, escapeMode, codePoint);
+         }
+     }
+@@ -275,11 +513,28 @@ public class Entities {
+ 
+ 
+     private static void appendEncoded(Appendable accum, EscapeMode escapeMode, int codePoint) throws IOException {
++        if (codePoint < Latin1Count) { // the common case: a prebuilt reference, or a numeric one
++            final String ref = escapeMode.latin1Refs[codePoint];
++            if (ref != null) accum.append(ref);
++            else appendNumeric(accum, codePoint);
++            return;
++        }
+         final String name = escapeMode.nameForCodepoint(codePoint);
+         if (!emptyName.equals(name)) // ok for identity check
+             accum.append('&').append(name).append(';');
+         else
+-            accum.append("&#x").append(Integer.toHexString(codePoint)).append(';');
++            appendNumeric(accum, codePoint);
++    }
++
++    // writes &#x<hex>; with the code point in lower case hex, without leading zeros (as Integer.toHexString), but
++    // without allocating a String for the digits
++    private static void appendNumeric(Appendable accum, int codePoint) throws IOException {
++        accum.append("&#x");
++        final int digits = codePoint < 0x10 ? 1 : codePoint < 0x100 ? 2 : codePoint < 0x1000 ? 3 :
++            codePoint < 0x10000 ? 4 : codePoint < 0x100000 ? 5 : 6;
++        for (int shift = (digits - 1) << 2; shift >= 0; shift -= 4)
++            accum.append(hexDigits[(codePoint >>> shift) & 0xf]);
++        accum.append(';');
+     }
+ 
+     /**
+diff --git a/src/main/java/org/jsoup/nodes/Node.java b/src/main/java/org/jsoup/nodes/Node.java
+index b167286..63c51bc 100644
+--- a/src/main/java/org/jsoup/nodes/Node.java
++++ b/src/main/java/org/jsoup/nodes/Node.java
+@@ -26,6 +26,7 @@ import java.util.stream.Stream;
+ public abstract class Node implements Cloneable {
+     static final List<Node> EmptyNodes = Collections.emptyList();
+     static final String EmptyString = "";
++    private static final int InitialDepth = 8; // initial size of the ancestor stack used when writing outer HTML
+     @Nullable Node parentNode; // Nodes don't always have parents
+     int siblingIndex;
+ 
+@@ -766,7 +767,54 @@ public abstract class Node implements Cloneable {
+     }
+ 
+     protected void outerHtml(Appendable accum) {
+-        NodeTraversor.traverse(new OuterHtmlVisitor(accum, NodeUtils.outputSettings(this)), this);
++        final Document.OutputSettings out = NodeUtils.outputSettings(this);
++        // (the output charset's encoder is only needed when escaping against a non-core charset; out.encoder() will
++        // create one for this thread on first use)
++        // Depth-first walk of this node and its descendants, writing each node's head and tail as we go. Serializing
++        // doesn't modify the tree, so we can walk it directly, rather than via the more general NodeTraversor.
++        Node[] parents = null; // the ancestors of the node being written; allocated when we first descend
++        int[] indexes = null; // index of the child of parents[i] that we are writing
++        int depth = 0;
++        Node node = this;
++        try {
++            node.outerHtmlHead(accum, depth, out);
++            while (true) {
++                if (node.childNodeSize() > 0) { // descend into the first child
++                    if (parents == null) {
++                        parents = new Node[InitialDepth];
++                        indexes = new int[InitialDepth];
++                    } else if (depth == parents.length) {
++                        parents = Arrays.copyOf(parents, depth * 2);
++                        indexes = Arrays.copyOf(indexes, depth * 2);
++                    }
++                    parents[depth] = node;
++                    indexes[depth] = 0;
++                    depth++;
++                    node = node.childNode(0);
++                    node.outerHtmlHead(accum, depth, out);
++                    continue;
++                }
++
++                while (true) { // write this node's tail, then move on to the next sibling, or back up to the parent
++                    if (!node.nodeName().equals("#text")) // saves a void hit.
++                        node.outerHtmlTail(accum, depth, out);
++                    if (depth == 0)
++                        return; // back at the root, so done
++                    final int index = ++indexes[depth - 1];
++                    final Node parent = parents[depth - 1];
++                    final List<Node> siblings = parent.ensureChildNodes();
++                    if (index < siblings.size()) {
++                        node = siblings.get(index);
++                        node.outerHtmlHead(accum, depth, out);
++                        break;
++                    }
++                    node = parent;
++                    depth--;
++                }
++            }
++        } catch (IOException exception) {
++            throw new SerializationException(exception);
++        }
+     }
+ 
+     /**
+@@ -935,32 +983,4 @@ public abstract class Node implements Cloneable {
+         return clone;
+     }
+ 
+-    private static class OuterHtmlVisitor implements NodeVisitor {
+-        private final Appendable accum;
+-        private final Document.OutputSettings out;
+-
+-        OuterHtmlVisitor(Appendable accum, Document.OutputSettings out) {
+-            this.accum = accum;
+-            this.out = out;
+-            out.prepareEncoder();
+-        }
+-
+-        public void head(Node node, int depth) {
+-            try {
+-				node.outerHtmlHead(accum, depth, out);
+-			} catch (IOException exception) {
+-				throw new SerializationException(exception);
+-			}
+-        }
+-
+-        public void tail(Node node, int depth) {
+-            if (!node.nodeName().equals("#text")) { // saves a void hit.
+-				try {
+-					node.outerHtmlTail(accum, depth, out);
+-				} catch (IOException exception) {
+-					throw new SerializationException(exception);
+-				}
+-            }
+-        }
+-    }
+ }
+diff --git a/src/main/java/org/jsoup/nodes/TextNode.java b/src/main/java/org/jsoup/nodes/TextNode.java
+index fe795c9..f9aea97 100644
+--- a/src/main/java/org/jsoup/nodes/TextNode.java
++++ b/src/main/java/org/jsoup/nodes/TextNode.java
+@@ -95,15 +95,17 @@ public class TextNode extends LeafNode {
+             if (trimLikeBlock && nextSibling() == null)
+                 escape |= Entities.TrimTrailing;
+ 
+-            // if this text is just whitespace, and the next node will cause an indent, skip this text:
+-            Node next = nextSibling();
+             Node prev = previousSibling();
+             boolean isBlank = isBlank();
+-            boolean couldSkip = (next instanceof Element && ((Element) next).shouldIndent(out)) // next will indent
+-                || (next instanceof TextNode && (((TextNode) next).isBlank())) // next is blank text, from re-parenting
+-                || (prev instanceof Element && (((Element) prev).isBlock() || prev.nameIs("br"))) // br is a bit special - make sure we don't get a dangling blank line, but not a block otherwise wraps in head
+-                ;
+-            if (couldSkip && isBlank) return;
++            if (isBlank) { // only blank text can be skipped
++                // if this text is just whitespace, and the next node will cause an indent, skip this text:
++                Node next = nextSibling();
++                if ((next instanceof Element && ((Element) next).shouldIndent(out)) // next will indent
++                    || (next instanceof TextNode && (((TextNode) next).isBlank())) // next is blank text, from re-parenting
++                    || (prev instanceof Element && (((Element) prev).isBlock() || prev.nameIs("br"))) // br is a bit special - make sure we don't get a dangling blank line, but not a block otherwise wraps in head
++                )
++                    return;
++            }
+ 
+             if (
+                 (prev == null && parent != null && parent.tag().formatAsBlock() && !isBlank) ||

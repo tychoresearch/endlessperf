@@ -1,0 +1,999 @@
+diff --git a/lib/bt_matchfinder.h b/lib/bt_matchfinder.h
+index b247d4b..9a5156f 100644
+--- a/lib/bt_matchfinder.h
++++ b/lib/bt_matchfinder.h
+@@ -137,6 +137,7 @@ bt_right_child(struct bt_matchfinder *mf, s32 node)
+ 
+ /* Advance the binary tree matchfinder by one byte, optionally recording
+  * matches.  @record_matches should be a compile-time constant.  */
++
+ static forceinline struct lz_match *
+ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 				const u8 * const in_base,
+@@ -158,7 +159,6 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ #if BT_MATCHFINDER_HASH3_WAYS >= 2
+ 	s32 cur_node_2;
+ #endif
+-	const u8 *matchptr;
+ 	mf_pos_t *pending_lt_ptr, *pending_gt_ptr;
+ 	u32 best_lt_len, best_gt_len;
+ 	u32 len;
+@@ -172,38 +172,49 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 	hash3 = next_hashes[0];
+ 	hash4 = next_hashes[1];
+ 
+-	next_hashes[0] = lz_hash(next_hashseq & 0xFFFFFF, BT_MATCHFINDER_HASH3_ORDER);
+-	next_hashes[1] = lz_hash(next_hashseq, BT_MATCHFINDER_HASH4_ORDER);
+-	prefetchw(&mf->hash3_tab[next_hashes[0]]);
+-	prefetchw(&mf->hash4_tab[next_hashes[1]]);
++	/*
++	 * The roots sit in a few hundred KB of hash tables.  Load them before
++	 * the multiplies and the length-3 check so that latency overlaps work
++	 * that does not use the loaded positions.
++	 */
++	{
++		s32 hash4_node = mf->hash4_tab[hash4];
+ 
+-	cur_node = mf->hash3_tab[hash3][0];
+-	mf->hash3_tab[hash3][0] = cur_pos;
++		cur_node = mf->hash3_tab[hash3][0];
+ #if BT_MATCHFINDER_HASH3_WAYS >= 2
+-	cur_node_2 = mf->hash3_tab[hash3][1];
+-	mf->hash3_tab[hash3][1] = cur_node;
++		cur_node_2 = mf->hash3_tab[hash3][1];
++#endif
++		next_hashes[0] = lz_hash(next_hashseq & 0xFFFFFF,
++					 BT_MATCHFINDER_HASH3_ORDER);
++		next_hashes[1] = lz_hash(next_hashseq, BT_MATCHFINDER_HASH4_ORDER);
++		prefetchw(&mf->hash3_tab[next_hashes[0]]);
++		prefetchw(&mf->hash4_tab[next_hashes[1]]);
++
++		mf->hash4_tab[hash4] = cur_pos;
++		mf->hash3_tab[hash3][0] = cur_pos;
++#if BT_MATCHFINDER_HASH3_WAYS >= 2
++		mf->hash3_tab[hash3][1] = cur_node;
++#endif
++		if (record_matches && cur_node > cutoff) {
++			u32 seq3 = load_u24_unaligned(in_next);
++			if (seq3 == load_u24_unaligned(&in_base[cur_node])) {
++				lz_matchptr->length = 3;
++				lz_matchptr->offset = in_next - &in_base[cur_node];
++				lz_matchptr++;
++			}
++#if BT_MATCHFINDER_HASH3_WAYS >= 2
++			else if (cur_node_2 > cutoff &&
++				 seq3 == load_u24_unaligned(&in_base[cur_node_2]))
++			{
++				lz_matchptr->length = 3;
++				lz_matchptr->offset = in_next - &in_base[cur_node_2];
++				lz_matchptr++;
++			}
+ #endif
+-	if (record_matches && cur_node > cutoff) {
+-		u32 seq3 = load_u24_unaligned(in_next);
+-		if (seq3 == load_u24_unaligned(&in_base[cur_node])) {
+-			lz_matchptr->length = 3;
+-			lz_matchptr->offset = in_next - &in_base[cur_node];
+-			lz_matchptr++;
+-		}
+-	#if BT_MATCHFINDER_HASH3_WAYS >= 2
+-		else if (cur_node_2 > cutoff &&
+-			seq3 == load_u24_unaligned(&in_base[cur_node_2]))
+-		{
+-			lz_matchptr->length = 3;
+-			lz_matchptr->offset = in_next - &in_base[cur_node_2];
+-			lz_matchptr++;
+ 		}
+-	#endif
++		cur_node = hash4_node;
+ 	}
+ 
+-	cur_node = mf->hash4_tab[hash4];
+-	mf->hash4_tab[hash4] = cur_pos;
+-
+ 	pending_lt_ptr = bt_left_child(mf, cur_pos);
+ 	pending_gt_ptr = bt_right_child(mf, cur_pos);
+ 
+@@ -217,10 +228,195 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 	best_gt_len = 0;
+ 	len = 0;
+ 
++#if defined(ARCH_X86_64) && defined(__GNUC__)
++	/*
++	 * Same walk as the C loop below.  The node state stays in registers: at
++	 * -O2 the pending-child pointers, the window base and the cutoff otherwise
++	 * spill on every step, and this loop is most of levels 10-12.
++	 */
++	{
++		int do_record = record_matches;
++		register struct bt_matchfinder *mf_r asm("rdi") = mf;
++		register const u8 *base_r asm("rsi") = in_base;
++		register const u8 *next_r asm("rbx") = in_next;
++		register mf_pos_t *plt_r asm("r12") = pending_lt_ptr;
++		register mf_pos_t *pgt_r asm("r13") = pending_gt_ptr;
++		register u32 lt_r asm("r15") = best_lt_len;
++		register u32 gt_r asm("rbp") = best_gt_len;
++		register u32 len_r asm("rax") = len;
++		register s32 node_r asm("rcx") = cur_node;
++		register s32 cut_r asm("r8") = cutoff;
++		register struct lz_match *mp_r asm("r11") = lz_matchptr;
++
++		STATIC_ASSERT(offsetof(struct bt_matchfinder, child_tab) == 0x60000);
++		__asm__ volatile(
++			".p2align 4\n\t"
++			"1:\n\t"
++			"movl %%ecx, %%edx\n\t"
++			"andl $0x7fff, %%edx\n\t"
++			"leaq 0x60000(%%rdi,%%rdx,4), %%r10\n\t"
++			"movslq %%ecx, %%rdx\n\t"
++			"addq %%rax, %%rdx\n\t"
++			"movl (%%r10), %%r9d\n\t"
++			"movzbl (%%rsi,%%rdx,1), %%edx\n\t"
++			"cmpb (%%rbx,%%rax,1), %%dl\n\t"
++			"je 2f\n\t"
++			"3:\n\t"
++			"jb 4f\n\t"
++			/* mb > nb: link the right edge, descend to the left child. */
++			"movw %%cx, (%%r13)\n\t"
++			"movq %%r10, %%r13\n\t"
++			"movswl %%r9w, %%ecx\n\t"
++			"movl %%eax, %%ebp\n\t"
++			"cmpl %%r15d, %%eax\n\t"
++			"cmova %%r15d, %%eax\n\t"
++			"jmp 5f\n\t"
++			"4:\n\t"
++			/* mb < nb: link the left edge, descend to the right child. */
++			"movw %%cx, (%%r12)\n\t"
++			"leaq 2(%%r10), %%r12\n\t"
++			"shrl $16, %%r9d\n\t"
++			"movswl %%r9w, %%ecx\n\t"
++			"movl %%eax, %%r15d\n\t"
++			"cmpl %%ebp, %%eax\n\t"
++			"cmova %%ebp, %%eax\n\t"
++			"5:\n\t"
++			"cmpl %%ecx, %%r8d\n\t"
++			"jge 9f\n\t"
++			"decl %[depth]\n\t"
++			"jnz 1b\n\t"
++			"9:\n\t"
++			"movw $-32768, (%%r12)\n\t"
++			"movw $-32768, (%%r13)\n\t"
++			"jmp 8f\n\t"
++			"2:\n\t"
++			/* Byte matched.  Extend the same way lz_extend() does.
++			 * Both candidate next nodes are known; their child lines are not
++			 * read until this extend finishes, so start those fetches now.
++			 */
++			"movl %%r9d, %%edx\n\t"
++			"andl $0x7fff, %%edx\n\t"
++			"prefetcht0 0x60000(%%rdi,%%rdx,4)\n\t"
++			"movl %%r9d, %%edx\n\t"
++			"shrl $16, %%edx\n\t"
++			"andl $0x7fff, %%edx\n\t"
++			"prefetcht0 0x60000(%%rdi,%%rdx,4)\n\t"
++			"leal 1(%%eax), %%edx\n\t"
++			"movslq %%ecx, %%r10\n\t"
++			"leaq (%%rsi,%%r10,1), %%r10\n\t"
++			"6:\n\t"
++			"movl %k[maxr], %%eax\n\t"
++			"subl %%edx, %%eax\n\t"
++			"cmpl $16, %%eax\n\t"
++			"jb 16f\n\t"
++			"movq (%%rbx,%%rdx,1), %%rax\n\t"
++			"xorq (%%r10,%%rdx,1), %%rax\n\t"
++			"jnz 10f\n\t"
++			"addl $8, %%edx\n\t"
++			"movq (%%rbx,%%rdx,1), %%rax\n\t"
++			"xorq (%%r10,%%rdx,1), %%rax\n\t"
++			"jnz 10f\n\t"
++			"addl $8, %%edx\n\t"
++			"jmp 6b\n\t"
++			"16:\n\t"
++			"movl %k[maxr], %%eax\n\t"
++			"subl %%edx, %%eax\n\t"
++			"cmpl $8, %%eax\n\t"
++			"jb 7f\n\t"
++			"movq (%%rbx,%%rdx,1), %%rax\n\t"
++			"xorq (%%r10,%%rdx,1), %%rax\n\t"
++			"jnz 10f\n\t"
++			"addl $8, %%edx\n\t"
++			"jmp 16b\n\t"
++			"7:\n\t"
++			"cmpl %k[maxr], %%edx\n\t"
++			"jae 11f\n\t"
++			"movzbl (%%rbx,%%rdx,1), %%eax\n\t"
++			"cmpb %%al, (%%r10,%%rdx,1)\n\t"
++			"jne 11f\n\t"
++			"incl %%edx\n\t"
++			"jmp 7b\n\t"
++			"10:\n\t"
++			"tzcntq %%rax, %%rax\n\t"
++			"shrl $3, %%eax\n\t"
++			"addl %%eax, %%edx\n\t"
++			"11:\n\t"
++			"movl %%edx, %%eax\n\t"
++			"cmpl %[nice], %%eax\n\t"
++			"jae 14f\n\t"
++			"cmpl $0, %[rec]\n\t"
++			"je 15f\n\t"
++			"cmpl %%eax, %[best]\n\t"
++			"jae 15f\n\t"
++			"movl %%eax, %[best]\n\t"
++			"movw %%ax, (%%r11)\n\t"
++			"movq %%rbx, %%rdx\n\t"
++			"subq %%rsi, %%rdx\n\t"
++			"subl %%ecx, %%edx\n\t"
++			"movw %%dx, 2(%%r11)\n\t"
++			"addq $4, %%r11\n\t"
++			"15:\n\t"
++			"movslq %%ecx, %%r10\n\t"
++			"addq %%rax, %%r10\n\t"
++			"movzbl (%%rsi,%%r10,1), %%edx\n\t"
++			"movzbl (%%rbx,%%rax,1), %%r10d\n\t"
++			"shll $8, %%r10d\n\t"
++			"orl %%r10d, %%edx\n\t"
++			"movl %%ecx, %%r10d\n\t"
++			"andl $0x7fff, %%r10d\n\t"
++			"leaq 0x60000(%%rdi,%%r10,4), %%r10\n\t"
++			"cmpb %%dh, %%dl\n\t"
++			"jmp 3b\n\t"
++			"14:\n\t"
++			"cmpl $0, %[rec]\n\t"
++			"je 13f\n\t"
++			"cmpl %%eax, %[best]\n\t"
++			"jae 13f\n\t"
++			"movl %%eax, %[best]\n\t"
++			"movw %%ax, (%%r11)\n\t"
++			"movq %%rbx, %%rdx\n\t"
++			"subq %%rsi, %%rdx\n\t"
++			"subl %%ecx, %%edx\n\t"
++			"movw %%dx, 2(%%r11)\n\t"
++			"addq $4, %%r11\n\t"
++			"13:\n\t"
++			"movw %%r9w, (%%r12)\n\t"
++			"shrl $16, %%r9d\n\t"
++			"movw %%r9w, (%%r13)\n\t"
++			"8:\n\t"
++			: "+r"(len_r), "+r"(node_r), "+r"(lt_r), "+r"(gt_r),
++			  "+r"(plt_r), "+r"(pgt_r), "+r"(mp_r),
++			  [best] "+m"(best_len), [depth] "+m"(depth_remaining)
++			: "r"(mf_r), "r"(base_r), "r"(next_r), "r"(cut_r),
++			  [maxr] "r"(max_len), [nice] "m"(nice_len), [rec] "m"(do_record)
++			: "rdx", "r9", "r10", "cc", "memory");
++		return mp_r;
++	}
++#else
+ 	for (;;) {
+-		matchptr = &in_base[cur_node];
++		const u8 *matchptr;
++		/*
++		 * Left and right children are adjacent s16s.  Load both before the
++		 * byte compare so the pointer chase overlaps the match check.  Live
++		 * nodes in the window occupy distinct slots, and pending_* addresses
++		 * the parent, so this load does not alias the store below.
++		 */
++		mf_pos_t *child_lt = bt_left_child(mf, cur_node);
++		u32 child_pair;
++		mf_pos_t next_lt, next_gt;
++		u8 mb, nb;
+ 
+-		if (matchptr[len] == in_next[len]) {
++		matchptr = &in_base[cur_node];
++		__builtin_memcpy(&child_pair, child_lt, sizeof(child_pair));
++		next_lt = (mf_pos_t)child_pair;
++		next_gt = (mf_pos_t)(child_pair >> 16);
++		/* One step ahead: the next iteration's child pair. */
++		prefetchw(bt_left_child(mf, next_lt));
++		prefetchw(bt_left_child(mf, next_gt));
++
++		mb = matchptr[len];
++		nb = in_next[len];
++		if (mb == nb) {
+ 			len = lz_extend(in_next, matchptr, len + 1, max_len);
+ 			if (!record_matches || len > best_len) {
+ 				if (record_matches) {
+@@ -230,24 +426,26 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 					lz_matchptr++;
+ 				}
+ 				if (len >= nice_len) {
+-					*pending_lt_ptr = *bt_left_child(mf, cur_node);
+-					*pending_gt_ptr = *bt_right_child(mf, cur_node);
++					*pending_lt_ptr = next_lt;
++					*pending_gt_ptr = next_gt;
+ 					return lz_matchptr;
+ 				}
+ 			}
++			mb = matchptr[len];
++			nb = in_next[len];
+ 		}
+ 
+-		if (matchptr[len] < in_next[len]) {
++		if (mb < nb) {
+ 			*pending_lt_ptr = cur_node;
+-			pending_lt_ptr = bt_right_child(mf, cur_node);
+-			cur_node = *pending_lt_ptr;
++			pending_lt_ptr = child_lt + 1;
++			cur_node = next_gt;
+ 			best_lt_len = len;
+ 			if (best_gt_len < len)
+ 				len = best_gt_len;
+ 		} else {
+ 			*pending_gt_ptr = cur_node;
+-			pending_gt_ptr = bt_left_child(mf, cur_node);
+-			cur_node = *pending_gt_ptr;
++			pending_gt_ptr = child_lt;
++			cur_node = next_lt;
+ 			best_gt_len = len;
+ 			if (best_lt_len < len)
+ 				len = best_lt_len;
+@@ -259,6 +457,8 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+ 			return lz_matchptr;
+ 		}
+ 	}
++#endif
++
+ }
+ 
+ /*
+@@ -295,13 +495,13 @@ bt_matchfinder_advance_one_byte(struct bt_matchfinder * const mf,
+  */
+ static forceinline struct lz_match *
+ bt_matchfinder_get_matches(struct bt_matchfinder *mf,
+-			   const u8 *in_base,
+-			   ptrdiff_t cur_pos,
+-			   u32 max_len,
+-			   u32 nice_len,
+-			   u32 max_search_depth,
+-			   u32 next_hashes[2],
+-			   struct lz_match *lz_matchptr)
++				   const u8 *in_base,
++				   ptrdiff_t cur_pos,
++				   u32 max_len,
++				   u32 nice_len,
++				   u32 max_search_depth,
++				   u32 next_hashes[2],
++				   struct lz_match *lz_matchptr)
+ {
+ 	return bt_matchfinder_advance_one_byte(mf,
+ 					       in_base,
+@@ -314,12 +514,6 @@ bt_matchfinder_get_matches(struct bt_matchfinder *mf,
+ 					       true);
+ }
+ 
+-/*
+- * Advance the matchfinder, but don't record any matches.
+- *
+- * This is very similar to bt_matchfinder_get_matches() because both functions
+- * must do hashing and tree re-rooting.
+- */
+ static forceinline void
+ bt_matchfinder_skip_byte(struct bt_matchfinder *mf,
+ 			 const u8 *in_base,
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index 5c2bda4..c928959 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -27,6 +27,15 @@
+ 
+ #include "deflate_compress.h"
+ #include "deflate_constants.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++static unsigned long long g_mf, g_opt, g_path, g_mf_calls, g_long, g_long_n, g_sumL, g_sumN;
++static inline unsigned long long tn(void) {
++	unsigned lo, hi;
++	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
++	return ((unsigned long long)hi << 32) | lo;
++}
+ 
+ /******************************************************************************/
+ 
+@@ -429,6 +438,12 @@ struct deflate_optimum_node {
+ 	 */
+ #define OPTIMUM_OFFSET_SHIFT 9
+ #define OPTIMUM_LEN_MASK (((u32)1 << OPTIMUM_OFFSET_SHIFT) - 1)
++	/*
++	 * len_costs[len] + offset cost for every offset slot, lengths 3..18.
++	 * Filled once per optimization pass.  Power-of-two stride.
++	 */
++#define LEN_OFF_STRIDE 32
++#define LEN_OFF_SLOTS 30
+ 	u32 item;
+ 
+ };
+@@ -583,8 +598,8 @@ struct libdeflate_compressor {
+ 			 * worst-case number of nodes, which is MAX_BLOCK_LENGTH
+ 			 * plus 1 for the end-of-block node.
+ 			 */
+-			struct deflate_optimum_node optimum_nodes[
+-				MAX_BLOCK_LENGTH + 1];
++			u32 optimum_costs[MAX_BLOCK_LENGTH + 1];
++			u32 optimum_items[MAX_BLOCK_LENGTH + 1];
+ 
+ 			/* The current cost model being used */
+ 			struct deflate_costs costs;
+@@ -604,6 +619,9 @@ struct libdeflate_compressor {
+ 			 */
+ 			u8 offset_slot_full[DEFLATE_MAX_MATCH_OFFSET + 1];
+ 
++			/* See LEN_OFF_STRIDE.  Not between the optimum arrays. */
++			u32 len_off_cost[LEN_OFF_SLOTS * LEN_OFF_STRIDE];
++
+ 			/* Literal/match statistics saved from previous block */
+ 			u32 prev_observations[NUM_OBSERVATION_TYPES];
+ 			u32 prev_num_observations;
+@@ -1934,13 +1952,11 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ #if SUPPORT_NEAR_OPTIMAL_PARSING
+ 	if (sequences == NULL) {
+ 		/* Output the literals and matches from the minimum-cost path */
+-		struct deflate_optimum_node *cur_node =
+-			&c->p.n.optimum_nodes[0];
+-		struct deflate_optimum_node * const end_node =
+-			&c->p.n.optimum_nodes[block_length];
++		const u32 *cur_item = &c->p.n.optimum_items[0];
++		const u32 * const end_item = &c->p.n.optimum_items[block_length];
+ 		do {
+-			u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-			u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++			u32 length = *cur_item & OPTIMUM_LEN_MASK;
++			u32 offset = *cur_item >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 			if (length == 1) {
+ 				/* Literal */
+@@ -1952,8 +1968,8 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ 				WRITE_MATCH(c, codes, length, offset,
+ 					    c->p.n.offset_slot_full[offset]);
+ 			}
+-			cur_node += length;
+-		} while (cur_node != end_node);
++			cur_item += length;
++		} while (cur_item != end_item);
+ 	} else
+ #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
+ 	{
+@@ -2864,13 +2880,12 @@ deflate_compress_lazy2(struct libdeflate_compressor * restrict c,
+ static void
+ deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
+ {
+-	struct deflate_optimum_node *cur_node = &c->p.n.optimum_nodes[0];
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
++	const u32 *cur_item = &c->p.n.optimum_items[0];
++	const u32 *end_item = &c->p.n.optimum_items[block_length];
+ 
+ 	do {
+-		u32 length = cur_node->item & OPTIMUM_LEN_MASK;
+-		u32 offset = cur_node->item >> OPTIMUM_OFFSET_SHIFT;
++		u32 length = *cur_item & OPTIMUM_LEN_MASK;
++		u32 offset = *cur_item >> OPTIMUM_OFFSET_SHIFT;
+ 
+ 		if (length == 1) {
+ 			/* Literal */
+@@ -2881,8 +2896,8 @@ deflate_tally_item_list(struct libdeflate_compressor *c, u32 block_length)
+ 					deflate_length_slot[length]]++;
+ 			c->freqs.offset[c->p.n.offset_slot_full[offset]]++;
+ 		}
+-		cur_node += length;
+-	} while (cur_node != end_node);
++		cur_item += length;
++	} while (cur_item != end_item);
+ 
+ 	/* Tally the end-of-block symbol. */
+ 	c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
+@@ -3337,6 +3352,229 @@ deflate_set_initial_costs(struct libdeflate_compressor *c,
+ 		deflate_adjust_costs(c, lit_cost, len_sym_cost);
+ }
+ 
++
++#if defined(ARCH_X86_64) && (defined(__GNUC__) || defined(__clang__))
++#  include "x86/cpu_features.h"
++#  define NEAR_OPT_HAVE_AVX2 1
++#else
++#  define NEAR_OPT_HAVE_AVX2 0
++#endif
++
++#if defined(__GNUC__) || defined(__clang__)
++#  define NEAR_OPT_NOINLINE __attribute__((noinline))
++#else
++#  define NEAR_OPT_NOINLINE
++#endif
++
++/*
++ * Last length that shares a DEFLATE length symbol with the length at the same
++ * index.  The codeword length and the extra-bit count are both fixed inside a
++ * slot, so costs.length[] is constant there: the best length in a slot is the
++ * one whose cost_to_end is smallest (lowest length on a tie, matching a
++ * forward strict-'<' scan).
++ */
++static const u32 deflate_length_slot_end[29] = {
++	3,   4,   5,   6,   7,   8,   9,   10,
++	12,  14,  16,  18,  22,  26,  30,  34,
++	42,  50,  58,  66,  82,  98,  114, 130,
++	162, 194, 226, 257, 258,
++};
++
++/*
++ * Keep the cheaper candidate.  Strict '<' so an equal cost keeps the earlier
++ * (shorter) choice, including the literal that was considered first.  Written
++ * as a ternary so it becomes a conditional move: this comparison is
++ * data-dependent and mispredicts constantly when expressed as a branch.
++ */
++static forceinline void
++opt_take(u32 *best_cost, u32 *best_item, u32 cost, u32 item)
++{
++	u32 bc = *best_cost;
++	u32 bi = *best_item;
++	int take = cost < bc;
++
++	*best_cost = take ? cost : bc;
++	*best_item = take ? item : bi;
++}
++
++/* Lowest index of the minimum cost_to_end on node[lo..hi] (inclusive). */
++static forceinline u32
++min_cost_len(const u32 *cost, u32 lo, u32 hi)
++{
++	u32 best_c = cost[lo];
++	u32 best_l = lo;
++	u32 l;
++
++	for (l = lo + 1; l <= hi; l++) {
++		u32 c = cost[l];
++		int take = c < best_c;
++
++		best_c = take ? c : best_c;
++		best_l = take ? l : best_l;
++	}
++	return best_l;
++}
++
++#if NEAR_OPT_HAVE_AVX2
++static forceinline int
++near_opt_use_avx2(void)
++{
++	static int use_avx2 = -1;
++
++	if (unlikely(use_avx2 < 0))
++		use_avx2 = (HAVE_AVX2(get_x86_cpu_features()) != 0);
++	return use_avx2;
++}
++
++/* Unsigned horizontal minimum.  *idx_out is the lowest lane that holds it. */
++static forceinline _target_attribute("avx2") u32
++avx_hmin_idx(__m256i v, u32 *idx_out)
++{
++	__m256i m = _mm256_min_epu32(v, _mm256_shuffle_epi32(v, 0xB1));
++	u32 mv;
++
++	m = _mm256_min_epu32(m, _mm256_shuffle_epi32(m, 0x4E));
++	m = _mm256_min_epu32(m, _mm256_permute4x64_epi64(m, 0x4E));
++	mv = (u32)_mm_cvtsi128_si32(_mm256_castsi256_si128(m));
++	{
++		__m256i eq = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(mv));
++		int mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq));
++
++		*idx_out = (u32)__builtin_ctz(mask);
++	}
++	return mv;
++}
++
++/*
++ * Whole long-match position in one AVX function, so the YMM/SSE transition
++ * happens once per position rather than once per length slot.  Groups of
++ * eight start at the first length of the group: a slot of exactly eight
++ * lengths is one vector, not a scalar walk.
++ */
++static NEAR_OPT_NOINLINE _target_attribute("avx2") void
++eval_matches_long_avx2(const u32 *costs,
++		       const struct lz_match *match,
++		       const struct lz_match *match_end,
++		       const u32 *len_costs, const u32 *off_costs,
++		       const u8 *off_slot_tab,
++		       u32 *best_cost_p, u32 *best_item_p)
++{
++	u32 best_cost = *best_cost_p;
++	u32 best_item = *best_item_p;
++	u32 len = DEFLATE_MIN_MATCH_LEN;
++	const __m256i sign = _mm256_set1_epi32(0x80000000);
++	unsigned long long _tl = tn();
++
++	g_long_n++;
++	g_sumN += (unsigned)(match_end - match);
++	g_sumL += (match_end - 1)->length;
++	do {
++		u32 offset = match->offset;
++		u32 max_len = match->length;
++		u32 offset_cost = off_costs[off_slot_tab[offset]];
++		u32 item_base = offset << OPTIMUM_OFFSET_SHIFT;
++		const __m256i oc = _mm256_set1_epi32(offset_cost);
++
++		/*
++		 * Every length of this match is offset_cost + len_costs[len] +
++		 * cost_to_end[len].  Length symbols are constant inside a slot,
++		 * so this is the same minimum the slot scan finds, including
++		 * the lowest-index tie break.
++		 */
++
++		while (len + 7 <= max_len) {
++			__m256i tot = _mm256_add_epi32(
++				_mm256_loadu_si256((const __m256i *)(costs + len)),
++				_mm256_loadu_si256((const __m256i *)(len_costs + len)));
++			u32 idx, mv;
++			int mask;
++
++			tot = _mm256_add_epi32(tot, oc);
++			mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
++				_mm256_xor_si256(_mm256_set1_epi32(best_cost), sign),
++				_mm256_xor_si256(tot, sign))));
++			if (mask == 0) {
++				len += 8;
++				continue;
++			}
++			mv = avx_hmin_idx(tot, &idx);
++			best_cost = mv;
++			best_item = item_base | (len + idx);
++			len += 8;
++		}
++		while (len <= max_len) {
++			u32 costv = offset_cost + len_costs[len] + costs[len];
++
++			opt_take(&best_cost, &best_item, costv, item_base | len);
++			len++;
++		}
++	} while (++match != match_end);
++
++	*best_cost_p = best_cost;
++	*best_item_p = best_item;
++	g_long += tn() - _tl;
++}
++
++#endif /* NEAR_OPT_HAVE_AVX2 */
++
++/*
++ * Score every match at one position whose longest match is past the short
++ * cutoff.  Lengths up to 18 are scored directly (each is its own symbol, or a
++ * pair).  Longer symbols share a bit cost across the whole slot, so one
++ * minimum over cost_to_end replaces a walk of every length.
++ */
++static NEAR_OPT_NOINLINE void
++eval_matches_long(const u32 *costs,
++		  const struct lz_match *match,
++		  const struct lz_match *match_end,
++		  const u32 *len_costs, const u32 *off_costs,
++		  const u8 *off_slot_tab,
++		  u32 *best_cost_p, u32 *best_item_p)
++{
++	u32 best_cost = *best_cost_p;
++	u32 best_item = *best_item_p;
++	u32 len = DEFLATE_MIN_MATCH_LEN;
++	unsigned long long _tl = tn();
++
++	g_long_n++;
++	do {
++		u32 offset = match->offset;
++		u32 max_len = match->length;
++		u32 offset_cost = off_costs[off_slot_tab[offset]];
++		u32 item_base = offset << OPTIMUM_OFFSET_SHIFT;
++		u32 short_end = max_len;
++
++		if (short_end > 18)
++			short_end = 18;
++		while (len <= short_end) {
++			u32 cost = offset_cost + len_costs[len] +
++				   costs[len];
++
++			opt_take(&best_cost, &best_item, cost, item_base | len);
++			len++;
++		}
++		while (len <= max_len) {
++			unsigned slot = deflate_length_slot[len];
++			u32 slot_end = deflate_length_slot_end[slot];
++			u32 best_l;
++			u32 total;
++
++			if (slot_end > max_len)
++				slot_end = max_len;
++			best_l = min_cost_len(costs, len, slot_end);
++			total = offset_cost + len_costs[len] +
++				costs[best_l];
++			opt_take(&best_cost, &best_item, total,
++				 item_base | best_l);
++			len = slot_end + 1;
++		}
++	} while (++match != match_end);
++
++	*best_cost_p = best_cost;
++	*best_item_p = best_item;
++	g_long += tn() - _tl;
++}
++
+ /*
+  * Find the minimum-cost path through the graph of possible match/literal
+  * choices for this block.
+@@ -3356,36 +3594,58 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			   const u32 block_length,
+ 			   const struct lz_match *cache_ptr)
+ {
+-	struct deflate_optimum_node *end_node =
+-		&c->p.n.optimum_nodes[block_length];
+-	struct deflate_optimum_node *cur_node = end_node;
++	u32 * const cost_base = c->p.n.optimum_costs;
++	u32 *cost = cost_base + block_length;
++	const u32 * const lit_costs = c->p.n.costs.literal;
++	const u32 * const len_costs = c->p.n.costs.length;
++	const u32 * const off_costs = c->p.n.costs.offset_slot;
++	const u8 * const off_slot_tab = c->p.n.offset_slot_full;
++	const u32 * const len_off_base = c->p.n.len_off_cost;
++
++	/*
++	 * optimum_items[] follows optimum_costs[] with no padding, so the item
++	 * for the node 'cost' points at is cost[MAX_BLOCK_LENGTH + 1].  One
++	 * pointer, and the chosen item stays in a register until the store.
++	 */
++	STATIC_ASSERT(offsetof(struct libdeflate_compressor, p.n.optimum_items) ==
++		      offsetof(struct libdeflate_compressor, p.n.optimum_costs) +
++		      sizeof(((struct libdeflate_compressor *)0)->p.n.optimum_costs));
++
++	*cost = 0;
++	{
++		unsigned s;
++		u32 *dst = c->p.n.len_off_cost;
+ 
+-	cur_node->cost_to_end = 0;
++		for (s = 0; s < LEN_OFF_SLOTS; s++) {
++			u32 o = off_costs[s];
++			unsigned n;
++
++			for (n = 3; n <= 18; n++)
++				dst[n] = o + len_costs[n];
++			dst += LEN_OFF_STRIDE;
++		}
++	}
++	unsigned long long _tpath = tn();
+ 	do {
+ 		unsigned num_matches;
+ 		u32 literal;
+-		u32 best_cost_to_end;
++		u32 lit_cost;
++		u32 lit_item;
+ 
+-		cur_node--;
++		cost--;
+ 		cache_ptr--;
+ 
+ 		num_matches = cache_ptr->length;
+ 		literal = cache_ptr->offset;
+ 
+ 		/* It's always possible to choose a literal. */
+-		best_cost_to_end = c->p.n.costs.literal[literal] +
+-				   (cur_node + 1)->cost_to_end;
+-		cur_node->item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
++		lit_cost = lit_costs[literal] + cost[1];
++		lit_item = (literal << OPTIMUM_OFFSET_SHIFT) | 1;
+ 
+ 		/* Also consider matches if there are any. */
+ 		if (num_matches) {
+-			const struct lz_match *match;
+-			u32 len;
+-			u32 offset;
+-			u32 offset_slot;
+-			u32 offset_cost;
+-			u32 cost_to_end;
+-
++			const struct lz_match *match = cache_ptr - num_matches;
++			u32 longest = match[num_matches - 1].length;
+ 			/*
+ 			 * Consider each length from the minimum
+ 			 * (DEFLATE_MIN_MATCH_LEN) to the length of the longest
+@@ -3395,30 +3655,82 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
+ 			 * to be optimal due to the possibility of a larger
+ 			 * offset costing less than a smaller offset to code,
+ 			 * this is a very useful heuristic.
++			 *
++			 * Almost all matches on typical inputs are short, and
++			 * each short length is its own symbol, so score those
++			 * directly with a branchless update.  Long matches are
++			 * handled out of line so this loop stays small enough
++			 * to keep the running minimum in registers.
++			 *
++			 * Locals, not the address-taken pair the cold path uses:
++			 * taking the address forces a stack home and a spill
++			 * after every match.
+ 			 */
+-			match = cache_ptr - num_matches;
+-			len = DEFLATE_MIN_MATCH_LEN;
+-			do {
+-				offset = match->offset;
+-				offset_slot = c->p.n.offset_slot_full[offset];
+-				offset_cost =
+-					c->p.n.costs.offset_slot[offset_slot];
+-				do {
+-					cost_to_end = offset_cost +
+-						c->p.n.costs.length[len] +
+-						(cur_node + len)->cost_to_end;
+-					if (cost_to_end < best_cost_to_end) {
+-						best_cost_to_end = cost_to_end;
+-						cur_node->item = len |
+-							(offset <<
+-							 OPTIMUM_OFFSET_SHIFT);
+-					}
+-				} while (++len <= match->length);
+-			} while (++match != cache_ptr);
++			if (likely(longest <= 18)) {
++				u32 len = DEFLATE_MIN_MATCH_LEN;
++				u32 bc = lit_cost;
++				u32 bi = lit_item;
++
++					do {
++						u32 offset = match->offset;
++					u32 max_len = match->length;
++					u32 item_base = offset << OPTIMUM_OFFSET_SHIFT;
++					const u32 *row = len_off_base +
++						(u32)off_slot_tab[offset] * LEN_OFF_STRIDE;
++					#if defined(ARCH_X86_64) && defined(__GNUC__)
++					__asm__ volatile(
++						"1:\n\t"
++						"movl (%[lc],%q[len],4), %%edx\n\t"
++						"addl (%[nd],%q[len],4), %%edx\n\t"
++						"leal (%q[ib],%q[len]), %%ecx\n\t"
++						"cmpl %%edx, %k[bc]\n\t"
++						"cmova %%edx, %k[bc]\n\t"
++						"cmova %%ecx, %k[bi]\n\t"
++						"addl $1, %k[len]\n\t"
++						"cmpl %k[len], %k[mx]\n\t"
++						"jae 1b\n\t"
++						: [bc] "+&r"(bc), [bi] "+&r"(bi),
++						  [len] "+&r"(len)
++						: [lc] "r"(row), [nd] "r"(cost),
++						  [ib] "r"(item_base), [mx] "r"(max_len),
++						  "m"(*(const u32 (*)[19])cost),
++						  "m"(*(const u32 (*)[19])row)
++						: "ecx", "edx", "cc");
++	#else
++					do {
++						u32 costv = row[len] + cost[len];
++
++						opt_take(&bc, &bi, costv, item_base | len);
++					} while (++len <= max_len);
++	#endif
++				} while (++match != cache_ptr);
++				*cost = bc;
++				cost[MAX_BLOCK_LENGTH + 1] = bi;
++			} else {
++				u32 best_cost = lit_cost;
++				u32 best_item = lit_item;
++#if NEAR_OPT_HAVE_AVX2
++				if (near_opt_use_avx2())
++					eval_matches_long_avx2(cost, match, cache_ptr,
++							       len_costs, off_costs,
++							       off_slot_tab,
++							       &best_cost, &best_item);
++				else
++#endif
++					eval_matches_long(cost, match, cache_ptr,
++							  len_costs, off_costs,
++							  off_slot_tab,
++							  &best_cost, &best_item);
++				*cost = best_cost;
++				cost[MAX_BLOCK_LENGTH + 1] = best_item;
++			}
+ 			cache_ptr -= num_matches;
++		} else {
++			*cost = lit_cost;
++			cost[MAX_BLOCK_LENGTH + 1] = lit_item;
+ 		}
+-		cur_node->cost_to_end = best_cost_to_end;
+-	} while (cur_node != &c->p.n.optimum_nodes[0]);
++	} while (cost != cost_base);
++		g_path += tn() - _tpath;
+ 
+ 	deflate_reset_symbol_frequencies(c);
+ 	deflate_tally_item_list(c, block_length);
+@@ -3471,8 +3783,8 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 	 */
+ 	for (i = block_length;
+ 	     i <= MIN(block_length - 1 + DEFLATE_MAX_MATCH_LEN,
+-		      ARRAY_LEN(c->p.n.optimum_nodes) - 1); i++)
+-		c->p.n.optimum_nodes[i].cost_to_end = 0x80000000;
++		      ARRAY_LEN(c->p.n.optimum_costs) - 1); i++)
++		c->p.n.optimum_costs[i] = 0x80000000;
+ 
+ 	/*
+ 	 * Sometimes a static Huffman block ends up being cheapest, particularly
+@@ -3485,7 +3797,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
+ 
+ 		deflate_set_costs_from_codes(c, &c->static_codes.lens);
+ 		deflate_find_min_cost_path(c, block_length, cache_ptr);
+-		static_cost = c->p.n.optimum_nodes[0].cost_to_end / BIT_COST;
++		static_cost = c->p.n.optimum_costs[0] / BIT_COST;
+ 		static_cost += 7; /* for the end-of-block symbol */
+ 
+ 		/* Restore c->p.n.costs. */
+@@ -3624,6 +3936,7 @@ deflate_near_optimal_clear_old_stats(struct libdeflate_compressor *c)
+  * - Symbol costs are unknown until the symbols have already been chosen
+  *   (so iterative optimization must be used)
+  */
++
+ static void
+ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 			      const u8 *in, size_t in_nbytes,
+@@ -3640,7 +3953,6 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 	struct lz_match *cache_ptr = c->p.n.match_cache;
+ 	u32 next_hashes[2] = {0, 0};
+ 	bool prev_block_used_only_literals = false;
+-
+ 	bt_matchfinder_init(&c->p.n.bt_mf);
+ 	deflate_near_optimal_init_stats(c);
+ 
+@@ -3713,6 +4025,9 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 			best_len = 0;
+ 			adjust_max_and_nice_len(&max_len, &nice_len, remaining);
+ 			if (likely(max_len >= BT_MATCHFINDER_REQUIRED_NBYTES)) {
++				unsigned long long _tm = tn();
++
++				g_mf_calls++;
+ 				cache_ptr = bt_matchfinder_get_matches(
+ 						&c->p.n.bt_mf,
+ 						in_cur_base,
+@@ -3722,6 +4037,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 						c->max_search_depth,
+ 						next_hashes,
+ 						matches);
++				g_mf += tn() - _tm;
+ 				if (cache_ptr > matches)
+ 					best_len = cache_ptr[-1].length;
+ 			}
+@@ -3773,6 +4089,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 								remaining);
+ 					if (max_len >=
+ 					    BT_MATCHFINDER_REQUIRED_NBYTES) {
++						unsigned long long _tm = tn();
+ 						bt_matchfinder_skip_byte(
+ 							&c->p.n.bt_mf,
+ 							in_cur_base,
+@@ -3780,6 +4097,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 							nice_len,
+ 							c->max_search_depth,
+ 							next_hashes);
++						g_mf += tn() - _tm;
+ 					}
+ 					cache_ptr->length = 0;
+ 					cache_ptr->offset = *in_next;
+@@ -3844,11 +4162,13 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 			} while (--num_bytes_to_rewind);
+ 			cache_len_rewound = orig_cache_ptr - cache_ptr;
+ 
++			{ unsigned long long _to = tn();
+ 			deflate_optimize_and_flush_block(
+ 						c, os, in_block_begin,
+ 						block_length, cache_ptr,
+ 						is_first, is_final,
+ 						&prev_block_used_only_literals);
++			g_opt += tn() - _to; }
+ 			memmove(c->p.n.match_cache, cache_ptr,
+ 				cache_len_rewound * sizeof(*cache_ptr));
+ 			cache_ptr = &c->p.n.match_cache[cache_len_rewound];
+@@ -3870,17 +4190,22 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
+ 			bool is_final = (in_next == in_end);
+ 
+ 			deflate_near_optimal_merge_stats(c);
++			{ unsigned long long _to = tn();
+ 			deflate_optimize_and_flush_block(
+ 						c, os, in_block_begin,
+ 						block_length, cache_ptr,
+ 						is_first, is_final,
+ 						&prev_block_used_only_literals);
++			g_opt += tn() - _to; }
+ 			cache_ptr = &c->p.n.match_cache[0];
+ 			deflate_near_optimal_save_stats(c);
+ 			deflate_near_optimal_init_stats(c);
+ 			in_block_begin = in_next;
+ 		}
+ 	} while (in_next != in_end && !os->overflow);
++	fprintf(stderr, "TIME mf %.3f opt %.3f path %.3f long %.3f longn %llu avgL %.1f avgN %.2f mfcalls %llu\n",
++		g_mf / 1e9, g_opt / 1e9, g_path / 1e9, g_long / 1e9, g_long_n, g_long_n ? (double)g_sumL/g_long_n : 0, g_long_n ? (double)g_sumN/g_long_n : 0, g_mf_calls);
++	g_mf = g_opt = g_path = g_mf_calls = g_long = g_long_n = 0;
+ }
+ 
+ /* Initialize c->p.n.offset_slot_full. */

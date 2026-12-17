@@ -1,0 +1,205 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..0f7d58d 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -29,9 +29,12 @@
+ import java.io.OutputStream;
+ import java.io.Reader;
+ import java.io.UncheckedIOException;
++import java.lang.ref.SoftReference;
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.channels.ReadableByteChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -40,10 +43,12 @@
+ import java.nio.file.FileVisitOption;
+ import java.nio.file.FileVisitResult;
+ import java.nio.file.Files;
++import java.nio.file.InvalidPathException;
+ import java.nio.file.LinkOption;
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -201,6 +206,23 @@ public class FileUtils {
+      */
+     public static final File[] EMPTY_FILE_ARRAY = {};
+ 
++    /**
++     * The capacity in bytes of each of the two buffers {@link #contentEquals(File, File)} reads file contents into.
++     * <p>
++     * Large enough to keep the number of reads low, small enough for both buffers to stay in the CPU caches while they are filled and compared.
++     * </p>
++     */
++    private static final int CONTENT_EQUALS_BUFFER_SIZE = 64 * 1024;
++
++    /**
++     * The per-thread pairs of direct buffers {@link #contentEquals(File, File)} reads file contents into.
++     * <p>
++     * A {@link FileChannel} reads into a direct buffer without an intermediate copy, but direct buffers are costly to allocate and their memory is only
++     * released by a garbage collection, so each thread reuses its own pair. The pairs are softly referenced to not pin the memory of idle threads forever.
++     * </p>
++     */
++    private static final ThreadLocal<SoftReference<ByteBuffer[]>> CONTENT_EQUALS_BUFFERS = new ThreadLocal<>();
++
+     /**
+      * Returns a human-readable version of the file size, where the input represents a specific number of bytes.
+      * <p>
+@@ -381,21 +403,74 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return true;
+         }
+ 
+-        requireFile(file1, "file1");
+-        requireFile(file2, "file2");
++        // Both files exist: get the type, length and identity of each file from a single read of its attributes rather than from one file system
++        // query per fact. The File queries remain the reference whenever the attributes are unavailable or do not show two regular files.
++        final BasicFileAttributes attributes1 = readBasicFileAttributes(file1);
++        final BasicFileAttributes attributes2 = readBasicFileAttributes(file2);
++        boolean maybeSameFile = true;
++        if (attributes1 != null && attributes2 != null && attributes1.isRegularFile() && attributes2.isRegularFile()) {
++            if (attributes1.size() != attributes2.size()) {
++                // lengths differ, cannot be equal
++                return false;
++            }
++            // The same file always has equal file keys, so unequal keys rule out the same file without resolving the canonical paths below.
++            // File keys are not available on all platforms.
++            final Object fileKey1 = attributes1.fileKey();
++            final Object fileKey2 = attributes2.fileKey();
++            maybeSameFile = fileKey1 == null || fileKey2 == null || fileKey1.equals(fileKey2);
++        } else {
++            requireFile(file1, "file1");
++            requireFile(file2, "file2");
+ 
+-        if (file1.length() != file2.length()) {
+-            // lengths differ, cannot be equal
+-            return false;
++            if (file1.length() != file2.length()) {
++                // lengths differ, cannot be equal
++                return false;
++            }
+         }
+ 
+-        if (file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
++        if (maybeSameFile && file1.getCanonicalFile().equals(file2.getCanonicalFile())) {
+             // same file
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
++        try (FileChannel channel1 = FileChannel.open(file1.toPath(), StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(file2.toPath(), StandardOpenOption.READ)) {
++            return contentEquals(channel1, channel2);
++        }
++    }
++
++    /**
++     * Tests whether the remaining contents of two channels are equal by reading both to their ends.
++     * <p>
++     * The contents are read into the current thread's {@link #getContentEqualsBuffers() buffers} and compared block by block.
++     * </p>
++     *
++     * @param channel1 the first channel.
++     * @param channel2 the second channel.
++     * @return true if the contents of the channels are equal, false otherwise.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static boolean contentEquals(final ReadableByteChannel channel1, final ReadableByteChannel channel2) throws IOException {
++        final ByteBuffer[] buffers = getContentEqualsBuffers();
++        final ByteBuffer buffer1 = buffers[0];
++        final ByteBuffer buffer2 = buffers[1];
++        // Start with a small block to find an early difference without reading much, then use the whole buffers.
++        int blockSize = IOUtils.DEFAULT_BUFFER_SIZE;
++        while (true) {
++            final int count1 = readBlock(channel1, buffer1, blockSize);
++            final int count2 = readBlock(channel2, buffer2, blockSize);
++            if (count1 != count2) {
++                // one channel ended before the other
++                return false;
++            }
++            if (!buffer1.equals(buffer2)) {
++                return false;
++            }
++            if (count1 < blockSize) {
++                // both channels ended
++                return true;
++            }
++            blockSize = CONTENT_EQUALS_BUFFER_SIZE;
+         }
+     }
+ 
+@@ -1437,6 +1512,21 @@ public static File getFile(final String... names) {
+         return file;
+     }
+ 
++    /**
++     * Gets the current thread's pair of buffers for {@link #contentEquals(File, File)}, allocating it if needed.
++     *
++     * @return two distinct direct buffers of {@link #CONTENT_EQUALS_BUFFER_SIZE} bytes each.
++     */
++    private static ByteBuffer[] getContentEqualsBuffers() {
++        final SoftReference<ByteBuffer[]> reference = CONTENT_EQUALS_BUFFERS.get();
++        ByteBuffer[] buffers = reference != null ? reference.get() : null;
++        if (buffers == null) {
++            buffers = new ByteBuffer[] { ByteBuffer.allocateDirect(CONTENT_EQUALS_BUFFER_SIZE), ByteBuffer.allocateDirect(CONTENT_EQUALS_BUFFER_SIZE) };
++            CONTENT_EQUALS_BUFFERS.set(new SoftReference<>(buffers));
++        }
++        return buffers;
++    }
++
+     /**
+      * Gets the parent of the given file. The given file may be null. Note that a file's parent may be null as well.
+      *
+@@ -2566,6 +2656,45 @@ public static FileOutputStream openOutputStream(final File file, final boolean a
+         return new FileOutputStream(file, append);
+     }
+ 
++    /**
++     * Reads the {@link BasicFileAttributes} of a file, following symbolic links.
++     *
++     * @param file the file to query.
++     * @return the file attributes, or {@code null} if they cannot be read.
++     */
++    private static BasicFileAttributes readBasicFileAttributes(final File file) {
++        try {
++            return Files.readAttributes(file.toPath(), BasicFileAttributes.class);
++        } catch (final IOException | InvalidPathException e) {
++            return null;
++        }
++    }
++
++    /**
++     * Reads the next block of bytes from a channel, reading until the block is complete or the channel ends.
++     * <p>
++     * On return, the buffer is ready for reading the block: its position is zero and its limit is the number of bytes read.
++     * </p>
++     *
++     * @param channel the channel to read.
++     * @param buffer the buffer to read into, its previous content is discarded.
++     * @param blockSize the maximum number of bytes to read, at most the buffer capacity.
++     * @return the number of bytes read, less than {@code blockSize} only if the channel ended.
++     * @throws IOException if an I/O error occurs.
++     */
++    private static int readBlock(final ReadableByteChannel channel, final ByteBuffer buffer, final int blockSize) throws IOException {
++        buffer.clear();
++        buffer.limit(blockSize);
++        // A read may return fewer bytes than requested before the channel ends.
++        while (buffer.hasRemaining()) {
++            if (channel.read(buffer) == IOUtils.EOF) {
++                break;
++            }
++        }
++        buffer.flip();
++        return buffer.limit();
++    }
++
+     /**
+      * Reads the contents of a file into a byte array.
+      * The file is always closed.

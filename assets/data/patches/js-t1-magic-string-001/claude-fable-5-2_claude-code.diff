@@ -1,0 +1,615 @@
+diff --git a/src/BitSet.js b/src/BitSet.js
+index 7bb80fc..2030101 100644
+--- a/src/BitSet.js
++++ b/src/BitSet.js
+@@ -10,4 +10,21 @@ export default class BitSet {
+ 	has(n) {
+ 		return !!(this.bits[n >> 5] & (1 << (n & 31)));
+ 	}
++
++	// the first number from n up to (but not including) end that has been added, or else end
++	next(n, end) {
++		while (n < end) {
++			// the bits of n and of the numbers following it in the same word
++			const bits = this.bits[n >> 5] >>> (n & 31);
++
++			if (bits) {
++				n += 31 - Math.clz32(bits & -bits);
++				return n < end ? n : end;
++			}
++
++			n = (n | 31) + 1;
++		}
++
++		return end;
++	}
+ }
+diff --git a/src/Bundle.js b/src/Bundle.js
+index e682fb5..7002084 100644
+--- a/src/Bundle.js
++++ b/src/Bundle.js
+@@ -84,9 +84,13 @@ export default class Bundle {
+ 
+ 	generateDecodedMap(options = {}) {
+ 		const names = [];
++		const nameIndexes = new Map();
+ 		this.sources.forEach((source) => {
+ 			Object.keys(source.content.storedNames).forEach((name) => {
+-				if (!~names.indexOf(name)) names.push(name);
++				if (!nameIndexes.has(name)) {
++					nameIndexes.set(name, names.length);
++					names.push(name);
++				}
+ 			});
+ 		});
+ 
+@@ -120,7 +124,9 @@ export default class Bundle {
+ 							sourceIndex,
+ 							chunk.content,
+ 							loc,
+-							chunk.storeName ? names.indexOf(chunk.original) : -1
++							chunk.storeName && nameIndexes.has(chunk.original)
++								? nameIndexes.get(chunk.original)
++								: -1
+ 						);
+ 					} else {
+ 						mappings.addUneditedChunk(
+diff --git a/src/Chunk.js b/src/Chunk.js
+index 53ce9a5..e15cc6a 100644
+--- a/src/Chunk.js
++++ b/src/Chunk.js
+@@ -11,11 +11,16 @@ export default class Chunk {
+ 		this.storeName = false;
+ 		this.edited = false;
+ 
+-		// we make these non-enumerable, for sanity while debugging
+-		Object.defineProperties(this, {
+-			previous: { writable: true, value: null },
+-			next: { writable: true, value: null },
+-		});
++		if (DEBUG) {
++			// we make these non-enumerable, for sanity while debugging
++			Object.defineProperties(this, {
++				previous: { writable: true, value: null },
++				next: { writable: true, value: null },
++			});
++		} else {
++			this.previous = null;
++			this.next = null;
++		}
+ 	}
+ 
+ 	appendLeft(content) {
+diff --git a/src/ChunkIndex.js b/src/ChunkIndex.js
+new file mode 100644
+index 0000000..4db55c9
+--- /dev/null
++++ b/src/ChunkIndex.js
+@@ -0,0 +1,220 @@
++const INITIAL_CAPACITY = 8;
++
++/**
++ * Looks up the chunks of a MagicString by the positions in the original
++ * string at which they start and end.
++ *
++ * As long as the chunks cover the original string without gaps or overlaps
++ * (they are "tiled"), each of them is found by the position at which it
++ * starts using a hash table with open addressing. A bitmap with two summary
++ * levels records these positions, so that the closest one before an index,
++ * and thereby the chunk containing or ending at that index, is found without
++ * having to walk the chunks.
++ *
++ * Some edge cases (see `untile`) leave chunks behind that are not tiled or
++ * do not have integer positions. From then on, they are kept in the two
++ * plain objects in which they used to be looked up.
++ */
++export default class ChunkIndex {
++	constructor(length) {
++		this.length = length;
++		this.tiled = true;
++
++		// only used while the chunks are tiled
++		this.chunks = [];
++		// a used slot of the hash table consists of the position at which
++		// a chunk starts plus one, followed by the index of that chunk
++		this.table = new Int32Array(2 * INITIAL_CAPACITY);
++		this.shift = 32 - Math.log2(INITIAL_CAPACITY);
++		// level 0 has a bit per position, levels 1 and 2 have a bit per
++		// word of the level below, which is set if that word is not zero
++		this.level1 = (length >>> 5) + 1;
++		this.level2 = this.level1 + (length >>> 10) + 1;
++		this.bits = new Int32Array(this.level2 + (length >>> 15) + 1);
++		this._mark(length);
++
++		// only used once the chunks are no longer tiled
++		this.byStart = null;
++		this.byEnd = null;
++	}
++
++	add(chunk) {
++		if (this.tiled) {
++			this._set(chunk.start, chunk);
++		} else {
++			this.byStart[chunk.start] = chunk;
++			this.byEnd[chunk.end] = chunk;
++		}
++	}
++
++	// adds newChunk, which has been split off the end of chunk
++	split(chunk, newChunk) {
++		if (!this.tiled) this.byEnd[chunk.end] = chunk;
++		this.add(newChunk);
++	}
++
++	// the chunk starting at index, which has to be an integer while the chunks are tiled
++	getStart(index) {
++		if (!this.tiled) return this.byStart[index];
++
++		return index >= 0 ? this._get(index) : undefined;
++	}
++
++	// the chunk ending at index, which has to be an integer while the chunks are tiled
++	getEnd(index) {
++		if (!this.tiled) return this.byEnd[index];
++
++		if (index > 0 && index <= this.length) {
++			return this._has(index) ? this._get(this._closestBefore(index)) : undefined;
++		}
++
++		// an empty string consists of a single empty chunk
++		return index === 0 && this.length === 0 ? this._get(0) : undefined;
++	}
++
++	// the chunk that has to be split in order to have chunks ending and starting
++	// at index, if any (only while the chunks are tiled, index has to be an integer)
++	getContaining(index) {
++		if (!(index > 0 && index < this.length) || this._has(index)) return undefined;
++
++		return this._get(this._closestBefore(index));
++	}
++
++	// whether the linked list starting with firstChunk consists of exactly
++	// the chunks that have been added (only while the chunks are tiled)
++	consistsOf(firstChunk) {
++		let count = 0;
++
++		for (let chunk = firstChunk; chunk; chunk = chunk.next) {
++			if (this.getStart(chunk.start) !== chunk || ++count > this.chunks.length) return false;
++		}
++
++		return count === this.chunks.length;
++	}
++
++	// stop relying on the chunks being tiled
++	untile() {
++		if (!this.tiled) return;
++
++		const { byStart, byEnd } = this.toObjects();
++		this.byStart = byStart;
++		this.byEnd = byEnd;
++
++		this.tiled = false;
++		this.chunks = this.table = this.bits = null;
++	}
++
++	toObjects() {
++		if (!this.tiled) return { byStart: this.byStart, byEnd: this.byEnd };
++
++		const byStart = {};
++		const byEnd = {};
++
++		for (let i = 0; i < this.chunks.length; i++) {
++			const chunk = this.chunks[i];
++			byStart[chunk.start] = chunk;
++			byEnd[chunk.end] = chunk;
++		}
++
++		return { byStart, byEnd };
++	}
++
++	_get(position) {
++		const table = this.table;
++		const mask = table.length - 1;
++		const key = position + 1;
++		let slot = (Math.imul(position, 0x9e3779b1) >>> this.shift) << 1;
++
++		while (table[slot] !== key) {
++			if (table[slot] === 0) return undefined;
++			slot = (slot + 2) & mask;
++		}
++
++		return this.chunks[table[slot + 1]];
++	}
++
++	_set(position, chunk) {
++		const table = this.table;
++		const mask = table.length - 1;
++		const key = position + 1;
++		let slot = (Math.imul(position, 0x9e3779b1) >>> this.shift) << 1;
++
++		while (table[slot] !== key) {
++			if (table[slot] === 0) {
++				table[slot] = key;
++				table[slot + 1] = this.chunks.length;
++				this.chunks.push(chunk);
++				this._mark(position);
++
++				// at most half of the slots are used
++				if (4 * this.chunks.length > table.length) this._grow();
++				return;
++			}
++			slot = (slot + 2) & mask;
++		}
++
++		this.chunks[table[slot + 1]] = chunk;
++	}
++
++	_grow() {
++		const oldTable = this.table;
++		const table = (this.table = new Int32Array(2 * oldTable.length));
++		const mask = table.length - 1;
++		const shift = --this.shift;
++
++		for (let oldSlot = 0; oldSlot < oldTable.length; oldSlot += 2) {
++			const key = oldTable[oldSlot];
++			if (key === 0) continue;
++
++			let slot = (Math.imul(key - 1, 0x9e3779b1) >>> shift) << 1;
++			while (table[slot] !== 0) slot = (slot + 2) & mask;
++
++			table[slot] = key;
++			table[slot + 1] = oldTable[oldSlot + 1];
++		}
++	}
++
++	// whether a chunk starts or ends at position, which must not be out of bounds
++	_has(position) {
++		return (this.bits[position >>> 5] & (1 << position)) !== 0;
++	}
++
++	_mark(position) {
++		const bits = this.bits;
++		bits[position >>> 5] |= 1 << position;
++		bits[this.level1 + (position >>> 10)] |= 1 << (position >>> 5);
++		bits[this.level2 + (position >>> 15)] |= 1 << (position >>> 10);
++	}
++
++	// the closest position before the given one at which a chunk starts,
++	// where 0 < position <= length (there is always a chunk starting at 0)
++	_closestBefore(position) {
++		const bits = this.bits;
++
++		let i = position - 1;
++		let word = bits[i >>> 5] & (-1 >>> (~i & 31));
++
++		if (word === 0) {
++			// find the closest word before that is not zero
++			i = (i >>> 5) - 1;
++			let summary = bits[this.level1 + (i >>> 5)] & (-1 >>> (~i & 31));
++
++			if (summary === 0) {
++				i = (i >>> 5) - 1;
++				let j = this.level2 + (i >>> 5);
++				let top = bits[j] & (-1 >>> (~i & 31));
++				while (top === 0) top = bits[--j];
++
++				i = ((j - this.level2) << 5) + 31 - Math.clz32(top);
++				summary = bits[this.level1 + i];
++				i <<= 5;
++			}
++
++			i = (i & ~31) + 31 - Math.clz32(summary);
++			word = bits[i];
++			i <<= 5;
++		}
++
++		return (i & ~31) + 31 - Math.clz32(word);
++	}
++}
+diff --git a/src/MagicString.js b/src/MagicString.js
+index 2a6fe77..24489fc 100644
+--- a/src/MagicString.js
++++ b/src/MagicString.js
+@@ -1,5 +1,6 @@
+ import BitSet from './BitSet.js';
+ import Chunk from './Chunk.js';
++import ChunkIndex from './ChunkIndex.js';
+ import SourceMap from './SourceMap.js';
+ import guessIndent from './utils/guessIndent.js';
+ import getRelativePath from './utils/getRelativePath.js';
+@@ -27,8 +28,7 @@ export default class MagicString {
+ 			firstChunk: { writable: true, value: chunk },
+ 			lastChunk: { writable: true, value: chunk },
+ 			lastSearchedChunk: { writable: true, value: chunk },
+-			byStart: { writable: true, value: {} },
+-			byEnd: { writable: true, value: {} },
++			chunkIndex: { writable: true, value: new ChunkIndex(string.length) },
+ 			filename: { writable: true, value: options.filename },
+ 			indentExclusionRanges: { writable: true, value: options.indentExclusionRanges },
+ 			sourcemapLocations: { writable: true, value: new BitSet() },
+@@ -40,8 +40,17 @@ export default class MagicString {
+ 			Object.defineProperty(this, 'stats', { value: new Stats() });
+ 		}
+ 
+-		this.byStart[0] = chunk;
+-		this.byEnd[string.length] = chunk;
++		this.chunkIndex.add(chunk);
++	}
++
++	// the chunks used to be looked up in these objects, which are
++	// still provided in case anything inspects them
++	get byStart() {
++		return this.chunkIndex.toObjects().byStart;
++	}
++
++	get byEnd() {
++		return this.chunkIndex.toObjects().byEnd;
+ 	}
+ 
+ 	addSourcemapLocation(char) {
+@@ -62,7 +71,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this.chunkIndex.getEnd(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendLeft(content);
+@@ -81,7 +90,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byStart[index];
++		const chunk = this.chunkIndex.getStart(index);
+ 
+ 		if (chunk) {
+ 			chunk.appendRight(content);
+@@ -99,9 +108,14 @@ export default class MagicString {
+ 		let originalChunk = this.firstChunk;
+ 		let clonedChunk = (cloned.firstChunk = cloned.lastSearchedChunk = originalChunk.clone());
+ 
++		// moving or overwriting a range that ends before it starts
++		// can result in chunks that no longer cover the whole string
++		if (!this.chunkIndex.tiled || !this.chunkIndex.consistsOf(originalChunk)) {
++			cloned.chunkIndex.untile();
++		}
++
+ 		while (originalChunk) {
+-			cloned.byStart[clonedChunk.start] = clonedChunk;
+-			cloned.byEnd[clonedChunk.end] = clonedChunk;
++			cloned.chunkIndex.add(clonedChunk);
+ 
+ 			const nextOriginalChunk = originalChunk.next;
+ 			const nextClonedChunk = nextOriginalChunk && nextOriginalChunk.clone();
+@@ -135,6 +149,8 @@ export default class MagicString {
+ 
+ 		const sourceIndex = 0;
+ 		const names = Object.keys(this.storedNames);
++		const nameIndexes = new Map();
++		names.forEach((name, i) => nameIndexes.set(name, i));
+ 		const mappings = new Mappings(options.hires);
+ 
+ 		const locate = getLocator(this.original);
+@@ -153,7 +169,7 @@ export default class MagicString {
+ 					sourceIndex,
+ 					chunk.content,
+ 					loc,
+-					chunk.storeName ? names.indexOf(chunk.original) : -1
++					chunk.storeName && nameIndexes.has(chunk.original) ? nameIndexes.get(chunk.original) : -1
+ 				);
+ 			} else {
+ 				mappings.addUneditedChunk(sourceIndex, chunk, this.original, loc, this.sourcemapLocations);
+@@ -316,13 +332,13 @@ export default class MagicString {
+ 		this._split(end);
+ 		this._split(index);
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
++		const first = this.chunkIndex.getStart(start);
++		const last = this.chunkIndex.getEnd(end);
+ 
+ 		const oldLeft = first.previous;
+ 		const oldRight = last.next;
+ 
+-		const newRight = this.byStart[index];
++		const newRight = this.chunkIndex.getStart(index);
+ 		if (!newRight && last === this.lastChunk) return this;
+ 		const newLeft = newRight ? newRight.previous : this.lastChunk;
+ 
+@@ -387,13 +403,13 @@ export default class MagicString {
+ 			});
+ 		}
+ 
+-		const first = this.byStart[start];
+-		const last = this.byEnd[end];
++		const first = this.chunkIndex.getStart(start);
++		const last = this.chunkIndex.getEnd(end);
+ 
+ 		if (first) {
+ 			let chunk = first;
+ 			while (chunk !== last) {
+-				if (chunk.next !== this.byStart[chunk.end]) {
++				if (chunk.next !== this.chunkIndex.getStart(chunk.end)) {
+ 					throw new Error('Cannot overwrite across a split point');
+ 				}
+ 				chunk = chunk.next;
+@@ -428,7 +444,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byEnd[index];
++		const chunk = this.chunkIndex.getEnd(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependLeft(content);
+@@ -447,7 +463,7 @@ export default class MagicString {
+ 
+ 		this._split(index);
+ 
+-		const chunk = this.byStart[index];
++		const chunk = this.chunkIndex.getStart(index);
+ 
+ 		if (chunk) {
+ 			chunk.prependRight(content);
+@@ -473,14 +489,14 @@ export default class MagicString {
+ 		this._split(start);
+ 		this._split(end);
+ 
+-		let chunk = this.byStart[start];
++		let chunk = this.chunkIndex.getStart(start);
+ 
+ 		while (chunk) {
+ 			chunk.intro = '';
+ 			chunk.outro = '';
+ 			chunk.edit('');
+ 
+-			chunk = end > chunk.end ? this.byStart[chunk.end] : null;
++			chunk = end > chunk.end ? this.chunkIndex.getStart(chunk.end) : null;
+ 		}
+ 
+ 		if (DEBUG) this.stats.timeEnd('remove');
+@@ -587,17 +603,34 @@ export default class MagicString {
+ 	}
+ 
+ 	_split(index) {
+-		if (this.byStart[index] || this.byEnd[index]) return;
++		const chunkIndex = this.chunkIndex;
++		let chunk;
++
++		if (chunkIndex.tiled) {
++			if ((index | 0) === index) {
++				chunk = chunkIndex.getContaining(index);
++				if (!chunk) return;
++
++				if (DEBUG) this.stats.time('_split');
++
++				return this._splitChunk(chunk, index);
++			}
++
++			// anything but an integer is handled the way it used to be, as a property key
++			chunkIndex.untile();
++		}
++
++		if (chunkIndex.getStart(index) || chunkIndex.getEnd(index)) return;
+ 
+ 		if (DEBUG) this.stats.time('_split');
+ 
+-		let chunk = this.lastSearchedChunk;
++		chunk = this.lastSearchedChunk;
+ 		const searchForward = index > chunk.end;
+ 
+ 		while (chunk) {
+ 			if (chunk.contains(index)) return this._splitChunk(chunk, index);
+ 
+-			chunk = searchForward ? this.byStart[chunk.end] : this.byEnd[chunk.start];
++			chunk = searchForward ? chunkIndex.getStart(chunk.end) : chunkIndex.getEnd(chunk.start);
+ 		}
+ 	}
+ 
+@@ -612,9 +645,7 @@ export default class MagicString {
+ 
+ 		const newChunk = chunk.split(index);
+ 
+-		this.byEnd[index] = chunk;
+-		this.byStart[index] = newChunk;
+-		this.byEnd[newChunk.end] = newChunk;
++		this.chunkIndex.split(chunk, newChunk);
+ 
+ 		if (chunk === this.lastChunk) this.lastChunk = newChunk;
+ 
+@@ -665,6 +696,13 @@ export default class MagicString {
+ 		return this.trimStart(charType).trimEnd(charType);
+ 	}
+ 
++	_addTrimmedChunk(chunk, end) {
++		// an edited chunk may have been split outside of its original range
++		if (!(chunk.start < chunk.end && chunk.end < end)) this.chunkIndex.untile();
++
++		this.chunkIndex.split(chunk, chunk.next);
++	}
++
+ 	trimEndAborted(charType) {
+ 		const rx = new RegExp((charType || '\\s') + '+$');
+ 
+@@ -683,9 +721,7 @@ export default class MagicString {
+ 					this.lastChunk = chunk.next;
+ 				}
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._addTrimmedChunk(chunk, end);
+ 			}
+ 
+ 			if (aborted) return true;
+@@ -715,9 +751,7 @@ export default class MagicString {
+ 				// special case...
+ 				if (chunk === this.lastChunk) this.lastChunk = chunk.next;
+ 
+-				this.byEnd[chunk.end] = chunk;
+-				this.byStart[chunk.next.start] = chunk.next;
+-				this.byEnd[chunk.next.end] = chunk.next;
++				this._addTrimmedChunk(chunk, end);
+ 			}
+ 
+ 			if (aborted) return true;
+diff --git a/src/utils/Mappings.js b/src/utils/Mappings.js
+index c517e10..29a0d76 100644
+--- a/src/utils/Mappings.js
++++ b/src/utils/Mappings.js
+@@ -27,6 +27,11 @@ export default class Mappings {
+ 		let originalCharIndex = chunk.start;
+ 		let first = true;
+ 
++		// unless every character gets a segment, the ones that neither
++		// get a segment nor end a line do not have to be visited one by one
++		const end = chunk.end;
++		const skip = !this.hires && (originalCharIndex | 0) === originalCharIndex && (end | 0) === end;
++
+ 		while (originalCharIndex < chunk.end) {
+ 			if (this.hires || first || sourcemapLocations.has(originalCharIndex)) {
+ 				this.rawSegments.push([this.generatedCodeColumn, sourceIndex, loc.line, loc.column]);
+@@ -46,6 +51,16 @@ export default class Mappings {
+ 			}
+ 
+ 			originalCharIndex += 1;
++
++			if (skip && !first) {
++				const nextLocation = sourcemapLocations.next(originalCharIndex, end);
++				let next = originalCharIndex;
++				while (next < nextLocation && original.charCodeAt(next) !== 10) next += 1;
++
++				loc.column += next - originalCharIndex;
++				this.generatedCodeColumn += next - originalCharIndex;
++				originalCharIndex = next;
++			}
+ 		}
+ 
+ 		this.pending = null;
+@@ -54,16 +69,18 @@ export default class Mappings {
+ 	advance(str) {
+ 		if (!str) return;
+ 
+-		const lines = str.split('\n');
++		let lineStart = 0;
++		let lineEnd = str.indexOf('\n');
+ 
+-		if (lines.length > 1) {
+-			for (let i = 0; i < lines.length - 1; i++) {
+-				this.generatedCodeLine++;
+-				this.raw[this.generatedCodeLine] = this.rawSegments = [];
+-			}
++		while (lineEnd !== -1) {
++			this.generatedCodeLine++;
++			this.raw[this.generatedCodeLine] = this.rawSegments = [];
+ 			this.generatedCodeColumn = 0;
++
++			lineStart = lineEnd + 1;
++			lineEnd = str.indexOf('\n', lineStart);
+ 		}
+ 
+-		this.generatedCodeColumn += lines[lines.length - 1].length;
++		this.generatedCodeColumn += str.length - lineStart;
+ 	}
+ }

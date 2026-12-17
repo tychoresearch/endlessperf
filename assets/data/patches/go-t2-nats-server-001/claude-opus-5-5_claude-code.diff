@@ -1,0 +1,580 @@
+diff --git a/server/consumer.go b/server/consumer.go
+index 39f845c..7c9b681 100644
+--- a/server/consumer.go
++++ b/server/consumer.go
+@@ -467,6 +467,8 @@ type consumer struct {
+ 	ackSubjOld        string
+ 	ackSub            *subscription
+ 	ackReplyT         string
++	ackReplyPre       string // Prefix of ackReplyT, if it can be used to build replies without formatting.
++	ackReplyOldPre    string // Prefix of ackReplyOldT, if it can be used to build replies without formatting.
+ 	ackSubj           string
+ 	fcPreOld          string
+ 	fcSubjOld         string
+@@ -1443,6 +1445,10 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
+ 	o.fcSubjOld = fmt.Sprintf(jsFlowControl, cfg.Name, o.name)
+ 	preOld := fmt.Sprintf(jsAckT, mn, on)
+ 	o.ackReplyOldT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", preOld)
++	o.ackReplyOldPre = _EMPTY_
++	if !strings.Contains(preOld, "%") {
++		o.ackReplyOldPre = preOld
++	}
+ 	o.ackSubjOld = fmt.Sprintf(jsAckT+".*.*.*.*.*", cfg.Name, o.name)
+ 
+ 	// v2 format: $JS.(ACK|FC).<domain>.<accHash>.<stream>.<consumer>.etc.
+@@ -1450,6 +1456,10 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
+ 	o.fcSubj = fmt.Sprintf(jsFlowControlV2, domain, accHash, cfg.Name, o.name)
+ 	pre := fmt.Sprintf(jsAckTv2, dn, accHash, mn, on)
+ 	o.ackReplyT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", pre)
++	o.ackReplyPre = _EMPTY_
++	if !strings.Contains(pre, "%") {
++		o.ackReplyPre = pre
++	}
+ 	// Subscribe on this ack subject for v2, we require 11 tokens, but allow for more tokens/extension.
+ 	o.ackSubj = fmt.Sprintf(jsAckTv2+".*.*.*.*.>", domain, accHash, cfg.Name, o.name)
+ 
+@@ -5691,10 +5701,27 @@ func (o *consumer) sendIdleHeartbeat(subj string) {
+ }
+ 
+ func (o *consumer) ackReply(sseq, dseq, dc uint64, ts int64, pending uint64) string {
++	pre, t := o.ackReplyOldPre, o.ackReplyOldT
+ 	if o.useV2Ack {
+-		return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
+-	}
+-	return fmt.Sprintf(o.ackReplyOldT, dc, sseq, dseq, ts, pending)
++		pre, t = o.ackReplyPre, o.ackReplyT
++	}
++	if pre == _EMPTY_ {
++		return fmt.Sprintf(t, dc, sseq, dseq, ts, pending)
++	}
++	// Same as formatting the template, but avoids the overhead of fmt.
++	var _b [160]byte
++	b := append(_b[:0], pre...)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, dc, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, sseq, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, dseq, 10)
++	b = append(b, '.')
++	b = strconv.AppendInt(b, ts, 10)
++	b = append(b, '.')
++	b = strconv.AppendUint(b, pending, 10)
++	return string(b)
+ }
+ 
+ // Used mostly for testing. Sets max pending bytes for flow control setups.
+diff --git a/server/filestore.go b/server/filestore.go
+index 5fe536b..e119c01 100644
+--- a/server/filestore.go
++++ b/server/filestore.go
+@@ -3016,6 +3016,10 @@ loop:
+ 	return seq
+ }
+ 
++// Initial number of messages to linearly scan, and tree nodes to visit when intersecting
++// the subject state, when looking for the first message matching a sublist.
++const firstMatchingMultiMinBudget = 32
++
+ // Find the first matching message against a sublist.
+ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+ 	mb.mu.Lock()
+@@ -3044,115 +3048,159 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
+ 		start = seq
+ 	}
+ 	lseq := atomic.LoadUint64(&mb.last.seq)
++	if start > lseq {
++		return nil, didLoad, ErrStoreMsgNotFound
++	}
++	if sm == nil {
++		sm = new(StoreMsg)
++	}
+ 
+-	// If the FSS state has fewer entries than sequences in the linear scan,
+-	// then use intersection instead as likely going to be cheaper. This will
+-	// often be the case with high numbers of deletes, as well as a smaller
+-	// number of subjects in the block.
+-	if uint64(mb.fss.Size()) < lseq-start {
+-		// If there are no subject matches then this is effectively no-op.
+-		hseq := uint64(math.MaxUint64)
+-		var ierr error
+-		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
+-			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+-				// mb is already loaded into the cache so should be fast-ish.
+-				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+-					return false
+-				}
+-			}
+-			first := max(start, ss.First)
+-			if first > ss.Last || first >= hseq {
+-				// The start cutoff is after the last sequence for this subject,
+-				// or we think we already know of a subject with an earlier msg
+-				// than our first seq for this subject.
+-				return true
+-			}
+-			// Need messages loaded from here on out.
+-			if mb.cacheNotLoaded() {
+-				if ierr = mb.loadMsgsWithLock(); ierr != nil {
+-					return false
+-				}
+-				didLoad = true
+-			}
+-			if sm == nil {
+-				sm = new(StoreMsg)
+-			}
+-			if first == ss.First {
+-				// If the start floor is below where this subject starts then we can
+-				// short-circuit, avoiding needing to scan for the next message.
+-				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
+-					sm = fsm
+-					hseq = ss.First
+-				}
+-				return true
+-			}
+-			for seq := first; seq <= ss.Last; seq++ {
+-				// Otherwise we have a start floor that intersects where this subject
+-				// has messages in the block, so we need to walk up until we find a
+-				// message matching the subject.
+-				if mb.dmap.Exists(seq) {
+-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+-					// Instead we will update it only once in a defer.
+-					updateLLTS = true
+-					continue
+-				}
+-				llseq := mb.llseq
+-				fsm, err := mb.cacheLookup(seq, sm)
+-				if err != nil {
+-					continue
+-				}
+-				updateLLTS = false // cacheLookup already updated it.
+-				if sl.HasInterest(fsm.subj) {
+-					hseq = seq
+-					sm = fsm
+-					break
+-				}
+-				// If we are here we did not match, so put the llseq back.
+-				mb.llseq = llseq
++	// If our messages are not loaded and the FSS state has fewer entries than sequences
++	// in the linear scan, consult the FSS state first, as that may allow us to avoid
++	// loading the messages altogether if nothing in this block matches.
++	if mb.cacheNotLoaded() && uint64(mb.fss.Size()) < lseq-start {
++		fsm, expireOk, _, err := mb.firstMatchingMultiFss(sl, start, lseq, -1, sm, &didLoad, &updateLLTS)
++		if err == ErrStoreMsgNotFound {
++			return nil, didLoad, err
++		}
++		return fsm, expireOk, err
++	}
++
++	// Need messages loaded from here on out.
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return nil, false, err
++		}
++		didLoad = true
++	}
++
++	// We do not know upfront whether a linear scan or an intersection of the FSS state
++	// with the sublist will be cheaper. The linear scan stops at the first match, which
++	// is usually very close when the filters select a good part of the stream, whereas
++	// the cost of the intersection depends on the number of subjects in the block and how
++	// well the sublist prunes them. So alternate between the two with a doubling budget,
++	// keeping the progress of the linear scan, which bounds the cost to a small multiple
++	// of the cheaper of the two.
++	seq, budget := start, uint64(firstMatchingMultiMinBudget)
++	for {
++		end := lseq
++		if lseq-seq >= budget {
++			end = seq + budget - 1
++		}
++		if fsm, expireOk, err := mb.scanMatchingMulti(sl, seq, end, lseq, sm, &updateLLTS); err != ErrStoreMsgNotFound {
++			return fsm, expireOk, err
++		}
++		if end >= lseq {
++			break
++		}
++		seq = end + 1
++		fsm, expireOk, done, err := mb.firstMatchingMultiFss(sl, seq, lseq, int(min(budget/4, math.MaxInt32)), sm, &didLoad, &updateLLTS)
++		if done {
++			if err == ErrStoreMsgNotFound {
++				break
+ 			}
++			return fsm, expireOk, err
++		}
++		budget *= 2
++	}
++
++	return nil, didLoad, ErrStoreMsgNotFound
++}
++
++// Find the first message matching the sublist in [start, lseq] using the FSS state.
++// If budget is not negative and more than budget subject tree nodes would need to be
++// visited, this gives up and returns done as false.
++// Lock should be held.
++func (mb *msgBlock) firstMatchingMultiFss(sl *gsl.SimpleSublist, start, lseq uint64, budget int, sm *StoreMsg, didLoad, updateLLTS *bool) (*StoreMsg, bool, bool, error) {
++	// Lowest first sequence of a matching subject at or after start.
++	hseq := uint64(math.MaxUint64)
++	// Highest last sequence of matching subjects that have messages before start.
++	// For those we do not know where their first message at or after start is.
++	var scanEnd uint64
++	var needScan bool
++	var ierr error
++	cb := func(subj []byte, ss *SimpleState) bool {
++		if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
++			if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
++				return false
++			}
++		}
++		if start > ss.Last {
+ 			return true
+-		})
+-		if ierr != nil {
+-			return nil, false, ierr
+ 		}
+-		if hseq < uint64(math.MaxUint64) && sm != nil {
+-			return sm, didLoad && start == lseq, nil
++		if ss.First >= start {
++			hseq = min(hseq, ss.First)
++		} else {
++			needScan = true
++			scanEnd = max(scanEnd, ss.Last)
+ 		}
+-	} else {
+-		// Need messages loaded from here on out.
+-		if mb.cacheNotLoaded() {
+-			if err := mb.loadMsgsWithLock(); err != nil {
+-				return nil, false, err
+-			}
+-			didLoad = true
++		return true
++	}
++	if budget < 0 {
++		stree.IntersectGSL(mb.fss, sl, cb)
++	} else if !stree.IntersectGSLBudget(mb.fss, sl, budget, cb) {
++		return nil, false, false, nil
++	}
++	if ierr != nil {
++		return nil, false, true, ierr
++	}
++	// No subject matches.
++	if hseq > lseq && !needScan {
++		return nil, false, true, ErrStoreMsgNotFound
++	}
++	// Need messages loaded from here on out.
++	if mb.cacheNotLoaded() {
++		if err := mb.loadMsgsWithLock(); err != nil {
++			return nil, false, true, err
+ 		}
+-		if sm == nil {
+-			sm = new(StoreMsg)
++		*didLoad = true
++	}
++	if needScan {
++		// Walk up to the first known match, the first message we find matching any
++		// subject is the one we want.
++		end := min(scanEnd, hseq-1, lseq)
++		if fsm, expireOk, err := mb.scanMatchingMulti(sl, start, end, lseq, sm, updateLLTS); err != ErrStoreMsgNotFound {
++			return fsm, expireOk, true, err
+ 		}
++	}
++	if hseq > lseq {
++		return nil, false, true, ErrStoreMsgNotFound
++	}
++	// This should match at hseq, but scan from there in case it does not.
++	fsm, expireOk, err := mb.scanMatchingMulti(sl, hseq, lseq, lseq, sm, updateLLTS)
++	return fsm, expireOk, true, err
++}
+ 
+-		for seq := start; seq <= lseq; seq++ {
+-			if mb.dmap.Exists(seq) {
+-				// Optimisation to avoid calling cacheLookup which hits time.Now().
+-				// Instead we will update it only once in a defer.
+-				updateLLTS = true
+-				continue
+-			}
+-			llseq := mb.llseq
+-			fsm, err := mb.cacheLookup(seq, sm)
+-			if err != nil {
+-				continue
+-			}
+-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-			updateLLTS = false // cacheLookup already updated it.
+-			if sl.HasInterest(fsm.subj) {
++// Linearly scan for the first message matching the sublist in [start, end].
++// Messages need to be loaded.
++// Lock should be held.
++func (mb *msgBlock) scanMatchingMulti(sl *gsl.SimpleSublist, start, end, lseq uint64, sm *StoreMsg, updateLLTS *bool) (*StoreMsg, bool, error) {
++	// Scratch space to check subjects without copying each message.
++	var tsm StoreMsg
++	for seq := start; seq <= end; seq++ {
++		if mb.dmap.Exists(seq) {
++			// Optimisation to avoid calling cacheLookup which hits time.Now().
++			// Instead we will update it only once in a defer.
++			*updateLLTS = true
++			continue
++		}
++		llseq := mb.llseq
++		subj, err := mb.cacheLookupSubj(seq, &tsm)
++		if err != nil {
++			continue
++		}
++		*updateLLTS = false // cacheLookup already updated it.
++		if sl.HasInterest(subj) {
++			// Now load a copy for the caller.
++			if fsm, err := mb.cacheLookup(seq, sm); err == nil {
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+ 				return fsm, expireOk, nil
+ 			}
+-			// If we are here we did not match, so put the llseq back.
+-			mb.llseq = llseq
+ 		}
++		// If we are here we did not match, so put the llseq back.
++		mb.llseq = llseq
+ 	}
+-
+-	return nil, didLoad, ErrStoreMsgNotFound
++	return nil, false, ErrStoreMsgNotFound
+ }
+ 
+ // Find the first matching message.
+@@ -3276,6 +3324,8 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
+ 	if sm == nil {
+ 		sm = new(StoreMsg)
+ 	}
++	// Scratch space to check subjects without copying each message.
++	var tsm StoreMsg
+ 
+ 	for seq := fseq; seq <= lseq; seq++ {
+ 		if mb.dmap.Exists(seq) {
+@@ -3285,7 +3335,20 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
+ 			continue
+ 		}
+ 		llseq := mb.llseq
+-		fsm, err := mb.cacheLookup(seq, sm)
++		if isAll {
++			fsm, err := mb.cacheLookup(seq, sm)
++			if err != nil {
++				if err == errPartialCache || err == errNoCache {
++					return nil, false, err
++				}
++				continue
++			}
++			updateLLTS = false // cacheLookup already updated it.
++			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++			return fsm, expireOk, nil
++		}
++		// Check the subject first to avoid copying messages that do not match.
++		subj, err := mb.cacheLookupSubj(seq, &tsm)
+ 		if err != nil {
+ 			if err == errPartialCache || err == errNoCache {
+ 				return nil, false, err
+@@ -3293,14 +3356,14 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
+ 			continue
+ 		}
+ 		updateLLTS = false // cacheLookup already updated it.
+-		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+-		if isAll {
+-			return fsm, expireOk, nil
+-		}
+-		if wc && isMatch(sm.subj) {
+-			return fsm, expireOk, nil
+-		} else if !wc && fsm.subj == filter {
+-			return fsm, expireOk, nil
++		if (wc && isMatch(subj)) || (!wc && subj == filter) {
++			fsm, err := mb.cacheLookup(seq, sm)
++			if err == nil {
++				expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
++				return fsm, expireOk, nil
++			} else if err == errPartialCache || err == errNoCache {
++				return nil, false, err
++			}
+ 		}
+ 		// If we are here we did not match, so put the llseq back.
+ 		mb.llseq = llseq
+@@ -9243,6 +9306,39 @@ func (mb *msgBlock) cacheLookup(seq uint64, sm *StoreMsg) (*StoreMsg, error) {
+ 	return mb.cacheLookupEx(seq, sm, true)
+ }
+ 
++// Will return the subject for the message at seq from the cache, without copying,
++// so it is only valid while the lock is held. Used when scanning for matches.
++// Lock should be held.
++func (mb *msgBlock) cacheLookupSubj(seq uint64, tsm *StoreMsg) (string, error) {
++	// Fast path for when the checksum has already been checked for this message.
++	if c := mb.cache; c != nil && c.fseq > 0 && seq >= c.fseq &&
++		seq >= atomic.LoadUint64(&mb.first.seq) && seq <= atomic.LoadUint64(&mb.last.seq) && !mb.dmap.Exists(seq) {
++		if slot := seq - c.fseq; slot < uint64(len(c.idx)) {
++			if bi := c.idx[slot]; bi != dbit && bi&cbit != 0 {
++				ri := int(bi &^ cbit)
++				if ri+msgHdrSize <= len(c.buf) {
++					hdr := c.buf[ri : ri+msgHdrSize]
++					si := ri + msgHdrSize
++					se := si + int(binary.LittleEndian.Uint16(hdr[20:]))
++					if binary.LittleEndian.Uint64(hdr[4:]) == seq && se <= len(c.buf) {
++						// Same tracking as in cacheLookupEx.
++						if mb.llseq == 0 || seq < mb.llseq || seq == mb.llseq+1 || seq == mb.llseq-1 {
++							mb.llseq = seq
++						}
++						mb.llts = ats.AccessTime()
++						return bytesToString(c.buf[si:se]), nil
++					}
++				}
++			}
++		}
++	}
++	fsm, err := mb.cacheLookupNoCopy(seq, tsm)
++	if err != nil {
++		return _EMPTY_, err
++	}
++	return fsm.subj, nil
++}
++
+ // Will do a lookup from cache.
+ // This will NOT copy the msg from the cache.
+ // Lock should be held.
+diff --git a/server/gsl/gsl.go b/server/gsl/gsl.go
+index f92fec6..42a870c 100644
+--- a/server/gsl/gsl.go
++++ b/server/gsl/gsl.go
+@@ -17,6 +17,7 @@ import (
+ 	"errors"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ )
+ 
+ // Sublist is a routing mechanism to handle subject distribution and
+@@ -58,6 +59,13 @@ type GenericSublist[T comparable] struct {
+ 	sync.RWMutex
+ 	root  *level[T]
+ 	count uint32
++	// Result of MatchesSingleFilter, computed on demand and reset on any change.
++	sf atomic.Pointer[singleFilterResult]
++}
++
++type singleFilterResult struct {
++	filter string
++	ok     bool
+ }
+ 
+ // A node contains subscriptions and a pointer to the next level.
+@@ -91,6 +99,7 @@ func NewSublist[T comparable]() *GenericSublist[T] {
+ // Insert adds a subscription into the sublist
+ func (s *GenericSublist[T]) Insert(subject string, value T) error {
+ 	s.Lock()
++	s.sf.Store(nil)
+ 
+ 	var sfwc bool
+ 	var n *node[T]
+@@ -187,33 +196,40 @@ func (s *GenericSublist[T]) MatchesSingleFilter() (string, bool) {
+ 	}
+ 	s.RLock()
+ 	defer s.RUnlock()
+-	return singleFilter(s.root, _EMPTY_)
++	// Changes reset this while holding the write lock, so it can not be stale.
++	if r := s.sf.Load(); r != nil {
++		return r.filter, r.ok
++	}
++	filter, ok := singleFilter(s.root, _EMPTY_)
++	s.sf.Store(&singleFilterResult{filter, ok})
++	return filter, ok
+ }
+ 
+ func singleFilter[T comparable](l *level[T], filter string) (string, bool) {
+ 	if l == nil {
+ 		return filter, filter != _EMPTY_
+ 	}
+-	if len(l.nodes) > 1 {
+-		return _EMPTY_, false
+-	}
+-	var next *node[T]
+-	branches := 0
++	// Check the number of branches first, avoiding iterating the nodes if not needed.
++	branches := len(l.nodes)
+ 	if l.pwc != nil {
+-		next = l.pwc
+ 		branches++
+ 	}
+ 	if l.fwc != nil {
+-		next = l.fwc
+-		branches++
+-	}
+-	for _, n := range l.nodes {
+-		next = n
+ 		branches++
+ 	}
+ 	if branches != 1 {
+ 		return _EMPTY_, false
+ 	}
++	var next *node[T]
++	if l.pwc != nil {
++		next = l.pwc
++	} else if l.fwc != nil {
++		next = l.fwc
++	} else {
++		for _, n := range l.nodes {
++			next = n
++		}
++	}
+ 	for _, subj := range next.subs {
+ 		filter = subj
+ 		break
+@@ -370,6 +386,7 @@ func (s *GenericSublist[T]) remove(subject string, value T, shouldLock bool) err
+ 		s.Lock()
+ 		defer s.Unlock()
+ 	}
++	s.sf.Store(nil)
+ 
+ 	var sfwc bool
+ 	var n *node[T]
+diff --git a/server/stree/stree.go b/server/stree/stree.go
+index c503adf..006e3f5 100644
+--- a/server/stree/stree.go
++++ b/server/stree/stree.go
+@@ -518,6 +518,48 @@ func _intersectGSL[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSubl
+ 	return true
+ }
+ 
++// IntersectGSLBudget is like IntersectGSL, but will give up once more than budget
++// nodes of the tree have been visited. Returns false if the walk was abandoned due
++// to the budget being exhausted, in which case the callbacks made are incomplete.
++// A callback returning false stops the walk early but is not considered a failure.
++func IntersectGSLBudget[T any, SL comparable](t *SubjectTree[T], sl *gsl.GenericSublist[SL], budget int, cb func(subject []byte, val *T) bool) bool {
++	if t == nil || t.root == nil || sl == nil {
++		return true
++	}
++	var _pre [256]byte
++	_intersectGSLBudget(t.root, _pre[:0], sl, &budget, cb)
++	return budget >= 0
++}
++
++func _intersectGSLBudget[T any, SL comparable](n node, pre []byte, sl *gsl.GenericSublist[SL], budget *int, cb func(subject []byte, val *T) bool) bool {
++	if *budget--; *budget < 0 {
++		return false
++	}
++	if n.isLeaf() {
++		ln := n.(*leaf[T])
++		subj := append(pre, ln.suffix...)
++		if sl.HasInterest(bytesToString(subj)) {
++			return cb(subj, &ln.value)
++		}
++		return true
++	}
++	bn := n.base()
++	pre = append(pre, bn.prefix...)
++	for _, cn := range n.children() {
++		if cn == nil {
++			continue
++		}
++		subj := append(pre, cn.path()...)
++		if !hasInterestForTokens(sl, subj, len(pre)) {
++			continue
++		}
++		if !_intersectGSLBudget(cn, pre, sl, budget, cb) {
++			return false
++		}
++	}
++	return true
++}
++
+ // The subject tree can return partial tokens so we need to check starting interest
+ // only from whole tokens when we encounter a tsep.
+ func hasInterestForTokens[SL comparable](sl *gsl.GenericSublist[SL], subj []byte, since int) bool {

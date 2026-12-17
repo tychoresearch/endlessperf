@@ -1,0 +1,313 @@
+diff --git a/src/diff/base.js b/src/diff/base.js
+index b11e7e5..5cbf15b 100644
+--- a/src/diff/base.js
++++ b/src/diff/base.js
+@@ -1,5 +1,42 @@
+ export default function Diff() {}
+ 
++// Sentinel kept in the diagonal position tables for a diagonal that currently has no
++// live path (pruned, or not reachable at that edit length). Real positions are >= -1
++// because newPos starts at -1.
++const NO_PATH = -2;
++
++// Scaling factor for when the tokens are interned to integer codes (see diff below).
++// By edit length d the search has visited about d^2 diagonals, so interning once
++// d^2 reaches the token count (times this factor) keeps the O(N) interning pass
++// amortized against the scanning work it accelerates.
++const INTERN_VISITS_PER_TOKEN = 2;
++
++// Canonical key for the base equality with neither a comparator nor ignoreCase: token
++// identity, i.e. exactly what `left === right` tests.
++function identityKey(token) {
++  return token;
++}
++
++// Maps tokens to integer codes so that two tokens compare equal under `equals` exactly
++// when their codes match, letting the hot scan compare integers instead of tokens.
++// Returns null when the tokens cannot be encoded (a NaN key would collide in the map).
++function encodeTokens(tokens, keyOf, self, ids) {
++  const codes = new Int32Array(tokens.length);
++  for (let i = 0; i < tokens.length; i++) {
++    const key = keyOf.call(self, tokens[i]);
++    if (key !== key) {
++      return null;
++    }
++    let id = ids.get(key);
++    if (id === undefined) {
++      id = ids.size;
++      ids.set(key, id);
++    }
++    codes[i] = id;
++  }
++  return codes;
++}
++
+ Diff.prototype = {
+   diff(oldString, newString, options = {}) {
+     let callback = options.callback;
+@@ -34,55 +71,229 @@ Diff.prototype = {
+       maxEditLength = Math.min(maxEditLength, options.maxEditLength);
+     }
+ 
+-    let bestPath = [{ newPos: -1, components: [] }];
++    let equals = this.equals;
++
++    // Intern the tokens to integer codes when token equality is decided by a canonical
++    // key, i.e. the base equality with no comparator and no ignoreCase (plain ===).
++    // With codes the innermost scan compares integers instead of tokens, which matters
++    // because that scan runs O(D^2) times on inputs with many scattered differences.
++    // The cost is O(N) on top of a search that may only do O(D^2) visits, so interning
++    // only pays once the edit distance is large; it is therefore deferred until the
++    // search has done enough work.
++    let newCodes = null, oldCodes = null;
++    let canIntern = !options.comparator
++        && equals === Diff.prototype.equals
++        && !options.ignoreCase;
++    let internTokens = canIntern ? function() {
++      let ids = new Map();
++      oldCodes = encodeTokens(oldString, identityKey, self, ids);
++      newCodes = encodeTokens(newString, identityKey, self, ids);
++      if (!oldCodes || !newCodes) {
++        oldCodes = newCodes = null;
++      }
++      internTokens = null;
++    } : null;
++    // Edit length at which interning happens: by edit length d the search has
++    // visited about d^2 diagonals, so once that reaches the total token count
++    // (scaled by INTERN_VISITS_PER_TOKEN) the O(N) interning pass is amortized by
++    // the scanning work it accelerates. Pairs whose edit distance stays below this
++    // never pay for interning at all.
++    let internAfterD = Math.ceil(Math.sqrt(INTERN_VISITS_PER_TOKEN * (newLen + oldLen)));
++
++    // The seed scan and any scan without codes go through the (possibly overridden)
++    // equality; with codes the scan below compares the codes directly.
++    let strictScan = equals === Diff.prototype.equals && !options.comparator && !options.ignoreCase;
++
++    // Myers' greedy search: for every edit length d it finds the furthest reaching
++    // path on each diagonal k. The furthest reaching position of diagonal k at edit
++    // length d is kept in one flat Int32Array: row d starts at offset d * (d + 4)
++    // and holds 2 * d + 5 entries, entry for diagonal k at start + k + d + 2. Two
++    // slots at each end pad the row so that the neighbouring reads the next edit
++    // length makes (diagonals k - 1 and k + 1 of the previous row) always land in
++    // bounds and read NO_PATH exactly where no path exists; no bounds clamping is
++    // needed in the hot loop. Rows are never freed until the diff completes, which
++    // is what lets collectComponents() replay the winning path afterwards.
++    // Grown on demand by ensureCapacity below. The capacity needed is driven by
++    // the edit distance actually reached, not by maxEditLength: a search that ends
++    // at edit distance D uses rowStart(D) + 2D + 5 entries, which stays small even
++    // when the inputs are huge but nearly identical.
++    let positions = new Int32Array(1024).fill(NO_PATH);
++
++    // Offset of row d within `positions`; the row needs 2 * d + 5 entries.
++    function rowStart(d) {
++      return d * (d + 4);
++    }
++
++    // Grows `positions` to hold at least `size` entries, preserving the rows
++    // recorded so far. Slots a row never writes (a pruned diagonal, or padding)
++    // must read NO_PATH, and a fresh Int32Array zero-fills, so the extension is
++    // explicitly filled with the sentinel before use. Growth is geometric.
++    function ensureCapacity(size) {
++      if (size <= positions.length) {
++        return;
++      }
++      let grown = new Int32Array(Math.max(size, positions.length * 2));
++      grown.set(positions);
++      grown.fill(NO_PATH, positions.length);
++      positions = grown;
++    }
+ 
+     // Seed editLength = 0, i.e. the content starts with the same values
+-    let oldPos = this.extractCommon(bestPath[0], newString, oldString, 0);
+-    if (bestPath[0].newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
++    let seed = { newPos: -1, components: [] };
++    let oldPos = this.extractCommon(seed, newString, oldString, 0);
++    positions[2] = seed.newPos;
++    if (seed.newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+       // Identity per the equality and tokenizer
+       return done([{value: this.join(newString), count: newString.length}]);
+     }
+ 
++    // Rebuilds the components of the winning path by walking the diagonal tables
++    // backwards from the point where both strings were exhausted. The branch each
++    // step took is re-derived from the stored positions, which is exactly the
++    // decision the search made live: every step extends a path from diagonalPath - 1
++    // (an insertion) or diagonalPath + 1 (a deletion) and then runs along the equal
++    // tokens of its diagonal, so the flattened steps reproduce the component
++    // sequence the search would have assembled along that path, with runs of the
++    // same kind merging into a single component.
++    function collectComponents(finalD, finalDiagonal) {
++      // Steps recorded backwards, three numbers each:
++      // [removed?, start position in newString, end position in newString].
++      let backwards = [];
++      let diagonal = finalDiagonal;
++      for (let d = finalD; d >= 1; d--) {
++        // Row d - 1 holds diagonals -(d-1) .. d-1; reads for diagonal k at distance
++        // 2 land on the padding slots (NO_PATH) whenever k was out of that range.
++        // Entry for diagonal q of row r sits at rowStart(r) + q + r + 2.
++        let start = rowStart(d - 1);
++        let addPos = positions[start + diagonal + d],
++            removePos = positions[start + diagonal + d + 2];
++
++        let canAdd = addPos !== NO_PATH && addPos + 1 < newLen,
++            oldPos = (removePos !== NO_PATH ? removePos : 0) - diagonal,
++            canRemove = removePos !== NO_PATH && 0 <= oldPos && oldPos < oldLen;
++
++        let startPos, removed, endPos = positions[rowStart(d) + diagonal + d + 2];
++        if (!canAdd || (canRemove && addPos < removePos)) {
++          // Branched from the diagonal above: one token of the old string dropped.
++          startPos = removePos;
++          removed = true;
++          diagonal += 1;
++        } else {
++          // Branched from the diagonal below: one token of the new string inserted.
++          startPos = addPos + 1;
++          removed = false;
++          diagonal -= 1;
++        }
++        backwards.push(removed, startPos, endPos);
++      }
++
++      let components = [];
++      let leadingCommon = positions[2] + 1;
++      if (leadingCommon > 0) {
++        components.push({count: leadingCommon});
++      }
++      for (let i = backwards.length - 3; i >= 0; i -= 3) {
++        let removed = backwards[i],
++            startPos = backwards[i + 1],
++            commonCount = backwards[i + 2] - startPos;
++
++        let last = components[components.length - 1];
++        if (removed) {
++          if (last && last.removed === true) {
++            last.count += 1;
++          } else {
++            components.push({count: 1, added: undefined, removed: true});
++          }
++        } else {
++          if (last && last.added === true) {
++            last.count += 1;
++          } else {
++            components.push({count: 1, added: true, removed: undefined});
++          }
++        }
++        if (commonCount > 0) {
++          components.push({count: commonCount});
++        }
++      }
++
++      return components;
++    }
++
+     // Main worker method. checks all permutations of a given edit length for acceptance.
+     function execEditLength() {
+-      for (let diagonalPath = -1 * editLength; diagonalPath <= editLength; diagonalPath += 2) {
+-        let basePath;
+-        let addPath = bestPath[diagonalPath - 1],
+-            removePath = bestPath[diagonalPath + 1],
+-            oldPos = (removePath ? removePath.newPos : 0) - diagonalPath;
+-        if (addPath) {
+-          // No one else is going to attempt to use this value, clear it
+-          bestPath[diagonalPath - 1] = undefined;
+-        }
++      let d = editLength;
++      // Row d is grown in place by writing only the diagonals that get a path; the
++      // padding slots at each end of every row are reset to NO_PATH here so that
++      // reads of neighbouring rows next edit length miss correctly.
++      let start = rowStart(d),
++          prevStart = rowStart(d - 1);
++      if (d === internAfterD && internTokens !== null) {
++        internTokens();
++      }
++      ensureCapacity(start + 2 * d + 5);
++      positions[start] = NO_PATH;
++      positions[start + 1] = NO_PATH;
++      let rowEnd = start + 2 * d + 4;
++      positions[rowEnd] = NO_PATH;
++      if (rowEnd + 1 < positions.length) {
++        positions[rowEnd + 1] = NO_PATH;
++      }
++
++      // The scan below either compares interned codes (Int32Arrays) or the tokens
++      // themselves through the possibly overridden equality. Selecting the operand
++      // arrays once per edit length keeps the innermost loop free of that decision.
++      let scanNew = newCodes !== null ? newCodes : newString,
++          scanOld = oldCodes !== null ? oldCodes : oldString,
++          scanEquals = strictScan ? null : equals,
++          scanSelf = strictScan ? null : self;
+ 
+-        let canAdd = addPath && addPath.newPos + 1 < newLen,
+-            canRemove = removePath && 0 <= oldPos && oldPos < oldLen;
++      for (let diagonalPath = -d; diagonalPath <= d; diagonalPath += 2) {
++        // The two furthest reaching paths of the previous edit length that can feed
++        // this diagonal: arrival by insertion (diagonalPath - 1) and by deletion
++        // (diagonalPath + 1). Out-of-range diagonals read the row's padding.
++        let addPos = positions[prevStart + diagonalPath + d],
++            removePos = positions[prevStart + diagonalPath + d + 2];
++
++        let canAdd = addPos !== NO_PATH && addPos + 1 < newLen,
++            oldPos = (removePos !== NO_PATH ? removePos : 0) - diagonalPath,
++            canRemove = removePos !== NO_PATH && 0 <= oldPos && oldPos < oldLen;
+         if (!canAdd && !canRemove) {
+-          // If this path is a terminal then prune
+-          bestPath[diagonalPath] = undefined;
++          // If this path is a terminal then prune (the row already holds NO_PATH)
+           continue;
+         }
+ 
+         // Select the diagonal that we want to branch from. We select the prior
+         // path whose position in the new string is the farthest from the origin
+         // and does not pass the bounds of the diff graph
+-        if (!canAdd || (canRemove && addPath.newPos < removePath.newPos)) {
+-          basePath = clonePath(removePath);
+-          self.pushComponent(basePath.components, undefined, true);
++        let newPos;
++        if (!canAdd || (canRemove && addPos < removePos)) {
++          newPos = removePos;
+         } else {
+-          basePath = addPath; // No need to clone, we've pulled it from the list
+-          basePath.newPos++;
+-          self.pushComponent(basePath.components, true, undefined);
++          newPos = addPos + 1;
+         }
+ 
+-        oldPos = self.extractCommon(basePath, newString, oldString, diagonalPath);
++        // Follow the diagonal for as long as the two strings agree, extending the
++        // furthest reaching path. This is extractCommon inlined so that the token
++        // comparison can skip the per-call options lookups.
++        let oldP = newPos - diagonalPath;
++        if (scanEquals !== null) {
++          while (newPos + 1 < newLen && oldP + 1 < oldLen
++              && scanEquals.call(scanSelf, newString[newPos + 1], oldString[oldP + 1])) {
++            newPos++;
++            oldP++;
++          }
++        } else {
++          while (newPos + 1 < newLen && oldP + 1 < oldLen
++              && scanNew[newPos + 1] === scanOld[oldP + 1]) {
++            newPos++;
++            oldP++;
++          }
++        }
++        positions[start + diagonalPath + d + 2] = newPos;
+ 
+         // If we have hit the end of both strings, then we are done
+-        if (basePath.newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+-          return done(buildValues(self, basePath.components, newString, oldString, self.useLongestToken));
+-        } else {
+-          // Otherwise track this path as a potential candidate and continue.
+-          bestPath[diagonalPath] = basePath;
++        if (newPos + 1 >= newLen && oldP + 1 >= oldLen) {
++          return done(buildValues(self, collectComponents(d, diagonalPath), newString, oldString, self.useLongestToken));
+         }
+       }
+ 
+@@ -229,7 +440,3 @@ function buildValues(diff, components, newString, oldString, useLongestToken) {
+ 
+   return components;
+ }
+-
+-function clonePath(path) {
+-  return { newPos: path.newPos, components: path.components.slice(0) };
+-}

@@ -1,0 +1,317 @@
+diff --git a/okio/src/commonMain/kotlin/okio/Buffer.kt b/okio/src/commonMain/kotlin/okio/Buffer.kt
+index eec1bb9..462c677 100644
+--- a/okio/src/commonMain/kotlin/okio/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/Buffer.kt
+@@ -15,6 +15,8 @@
+  */
+ package okio
+ 
++import okio.internal.SegmentIndex
++
+ /**
+  * A collection of bytes in memory.
+  *
+@@ -31,6 +33,16 @@ package okio
+ expect class Buffer() : BufferedSource, BufferedSink {
+   internal var head: Segment?
+ 
++  /** A lazily-built index of this buffer's segments, used to accelerate random access. */
++  internal var segmentIndex: SegmentIndex?
++
++  /**
++   * The number of consecutive lookups that missed [segmentIndex]. The index is only built after
++   * two misses in a row, so a buffer that is mutated between every lookup doesn't pay to rebuild
++   * the index over and over.
++   */
++  internal var segmentIndexMissCount: Int
++
+   var size: Long
+     internal set
+ 
+diff --git a/okio/src/commonMain/kotlin/okio/Util.kt b/okio/src/commonMain/kotlin/okio/Util.kt
+index 9e6e9c5..c014ac9 100644
+--- a/okio/src/commonMain/kotlin/okio/Util.kt
++++ b/okio/src/commonMain/kotlin/okio/Util.kt
+@@ -87,7 +87,15 @@ internal inline fun minOf(a: Long, b: Int): Long = minOf(a, b.toLong())
+ @Suppress("NOTHING_TO_INLINE") // Syntactic sugar.
+ internal inline fun minOf(a: Int, b: Long): Long = minOf(a.toLong(), b)
+ 
+-internal fun arrayRangeEquals(
++internal expect fun arrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean
++
++internal fun commonArrayRangeEquals(
+   a: ByteArray,
+   aOffset: Int,
+   b: ByteArray,
+diff --git a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+index ccb92bb..6366de8 100644
+--- a/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
++++ b/okio/src/commonMain/kotlin/okio/internal/Buffer.kt
+@@ -20,6 +20,7 @@
+ 
+ package okio.internal
+ 
++import kotlin.jvm.JvmField
+ import kotlin.jvm.JvmName
+ import okio.ArrayIndexOutOfBoundsException
+ import okio.Buffer
+@@ -82,6 +83,99 @@ internal fun rangeEquals(
+   return true
+ }
+ 
++/**
++ * Buffers with at least this many bytes may build a [SegmentIndex] to speed up repeated random
++ * access. Smaller buffers are cheap to traverse and don't benefit enough to justify the index.
++ */
++internal const val SEGMENT_INDEX_THRESHOLD = 64L * 1024
++
++/**
++ * An immutable snapshot of a buffer's segment list, used to find the segment that contains a byte
++ * offset without walking the linked list. It is discarded whenever the buffer's head, tail, or size
++ * changes.
++ */
++internal class SegmentIndex(
++  @JvmField val head: Segment?,
++  @JvmField val tail: Segment?,
++  @JvmField val size: Long,
++  @JvmField val segments: Array<Segment>,
++  @JvmField val offsets: LongArray,
++) {
++  /** Returns the index of the segment that contains [offset]. */
++  fun find(offset: Long): Int {
++    var lo = 0
++    var hi = offsets.size - 1
++    while (lo < hi) {
++      val mid = (lo + hi + 1) ushr 1
++      if (offsets[mid] <= offset) lo = mid else hi = mid - 1
++    }
++    return lo
++  }
++
++  /** Returns true if the segment at [index] is still linked between its indexed neighbours. */
++  fun isEntryValid(index: Int): Boolean {
++    val segment = segments[index]
++    val prev = if (index == 0) tail else segments[index - 1]
++    val next = if (index == segments.size - 1) head else segments[index + 1]
++    return segment.prev === prev && segment.next === next
++  }
++}
++
++/** Walks the segment list and returns an index of it, or null if this buffer is empty. */
++internal fun Buffer.buildSegmentIndex(): SegmentIndex? {
++  val head = head ?: return null
++  val segments = ArrayList<Segment>()
++  var s: Segment = head
++  do {
++    segments.add(s)
++    s = s.next!!
++  } while (s !== head)
++
++  val segmentArray = segments.toTypedArray()
++  val offsets = LongArray(segmentArray.size)
++  var offset = 0L
++  for (i in segmentArray.indices) {
++    val segment = segmentArray[i]
++    offsets[i] = offset
++    offset += (segment.limit - segment.pos).toLong()
++  }
++
++  val result = SegmentIndex(head, head.prev, size, segmentArray, offsets)
++  segmentIndex = result
++  return result
++}
++
++/**
++ * Like [seek], but uses (and lazily builds) a [SegmentIndex] to find the segment containing
++ * [fromIndex] in O(log n) time.
++ */
++internal inline fun <T> Buffer.seekIndexed(
++  fromIndex: Long,
++  lambda: (Segment?, Long) -> T,
++): T {
++  if (size >= SEGMENT_INDEX_THRESHOLD && fromIndex >= 0L && fromIndex < size) {
++    var index = segmentIndex
++    if (index != null &&
++      index.head === head &&
++      index.tail === head?.prev &&
++      index.size == size
++    ) {
++      val i = index.find(fromIndex)
++      if (index.isEntryValid(i)) {
++        return lambda(index.segments[i], index.offsets[i])
++      }
++    }
++
++    index = buildSegmentIndex()
++    if (index != null) {
++      val i = index.find(fromIndex)
++      return lambda(index.segments[i], index.offsets[i])
++    }
++  }
++
++  return seek(fromIndex, lambda)
++}
++
+ internal fun Buffer.readUtf8Line(newline: Long): String {
+   return when {
+     newline > 0 && this[newline - 1] == '\r'.code.toByte() -> {
+@@ -1401,12 +1495,27 @@ internal inline fun Buffer.commonRangeEquals(
+   ) {
+     return false
+   }
+-  for (i in 0 until byteCount) {
+-    if (this[offset + i] != bytes[bytesOffset + i]) {
+-      return false
++  if (byteCount == 0) return true
++
++  // Seek once to the first segment, then compare whole contiguous runs of bytes. This avoids
++  // walking the segment list from the head for every byte.
++  return seekIndexed(offset) { s, segmentOffset ->
++    var s = s!!
++    var pos = s.pos + (offset - segmentOffset).toInt()
++    var i = bytesOffset
++    val limit = bytesOffset + byteCount
++    while (i < limit) {
++      if (pos == s.limit) {
++        s = s.next!!
++        pos = s.pos
++      }
++      val runCount = minOf(s.limit - pos, limit - i)
++      if (!bytes.rangeEquals(i, s.data, pos, runCount)) return@seekIndexed false
++      pos += runCount
++      i += runCount
+     }
++    true
+   }
+-  return true
+ }
+ 
+ internal inline fun Buffer.commonEquals(other: Any?): Boolean {
+@@ -1606,6 +1715,9 @@ internal inline fun UnsafeCursor.commonSeek(offset: Long): Int {
+     if (buffer.head === next) {
+       buffer.head = unsharedNext
+     }
++    // This replaces a segment in the middle of the list without changing the buffer's head,
++    // tail, or size. Invalidate the index so it doesn't refer to the removed segment.
++    buffer.segmentIndex = null
+     next = next.push(unsharedNext)
+     next.prev!!.pop()
+   }
+diff --git a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+index a95b242..963938d 100644
+--- a/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
++++ b/okio/src/jvmMain/kotlin/okio/-JvmPlatform.kt
+@@ -16,6 +16,7 @@
+  */
+ package okio
+ 
++import java.nio.ByteBuffer
+ import java.util.concurrent.locks.ReentrantLock
+ import kotlin.concurrent.withLock as jvmWithLock
+ import kotlin.contracts.InvocationKind
+@@ -25,6 +26,27 @@ internal actual fun ByteArray.toUtf8String(): String = String(this, Charsets.UTF
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = toByteArray(Charsets.UTF_8)
+ 
++internal actual fun arrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean {
++  // Byte-by-byte is faster for very short ranges because it avoids the ByteBuffer setup.
++  if (byteCount < 8) return commonArrayRangeEquals(a, aOffset, b, bOffset, byteCount)
++
++  // Compare eight bytes at a time. ByteBuffer.getLong() compiles to a single unaligned read.
++  val aBuffer = ByteBuffer.wrap(a)
++  val bBuffer = ByteBuffer.wrap(b)
++  var i = 0
++  while (i <= byteCount - 8) {
++    if (aBuffer.getLong(aOffset + i) != bBuffer.getLong(bOffset + i)) return false
++    i += 8
++  }
++  return commonArrayRangeEquals(a, aOffset + i, b, bOffset + i, byteCount - i)
++}
++
+ // TODO remove if https://youtrack.jetbrains.com/issue/KT-20641 provides a better solution
+ actual typealias ArrayIndexOutOfBoundsException = java.lang.ArrayIndexOutOfBoundsException
+ 
+diff --git a/okio/src/jvmMain/kotlin/okio/Buffer.kt b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+index 0fa10d7..0f86ddb 100644
+--- a/okio/src/jvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/jvmMain/kotlin/okio/Buffer.kt
+@@ -72,13 +72,22 @@ import okio.internal.commonWriteLong
+ import okio.internal.commonWriteShort
+ import okio.internal.commonWriteUtf8
+ import okio.internal.commonWriteUtf8CodePoint
++import okio.internal.SegmentIndex
+ 
+ actual class Buffer : BufferedSource, BufferedSink, Cloneable, ByteChannel {
+   @JvmField internal actual var head: Segment? = null
+ 
++  internal actual var segmentIndex: SegmentIndex? = null
++
++  internal actual var segmentIndexMissCount: Int = 0
++
+   @get:JvmName("size")
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      field = value
++      // Any size change may restructure the segment list; discard the cached index.
++      segmentIndex = null
++    }
+ 
+   override fun buffer() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+index f8019d1..ff4ca47 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/Buffer.kt
+@@ -67,12 +67,19 @@ import okio.internal.commonWriteLong
+ import okio.internal.commonWriteShort
+ import okio.internal.commonWriteUtf8
+ import okio.internal.commonWriteUtf8CodePoint
++import okio.internal.SegmentIndex
+ 
+ actual class Buffer : BufferedSource, BufferedSink {
+   internal actual var head: Segment? = null
+ 
++  internal actual var segmentIndex: SegmentIndex? = null
++
+   actual var size: Long = 0L
+-    internal set
++    internal set(value) {
++      field = value
++      // Any size change may restructure the segment list; discard the cached index.
++      segmentIndex = null
++    }
+ 
+   actual override val buffer: Buffer get() = this
+ 
+diff --git a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+index ffe9253..8e58c87 100644
+--- a/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
++++ b/okio/src/nonJvmMain/kotlin/okio/NonJvmPlatform.kt
+@@ -27,6 +27,14 @@ internal actual fun ByteArray.toUtf8String(): String = commonToUtf8String()
+ 
+ internal actual fun String.asUtf8ToByteArray(): ByteArray = commonAsUtf8ToByteArray()
+ 
++internal actual fun arrayRangeEquals(
++  a: ByteArray,
++  aOffset: Int,
++  b: ByteArray,
++  bOffset: Int,
++  byteCount: Int,
++): Boolean = commonArrayRangeEquals(a, aOffset, b, bOffset, byteCount)
++
+ actual open class ArrayIndexOutOfBoundsException actual constructor(
+   message: String?,
+ ) : IndexOutOfBoundsException(message)

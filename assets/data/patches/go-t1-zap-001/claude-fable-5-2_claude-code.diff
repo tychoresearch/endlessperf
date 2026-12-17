@@ -1,0 +1,324 @@
+diff --git a/zapcore/json_encoder.go b/zapcore/json_encoder.go
+index ce6838d..5539bf4 100644
+--- a/zapcore/json_encoder.go
++++ b/zapcore/json_encoder.go
+@@ -23,6 +23,7 @@ package zapcore
+ import (
+ 	"encoding/base64"
+ 	"math"
++	"math/bits"
+ 	"time"
+ 	"unicode/utf8"
+ 
+@@ -486,73 +487,256 @@ func (enc *jsonEncoder) appendFloat(val float64, bitSize int) {
+ // Unlike the standard library's encoder, it doesn't attempt to protect the
+ // user from browser vulnerabilities or JSONP-related problems.
+ func (enc *jsonEncoder) safeAddString(s string) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
+-			i++
+-			continue
+-		}
+-		r, size := utf8.DecodeRuneInString(s[i:])
+-		if enc.tryAddRuneError(r, size) {
+-			i++
+-			continue
++	for {
++		// Most strings need little or no escaping, so rather than
++		// inspecting and appending one byte at a time, find the longest
++		// prefix that can be copied as-is and append it in one go.
++		n := verbatimLen(s)
++		enc.buf.AppendString(s[:n])
++		if n == len(s) {
++			return
+ 		}
+-		enc.buf.AppendString(s[i : i+size])
+-		i += size
++		s = s[n:]
++		s = s[appendEscaped(enc.buf, s):]
+ 	}
+ }
+ 
+ // safeAddByteString is no-alloc equivalent of safeAddString(string(s)) for s []byte.
+ func (enc *jsonEncoder) safeAddByteString(s []byte) {
+-	for i := 0; i < len(s); {
+-		if enc.tryAddRuneSelf(s[i]) {
+-			i++
+-			continue
++	for {
++		n := verbatimLen(s)
++		enc.buf.Write(s[:n])
++		if n == len(s) {
++			return
++		}
++		s = s[n:]
++		s = s[appendEscaped(enc.buf, s):]
++	}
++}
++
++// verbatimLen returns the length of the longest prefix of s that can be
++// copied into a JSON string as-is: printable ASCII other than '"' and '\\',
++// and valid multi-byte UTF-8 sequences.
++// If it's shorter than s, the byte that follows it needs to be escaped.
++func verbatimLen[S []byte | string](s S) int {
++	rest := s
++scan:
++	for {
++		// The ASCII characters that don't need escaping are by far the
++		// most common input, so look at them eight at a time.
++		for len(rest) >= 8 {
++			m := specialMask(le64(rest))
++			if m == 0 && len(rest) >= 16 {
++				// Check two words per iteration while there's enough
++				// input left, which halves the loop overhead.
++				rest = rest[8:]
++				m = specialMask(le64(rest))
++			}
++			if m != 0 {
++				// Skip to the first special byte of the word.
++				rest = rest[bits.TrailingZeros64(m)>>3:]
++				break
++			}
++			rest = rest[8:]
++		}
++
++		if n := len(rest); n < 8 {
++			// Gather the last few bytes into a single word. Their order,
++			// and looking at some of them twice, doesn't matter:
++			// this only checks whether any of them is special.
++			var x uint64
++			switch {
++			case n >= 4:
++				x = uint64(le32(rest)) | uint64(le32(rest[n-4:]))<<32
++			case n > 0:
++				// Pad the word with spaces, which aren't special.
++				x = uint64(rest[0]) | uint64(rest[n>>1])<<8 | uint64(rest[n-1])<<16 | 0x2020202020<<24
++			default:
++				return len(s)
++			}
++			if specialMask(x) == 0 {
++				return len(s)
++			}
+ 		}
+-		r, size := utf8.DecodeRune(s[i:])
+-		if enc.tryAddRuneError(r, size) {
++
++		// Either rest starts with a special byte, or it's shorter than a
++		// word and has one somewhere. Go byte by byte to decide whether
++		// that's the end of the prefix, or valid UTF-8 to skip over.
++		for len(rest) > 0 {
++			if b := rest[0]; b >= utf8.RuneSelf {
++				n := multiByteLen(rest)
++				if n == 0 {
++					break scan
++				}
++				rest = rest[n:]
++			} else if b < 0x20 || b == '\\' || b == '"' {
++				break scan
++			} else {
++				rest = rest[1:]
++			}
++			if len(rest) >= 8 {
++				continue scan
++			}
++		}
++		return len(s)
++	}
++	return len(s) - len(rest)
++}
++
++// appendEscaped appends the JSON-escaped form of the leading bytes of s to
++// buf, and returns how many bytes of s it consumed. It stops in front of
++// the first byte that begins a run of bytes worth copying in bulk; see
++// verbatimLen.
++func appendEscaped[S []byte | string](buf *buffer.Buffer, s S) int {
++	i := 0
++	for i < len(s) {
++		switch b := s[i]; {
++		case b >= utf8.RuneSelf:
++			// Leave valid multi-byte sequences to the caller,
++			// and replace bytes that aren't part of one.
++			end := i + utf8.UTFMax
++			if end > len(s) {
++				end = len(s)
++			}
++			if multiByteLen(s[i:end]) > 0 {
++				return i
++			}
++			buf.AppendString(`\ufffd`)
++			i++
++		case b == '"':
++			buf.AppendString(`\"`)
++			i++
++		case b == '\\':
++			buf.AppendString(`\\`)
+ 			i++
+-			continue
++		case b >= 0x20:
++			// No escaping necessary. In text that's dense with escaped
++			// characters (say, JSON embedded in a string), the runs of
++			// bytes between them are too short for a bulk copy to pay
++			// off. Copy those here, byte by byte, and stop only if
++			// there's at least a full word to copy.
++			if len(s)-i < 8 {
++				buf.AppendByte(b)
++				i++
++				continue
++			}
++			m := specialMask(le64(s[i:]))
++			if m == 0 {
++				return i
++			}
++			for n := bits.TrailingZeros64(m) >> 3; n > 0; n-- {
++				buf.AppendByte(s[i])
++				i++
++			}
++		case b == '\n':
++			buf.AppendString(`\n`)
++			i++
++		case b == '\r':
++			buf.AppendString(`\r`)
++			i++
++		case b == '\t':
++			buf.AppendString(`\t`)
++			i++
++		default:
++			// Encode bytes < 0x20, except for the escape sequences above.
++			buf.AppendString(`\u00`)
++			buf.AppendByte(_hex[b>>4])
++			buf.AppendByte(_hex[b&0xF])
++			i++
++		}
++	}
++	return i
++}
++
++// multiByteLen returns the length of the longest prefix of s that consists
++// of valid multi-byte UTF-8 sequences only. A result of zero means that s
++// doesn't start with one: utf8.DecodeRune would report its first byte as
++// ASCII or as (utf8.RuneError, 1).
++func multiByteLen[S []byte | string](s S) int {
++	rest := s
++loop:
++	for len(rest) > 0 {
++		// The second byte of a sequence must be a continuation byte, and
++		// some leading bytes restrict it further to rule out overlong
++		// encodings, surrogate halves and values above utf8.MaxRune.
++		// See Table 3-7 of the Unicode Standard, or unicode/utf8.
++		lo, hi := byte(0x80), byte(0xBF)
++		switch b := rest[0]; {
++		case b < 0xC2:
++			// ASCII, a stray continuation byte, or an overlong encoding.
++			break loop
++		case b < 0xE0:
++			if len(rest) < 2 || rest[1] < lo || rest[1] > hi {
++				break loop
++			}
++			rest = rest[2:]
++		case b < 0xF0:
++			if b == 0xE0 {
++				lo = 0xA0
++			} else if b == 0xED {
++				hi = 0x9F
++			}
++			if len(rest) < 3 || rest[1] < lo || rest[1] > hi || !isContinuation(rest[2]) {
++				break loop
++			}
++			rest = rest[3:]
++		case b < 0xF5:
++			if b == 0xF0 {
++				lo = 0x90
++			} else if b == 0xF4 {
++				hi = 0x8F
++			}
++			if len(rest) < 4 || rest[1] < lo || rest[1] > hi ||
++				!isContinuation(rest[2]) || !isContinuation(rest[3]) {
++				break loop
++			}
++			rest = rest[4:]
++		default:
++			break loop
+ 		}
+-		enc.buf.Write(s[i : i+size])
+-		i += size
+ 	}
++	return len(s) - len(rest)
+ }
+ 
+-// tryAddRuneSelf appends b if it is valid UTF-8 character represented in a single byte.
+-func (enc *jsonEncoder) tryAddRuneSelf(b byte) bool {
+-	if b >= utf8.RuneSelf {
+-		return false
+-	}
+-	if b >= 0x20 && b != '\\' && b != '"' {
+-		enc.buf.AppendByte(b)
+-		return true
+-	}
+-	switch b {
+-	case '\\', '"':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte(b)
+-	case '\n':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('n')
+-	case '\r':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('r')
+-	case '\t':
+-		enc.buf.AppendByte('\\')
+-		enc.buf.AppendByte('t')
+-	default:
+-		// Encode bytes < 0x20, except for the escape sequences above.
+-		enc.buf.AppendString(`\u00`)
+-		enc.buf.AppendByte(_hex[b>>4])
+-		enc.buf.AppendByte(_hex[b&0xF])
+-	}
+-	return true
++// isContinuation reports whether b can follow the leading byte of a
++// multi-byte UTF-8 sequence.
++func isContinuation(b byte) bool {
++	return b&0xC0 == 0x80
+ }
+ 
+-func (enc *jsonEncoder) tryAddRuneError(r rune, size int) bool {
+-	if r == utf8.RuneError && size == 1 {
+-		enc.buf.AppendString(`\ufffd`)
+-		return true
+-	}
+-	return false
++const (
++	_lsb = 0x0101010101010101 // the least significant bit of every byte
++	_msb = 0x8080808080808080 // the most significant bit of every byte
++)
++
++// specialMask reports which of the eight bytes packed in x can't be copied
++// into a JSON string without a closer look: those that need escaping
++// (control characters, '"' and '\\') and those that aren't ASCII.
++//
++// If there aren't any, the result is zero. Otherwise, the most significant
++// bit is set in the lowest special byte of x, and may be set in the bytes
++// above it, special or not.
++func specialMask(x uint64) uint64 {
++	// The classic word-at-a-time tricks: subtracting from a byte borrows
++	// from its most significant bit only if the byte is smaller than what's
++	// subtracted or already has that bit set, and XOR turns the bytes equal
++	// to a given value into zeros, the only bytes smaller than one.
++	// A borrow may spill into the next byte, hence the caveat above.
++	ctrl := x - _lsb*0x20
++	quote := (x ^ _lsb*'"') - _lsb
++	backslash := (x ^ _lsb*'\\') - _lsb
++	return (x | ctrl | quote | backslash) & _msb
++}
++
++// le64 loads the first eight bytes of s as a little-endian word.
++func le64[S []byte | string](s S) uint64 {
++	_ = s[7] // bounds check hint to compiler
++	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
++		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
++}
++
++// le32 loads the first four bytes of s as a little-endian word.
++func le32[S []byte | string](s S) uint32 {
++	_ = s[3] // bounds check hint to compiler
++	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+ }

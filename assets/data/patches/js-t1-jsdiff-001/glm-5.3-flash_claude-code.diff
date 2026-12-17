@@ -1,0 +1,407 @@
+diff --git a/src/diff/base.js b/src/diff/base.js
+index b11e7e5..4b4990c 100644
+--- a/src/diff/base.js
++++ b/src/diff/base.js
+@@ -1,5 +1,27 @@
+ export default function Diff() {}
+ 
++// Kinds of edit segments in the shared segment lists used by the diff core.
++const SEG_COMMON = 0;
++const SEG_ADD = 1;
++const SEG_REMOVE = 2;
++
++// Sentinel stored in the per-diagonal frontier arrays for diagonals that hold
++// no (live) partial path. Token positions and segment indices are always > -2.
++const NO_PATH = -2;
++
++// Equality testers for the standard option shapes. These are fixed module-level
++// functions rather than per-call closures so that the scan's call sites stay
++// monomorphic and the engine can inline them into the match-extension loops.
++function equalsStrict(left, right) {
++  return left === right;
++}
++function equalsIgnoreCase(left, right) {
++  return left === right || left.toLowerCase() === right.toLowerCase();
++}
++function equalsViaHook(diff, left, right) {
++  return diff.equals(left, right);
++}
++
+ Diff.prototype = {
+   diff(oldString, newString, options = {}) {
+     let callback = options.callback;
+@@ -34,55 +56,186 @@ Diff.prototype = {
+       maxEditLength = Math.min(maxEditLength, options.maxEditLength);
+     }
+ 
+-    let bestPath = [{ newPos: -1, components: [] }];
++    // Equality tester, hoisted out of the match-extension hot loops. The plain
++    // strict-equality case (with or without case folding) is specialized;
++    // subclasses that override `equals` and per-call comparators keep using the
++    // general entry point.
++    let equalsFn;
++    if (!options.comparator && this.equals === Diff.prototype.equals) {
++      equalsFn = options.ignoreCase ? equalsIgnoreCase : equalsStrict;
++    } else {
++      equalsFn = function(left, right) { return equalsViaHook(self, left, right); };
++    }
++    // The diff itself is found with a greedy Myers-style scan: for increasing
++    // edit lengths, every diagonal that a partial path can occupy is advanced
++    // by one edit, then extended over any run of common values that follows.
++    //
++    // The frontier of partial paths is kept in one rolling array indexed by
++    // diagonal (V[k + offset]): V[d] holds, per diagonal, the furthest
++    // new-string position any partial path of the current edit length has
++    // reached. Which branch each surviving path took is recorded as one bit per
++    // examined diagonal, so the whole state is O(D) rather than a copy of every
++    // partial path's component list - which used to make diffs with many
++    // scattered changes slow far out of proportion to the number of changes.
++    // The winning path is recovered after the scan by reading its branch bits
++    // backwards, then replaying those edits forward.
++    const offset = maxEditLength + 2;
++    const V = new Int32Array(2 * maxEditLength + 5).fill(NO_PATH);
++    // Row d of the branch record occupies bits [d*(d+1)/2, (d+1)*(d+2)/2).
++    // The record grows with the scan (rounds actually examined), so short
++    // diffs between similar inputs never touch its full size.
++    let bitCap = 1024;
++    let branchBits = new Uint8Array((bitCap >> 3) + 8);
++
++    // Rebuilds the component list of the finishing path. The branch bits are
++    // read backwards to recover the edit sequence, which is then replayed
++    // forward over the token arrays, matching runs merged as they come.
++    function buildComponents(finishD) {
++      const delta = newLen - oldLen;
++      const decisions = new Int8Array(finishD);
++      let diagonalPath = delta;
++      for (let d = finishD; d > 0; d--) {
++        const sub = (diagonalPath + d) >> 1;
++        const bi = d * (d + 1) / 2 + sub;
++        const isRemove = (branchBits[bi >> 3] >> (bi & 7)) & 1;
++        decisions[d - 1] = isRemove;
++        diagonalPath += isRemove ? 1 : -1;
++      }
+ 
+-    // Seed editLength = 0, i.e. the content starts with the same values
+-    let oldPos = this.extractCommon(bestPath[0], newString, oldString, 0);
+-    if (bestPath[0].newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
++      const components = [];
++      // Appends a segment, merging into the previous one when the replay
++      // produced consecutive edits of the same kind (the scan records one
++      // segment per edit step, the output wants runs as single components).
++      function pushComponent(kind, count) {
++        const last = components[components.length - 1];
++        if (last && (last.added ? SEG_ADD : last.removed ? SEG_REMOVE : SEG_COMMON) === kind) {
++          last.count += count;
++        } else {
++          components.push(makeComponent(kind, count));
++        }
++      }
++      let newPos = -1, oldPos = -1;
++      while (newPos + 1 < newLen && oldPos + 1 < oldLen && equalsFn(newString[newPos + 1], oldString[oldPos + 1])) {
++        newPos++;
++        oldPos++;
++      }
++      if (newPos > -1) {
++        pushComponent(SEG_COMMON, newPos + 1);
++      }
++      for (let d = 0; d < finishD; d++) {
++        if (decisions[d]) {
++          pushComponent(SEG_REMOVE, 1);
++          oldPos++;
++        } else {
++          pushComponent(SEG_ADD, 1);
++          newPos++;
++        }
++        const commonStart = newPos;
++        while (newPos + 1 < newLen && oldPos + 1 < oldLen && equalsFn(newString[newPos + 1], oldString[oldPos + 1])) {
++          newPos++;
++          oldPos++;
++        }
++        if (newPos > commonStart) {
++          pushComponent(SEG_COMMON, newPos - commonStart);
++        }
++      }
++      return components;
++    }
++
++    function makeComponent(kind, count) {
++      if (kind === SEG_ADD) {
++        return {count: count, added: true, removed: undefined};
++      } else if (kind === SEG_REMOVE) {
++        return {count: count, added: undefined, removed: true};
++      } else {
++        return {count: count};
++      }
++    }
++
++    // Seed editLength = 0, i.e. the content starts with the same values. The
++    // bound collapses both token-array limits into one: extending to newPos+1
++    // needs newPos+1 < newLen and oldPos+1 < oldLen, i.e. newPos < end with
++    // end = min(newLen, oldLen) - 1 on the seed diagonal k = 0.
++    let newPos = -1;
++    const seedEnd = (newLen < oldLen ? newLen : oldLen) - 1;
++    while (newPos < seedEnd && equalsFn(newString[newPos + 1], oldString[newPos + 1])) {
++      newPos++;
++    }
++    V[offset] = newPos;
++    if (newPos + 1 >= newLen && newPos + 1 >= oldLen) {
+       // Identity per the equality and tokenizer
+       return done([{value: this.join(newString), count: newString.length}]);
+     }
+ 
+     // Main worker method. checks all permutations of a given edit length for acceptance.
+     function execEditLength() {
+-      for (let diagonalPath = -1 * editLength; diagonalPath <= editLength; diagonalPath += 2) {
+-        let basePath;
+-        let addPath = bestPath[diagonalPath - 1],
+-            removePath = bestPath[diagonalPath + 1],
+-            oldPos = (removePath ? removePath.newPos : 0) - diagonalPath;
+-        if (addPath) {
+-          // No one else is going to attempt to use this value, clear it
+-          bestPath[diagonalPath - 1] = undefined;
++      // Row editLength of the branch record starts here
++      const rowBase = editLength * (editLength + 1) / 2;
++      if (rowBase + editLength + 2 > bitCap) {
++        while (rowBase + editLength + 2 > bitCap) {
++          bitCap *= 2;
+         }
+-
+-        let canAdd = addPath && addPath.newPos + 1 < newLen,
+-            canRemove = removePath && 0 <= oldPos && oldPos < oldLen;
++        const newBits = new Uint8Array((bitCap >> 3) + 8);
++        newBits.set(branchBits);
++        branchBits = newBits;
++      }
++      // The scan completes exactly when a path reaches the end of both token
++      // arrays, which pins it to the diagonal newLen - oldLen; every other
++      // diagonal can skip the completion check. Reaching newPos = newLen - 1
++      // there puts oldPos = newPos - diagonalPath = oldLen - 1 as well, and a
++      // diagonal whose parity differs from the round's is not examined at all,
++      // so the index comparison alone filters every other round and diagonal.
++      const delta = newLen - oldLen;
++      const finalIndex = delta + offset;
++      for (let sub = 0; sub <= editLength; sub++) {
++        const diagonalPath = 2 * sub - editLength;
++        const index = diagonalPath + offset;
++        // Both predecessors can be read unconditionally: the slots just outside
++        // the live band were set to NO_PATH by the previous round's writes
++        const addPos = V[index - 1],
++            removePos = V[index + 1];
++        const canAdd = addPos !== NO_PATH && addPos + 1 < newLen,
++            canRemove = removePos !== NO_PATH && removePos - diagonalPath < oldLen;
++        const bi = rowBase + sub;
+         if (!canAdd && !canRemove) {
+           // If this path is a terminal then prune
+-          bestPath[diagonalPath] = undefined;
++          V[index] = NO_PATH;
+           continue;
+         }
+ 
+         // Select the diagonal that we want to branch from. We select the prior
+         // path whose position in the new string is the farthest from the origin
+         // and does not pass the bounds of the diff graph
+-        if (!canAdd || (canRemove && addPath.newPos < removePath.newPos)) {
+-          basePath = clonePath(removePath);
+-          self.pushComponent(basePath.components, undefined, true);
++        let branchPos;
++        if (!canAdd || (canRemove && addPos < removePos)) {
++          // Consume one value that is only in the old string
++          branchPos = removePos;
++          branchBits[bi >> 3] |= 1 << (bi & 7);
+         } else {
+-          basePath = addPath; // No need to clone, we've pulled it from the list
+-          basePath.newPos++;
+-          self.pushComponent(basePath.components, true, undefined);
++          // Consume one value that is only in the new string
++          branchPos = addPos + 1;
++          branchBits[bi >> 3] &= ~(1 << (bi & 7));
+         }
+ 
+-        oldPos = self.extractCommon(basePath, newString, oldString, diagonalPath);
++        // Extend the path over any values that are common from here on. The
++        // bound folds both token-array limits into one comparison: extending
++        // to newPos+1 needs newPos+1 < newLen and newPos - diagonalPath + 1 <
++        // oldLen, i.e. newPos < end with end = min(newLen - 1, oldLen - 1 +
++        // diagonalPath). The old position rides along as newPos - diagonalPath,
++        // so it needs no variable of its own.
++        const oldEndPlusK = oldLen - 1 + diagonalPath;
++        const end = oldEndPlusK < newLen - 1 ? oldEndPlusK : newLen - 1;
++        newPos = branchPos;
++        while (newPos < end && equalsFn(newString[newPos + 1], oldString[newPos - diagonalPath + 1])) {
++          newPos++;
++        }
+ 
+         // If we have hit the end of both strings, then we are done
+-        if (basePath.newPos + 1 >= newLen && oldPos + 1 >= oldLen) {
+-          return done(buildValues(self, basePath.components, newString, oldString, self.useLongestToken));
++        if (index === finalIndex && newPos === newLen - 1) {
++          return done(buildValues(self, buildComponents(editLength), newString, oldString, self.useLongestToken));
+         } else {
+           // Otherwise track this path as a potential candidate and continue.
+-          bestPath[diagonalPath] = basePath;
++          V[index] = newPos;
+         }
+       }
+ 
+@@ -115,37 +268,6 @@ Diff.prototype = {
+     }
+   },
+ 
+-  pushComponent(components, added, removed) {
+-    let last = components[components.length - 1];
+-    if (last && last.added === added && last.removed === removed) {
+-      // We need to clone here as the component clone operation is just
+-      // as shallow array clone
+-      components[components.length - 1] = {count: last.count + 1, added: added, removed: removed };
+-    } else {
+-      components.push({count: 1, added: added, removed: removed });
+-    }
+-  },
+-  extractCommon(basePath, newString, oldString, diagonalPath) {
+-    let newLen = newString.length,
+-        oldLen = oldString.length,
+-        newPos = basePath.newPos,
+-        oldPos = newPos - diagonalPath,
+-
+-        commonCount = 0;
+-    while (newPos + 1 < newLen && oldPos + 1 < oldLen && this.equals(newString[newPos + 1], oldString[oldPos + 1])) {
+-      newPos++;
+-      oldPos++;
+-      commonCount++;
+-    }
+-
+-    if (commonCount) {
+-      basePath.components.push({count: commonCount});
+-    }
+-
+-    basePath.newPos = newPos;
+-    return oldPos;
+-  },
+-
+   equals(left, right) {
+     if (this.options.comparator) {
+       return this.options.comparator(left, right);
+@@ -155,13 +277,19 @@ Diff.prototype = {
+     }
+   },
+   removeEmpty(array) {
+-    let ret = [];
++    // Fast path: nothing to drop, so the input array is reused as-is
+     for (let i = 0; i < array.length; i++) {
+-      if (array[i]) {
+-        ret.push(array[i]);
++      if (!array[i]) {
++        let ret = [];
++        for (let j = 0; j < array.length; j++) {
++          if (array[j]) {
++            ret.push(array[j]);
++          }
++        }
++        return ret;
+       }
+     }
+-    return ret;
++    return array;
+   },
+   castInput(value) {
+     return value;
+@@ -229,7 +357,3 @@ function buildValues(diff, components, newString, oldString, useLongestToken) {
+ 
+   return components;
+ }
+-
+-function clonePath(path) {
+-  return { newPos: path.newPos, components: path.components.slice(0) };
+-}
+diff --git a/src/diff/line.js b/src/diff/line.js
+index f9b4f49..b159efe 100644
+--- a/src/diff/line.js
++++ b/src/diff/line.js
+@@ -3,6 +3,32 @@ import {generateOptions} from '../util/params';
+ 
+ export const lineDiff = new Diff();
+ lineDiff.tokenize = function(value) {
++  const ignoreWhitespace = this.options.ignoreWhitespace,
++      newlineIsToken = this.options.newlineIsToken;
++
++  if (!ignoreWhitespace && !newlineIsToken) {
++    // Fast path for the default options: single scan that splits the string
++    // into lines and merges the separators into them in one step. Equivalent
++    // to the generic split-then-merge below (a \r\n separator rides at the end
++    // of its line; the trailing empty token of a newline-terminated value is
++    // dropped), but avoids the extra array and per-line concatenation -
++    // tokenizing is a meaningful part of diffLines' total cost on large inputs.
++    const retLines = [];
++    let lineStart = 0,
++        valueLen = value.length;
++    while (lineStart < valueLen) {
++      let lineEnd = value.indexOf('\n', lineStart);
++      if (lineEnd === -1) {
++        lineEnd = valueLen;
++      } else {
++        lineEnd++;
++      }
++      retLines.push(value.slice(lineStart, lineEnd));
++      lineStart = lineEnd;
++    }
++    return retLines;
++  }
++
+   let retLines = [],
+       linesAndNewlines = value.split(/(\n|\r\n)/);
+ 
+@@ -15,10 +41,10 @@ lineDiff.tokenize = function(value) {
+   for (let i = 0; i < linesAndNewlines.length; i++) {
+     let line = linesAndNewlines[i];
+ 
+-    if (i % 2 && !this.options.newlineIsToken) {
++    if (i % 2 && !newlineIsToken) {
+       retLines[retLines.length - 1] += line;
+     } else {
+-      if (this.options.ignoreWhitespace) {
++      if (ignoreWhitespace) {
+         line = line.trim();
+       }
+       retLines.push(line);
+diff --git a/src/diff/word.js b/src/diff/word.js
+index 6d8741d..13046f8 100644
+--- a/src/diff/word.js
++++ b/src/diff/word.js
+@@ -33,21 +33,28 @@ wordDiff.equals = function(left, right) {
+ };
+ wordDiff.tokenize = function(value) {
+   // All whitespace symbols except newline group into one token, each newline - in separate token
+-  let tokens = value.split(/([^\S\r\n]+|[()[\]{}'"\r\n]|\b)/);
++  const tokens = value.split(/([^\S\r\n]+|[()[\]{}'"\r\n]|\b)/);
+ 
+   // Join the boundary splits that we do not consider to be boundaries. This is primarily the extended Latin character set.
+-  for (let i = 0; i < tokens.length - 1; i++) {
+-    // If we have an empty string in the next field and we have only word chars before and after, merge
+-    if (!tokens[i + 1] && tokens[i + 2]
+-          && extendedWordChars.test(tokens[i])
++  // If we have an empty string in the next field and we have only word chars before and after, merge.
++  // Done as a linear compaction instead of repeated splicing, which went
++  // quadratic on word-heavy inputs.
++  const merged = [];
++  let i = 0;
++  while (i < tokens.length) {
++    let current = tokens[i];
++    while (i + 2 < tokens.length
++          && !tokens[i + 1] && tokens[i + 2]
++          && extendedWordChars.test(current)
+           && extendedWordChars.test(tokens[i + 2])) {
+-      tokens[i] += tokens[i + 2];
+-      tokens.splice(i + 1, 2);
+-      i--;
++      current += tokens[i + 2];
++      i += 2;
+     }
++    merged.push(current);
++    i++;
+   }
+ 
+-  return tokens;
++  return merged;
+ };
+ 
+ export function diffWords(oldStr, newStr, options) {

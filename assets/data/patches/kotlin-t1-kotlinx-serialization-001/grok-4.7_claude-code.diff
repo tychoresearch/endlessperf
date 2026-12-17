@@ -1,0 +1,561 @@
+diff --git a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+index a65716e..b1688d1 100644
+--- a/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
++++ b/formats/json-io/commonMain/src/kotlinx/serialization/json/io/internal/IoJsonStreams.kt
+@@ -34,7 +34,201 @@ internal class JsonToIoStreamWriter(private val sink: Sink) : InternalJsonWriter
+     }
+ }
+ 
+-internal class IoSerialReader(private val source: Source): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readCodePointValue()
++/**
++ * Bulk UTF-8 → UTF-16 reader.
++ *
++ * [Source.readCodePointValue] pulls one code point at a time. JSON payloads are overwhelmingly
++ * ASCII, so decoding straight into the lexer char buffer is several times faster and still matches
++ * code-point semantics: replacement characters for malformed sequences, one low surrogate buffered
++ * across a short read, and the same [EOFException] when a multi-byte sequence is cut off.
++ */
++internal class IoSerialReader(private val source: Source) : InternalJsonReader {
++    // Allocated on the first pull. Sized to the input when it is a Buffer smaller than the
++    // batch, so decoding many tiny documents does not allocate a 16 KiB scratch every call.
++    private var bytes: ByteArray? = null
++    private var pos = 0
++    private var limit = 0
++
++    // Low UTF-16 surrogate that did not fit in the previous read.
++    private var pendingLow: Char = '\u0000'
++    private var hasPendingLow = false
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        if (count <= 0) return 0
++        var charPos = bufferOffset
++        val charEnd = bufferOffset + count
++        while (charPos < charEnd) {
++            val scratch = bytes
++            if (scratch == null) {
++                if (!pull()) break
++                continue
++            }
++            val packed = decodeUtf8(scratch, pos, limit, buffer, charPos, charEnd)
++            val consumed = (packed ushr 32).toInt()
++            val written = packed.toInt()
++            pos += consumed
++            charPos += written
++            if (charPos == charEnd) break
++            if (pos < limit) {
++                if (!pull()) throwTruncated()
++            } else if (!pull()) {
++                break
++            }
++        }
++        return if (charPos == bufferOffset) -1 else charPos - bufferOffset
++    }
++
++    /** @return consumed in the high 32 bits, chars written in the low 32 bits. */
++    private fun decodeUtf8(
++        bytes: ByteArray,
++        byteIndex: Int,
++        byteLimit: Int,
++        chars: CharArray,
++        charIndex: Int,
++        charEnd: Int,
++    ): Long {
++        var i = byteIndex
++        var o = charIndex
++        if (hasPendingLow && o < charEnd) {
++            chars[o++] = pendingLow
++            hasPendingLow = false
++        }
++        while (i < byteLimit && o < charEnd) {
++            val b0 = bytes[i].toInt() and 0xFF
++            if (b0 < 0x80) {
++                chars[o++] = b0.toChar()
++                i++
++                while (i < byteLimit && o < charEnd) {
++                    val b = bytes[i].toInt() and 0xFF
++                    if (b >= 0x80) break
++                    chars[o++] = b.toChar()
++                    i++
++                }
++                continue
++            }
++            val needed: Int
++            val minCp: Int
++            val leadMask: Int
++            when {
++                b0 and 0xE0 == 0xC0 -> {
++                    needed = 2
++                    minCp = 0x80
++                    leadMask = 0x1F
++                }
++                b0 and 0xF0 == 0xE0 -> {
++                    needed = 3
++                    minCp = 0x800
++                    leadMask = 0x0F
++                }
++                b0 and 0xF8 == 0xF0 -> {
++                    needed = 4
++                    minCp = 0x10000
++                    leadMask = 0x07
++                }
++                else -> {
++                    chars[o++] = REPLACEMENT
++                    i++
++                    continue
++                }
++            }
++            if (i + needed > byteLimit) break
++            var cp = b0 and leadMask
++            var k = 1
++            var badAt = -1
++            while (k < needed) {
++                val bk = bytes[i + k].toInt() and 0xFF
++                if (bk and 0xC0 != 0x80) {
++                    badAt = k
++                    break
++                }
++                cp = (cp shl 6) or (bk and 0x3F)
++                k++
++            }
++            if (badAt >= 0) {
++                i += badAt
++                chars[o++] = REPLACEMENT
++                continue
++            }
++            i += needed
++            if (cp > 0x10FFFF || cp in 0xD800..0xDFFF || cp < minCp) {
++                chars[o++] = REPLACEMENT
++                continue
++            }
++            if (cp <= 0xFFFF) {
++                chars[o++] = cp.toChar()
++            } else {
++                chars[o++] = ((cp ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                val low = ((cp and 0x3FF) + LOW_SURROGATE_HEADER).toChar()
++                if (o < charEnd) {
++                    chars[o++] = low
++                } else {
++                    pendingLow = low
++                    hasPendingLow = true
++                }
++            }
++        }
++        val consumed = i - byteIndex
++        val written = o - charIndex
++        return (consumed.toLong() shl 32) or written.toLong()
++    }
++
++    private fun pull(): Boolean {
++        var scratch = bytes
++        if (scratch == null) {
++            val cap = scratchCap()
++            if (cap == 0) return false
++            scratch = ByteArray(cap)
++            bytes = scratch
++        }
++        val tail = limit - pos
++        if (tail > 0 && pos > 0) {
++            scratch.copyInto(scratch, destinationOffset = 0, startIndex = pos, endIndex = limit)
++        }
++        pos = 0
++        limit = tail
++        var got = false
++        while (limit < scratch.size) {
++            val n = source.readAtMostTo(scratch, limit, scratch.size)
++            if (n <= 0) break
++            limit += n
++            got = true
++        }
++        return got
++    }
++
++    private fun scratchCap(): Int {
++        val buffered = source
++        if (buffered is Buffer) {
++            val sz = buffered.size
++            if (sz <= 0L) return 0
++            if (sz < BYTE_BUFFER_SIZE) return sz.toInt()
++        }
++        return BYTE_BUFFER_SIZE
++    }
++
++    private fun throwTruncated(): Nothing {
++        val available = limit - pos
++        val lead = bytes!![pos].toInt() and 0xFF
++        val needed = when {
++            lead and 0xE0 == 0xC0 -> 2
++            lead and 0xF0 == 0xE0 -> 3
++            lead and 0xF8 == 0xF0 -> 4
++            else -> 1
++        }
++        // Buffer reports a sized EOFException; a streaming Source fails in require() with an empty one.
++        if (source is Buffer) {
++            val hex = "0123456789abcdef"
++            val rendered = "${hex[lead ushr 4]}${hex[lead and 0xF]}"
++            throw EOFException("size < $needed: $available (to read code point prefixed 0x$rendered)")
++        } else {
++            throw EOFException()
++        }
++    }
++
++    private companion object {
++        private const val BYTE_BUFFER_SIZE = 16 * 1024
++        private const val REPLACEMENT = '�'
++        private const val HIGH_SURROGATE_HEADER = 0xD800 - (0x10000 ushr 10)
++        private const val LOW_SURROGATE_HEADER = 0xDC00
++    }
+ }
+diff --git a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+index 78843cc..0665f76 100644
+--- a/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
++++ b/formats/json-okio/commonMain/src/kotlinx/serialization/json/okio/internal/OkioJsonStreams.kt
+@@ -33,8 +33,212 @@ internal class JsonToOkioStreamWriter(private val sink: BufferedSink) : Internal
+     }
+ }
+ 
+-internal class OkioSerialReader(private val source: BufferedSource): InternalJsonReaderCodePointImpl() {
+-    override fun exhausted(): Boolean = source.exhausted()
+-    override fun nextCodePoint(): Int = source.readUtf8CodePoint()
++/**
++ * Bulk UTF-8 → UTF-16 reader.
++ *
++ * [BufferedSource.readUtf8CodePoint] pulls one code point at a time (a virtual call plus a
++ * buffer read per character). JSON payloads are overwhelmingly ASCII, so decoding straight into
++ * the lexer char buffer is several times faster and still matches code-point semantics:
++ * replacement characters for malformed sequences, one low surrogate buffered across a short
++ * read, and the same [EOFException] when a multi-byte sequence is cut off at the end of input.
++ */
++internal class OkioSerialReader(private val source: BufferedSource) : InternalJsonReader {
++    // Allocated on the first pull. Sized to the input when it is a Buffer smaller than the
++    // batch, so decoding many tiny documents does not allocate a 16 KiB scratch every call.
++    private var bytes: ByteArray? = null
++    private var pos = 0
++    private var limit = 0
++
++    // Low UTF-16 surrogate that did not fit in the previous read.
++    private var pendingLow: Char = '\u0000'
++    private var hasPendingLow = false
++
++    override fun read(buffer: CharArray, bufferOffset: Int, count: Int): Int {
++        if (count <= 0) return 0
++        var charPos = bufferOffset
++        val charEnd = bufferOffset + count
++        while (charPos < charEnd) {
++            val scratch = bytes
++            if (scratch == null) {
++                if (!pull()) break
++                continue
++            }
++            val packed = decodeUtf8(scratch, pos, limit, buffer, charPos, charEnd)
++            val consumed = (packed ushr 32).toInt()
++            val written = packed.toInt()
++            pos += consumed
++            charPos += written
++            if (charPos == charEnd) break
++            if (pos < limit) {
++                // Incomplete sequence at the end of the scratch buffer: fetch more bytes, or fail
++                // exactly like readUtf8CodePoint once the upstream source is exhausted.
++                if (!pull()) throwTruncated()
++            } else if (!pull()) {
++                break
++            }
++        }
++        return if (charPos == bufferOffset) -1 else charPos - bufferOffset
++    }
++
++    /** @return `consumed.toLong() shl 32 or written` packed into an [Int] pair via a [Long]. */
++    private fun decodeUtf8(
++        bytes: ByteArray,
++        byteIndex: Int,
++        byteLimit: Int,
++        chars: CharArray,
++        charIndex: Int,
++        charEnd: Int,
++    ): Long {
++        var i = byteIndex
++        var o = charIndex
++        if (hasPendingLow && o < charEnd) {
++            chars[o++] = pendingLow
++            hasPendingLow = false
++        }
++        while (i < byteLimit && o < charEnd) {
++            val b0 = bytes[i].toInt() and 0xFF
++            if (b0 < 0x80) {
++                // ASCII run — the common case for JSON.
++                chars[o++] = b0.toChar()
++                i++
++                while (i < byteLimit && o < charEnd) {
++                    val b = bytes[i].toInt() and 0xFF
++                    if (b >= 0x80) break
++                    chars[o++] = b.toChar()
++                    i++
++                }
++                continue
++            }
++            val needed: Int
++            val minCp: Int
++            val leadMask: Int
++            when {
++                b0 and 0xE0 == 0xC0 -> {
++                    needed = 2
++                    minCp = 0x80
++                    leadMask = 0x1F
++                }
++                b0 and 0xF0 == 0xE0 -> {
++                    needed = 3
++                    minCp = 0x800
++                    leadMask = 0x0F
++                }
++                b0 and 0xF8 == 0xF0 -> {
++                    needed = 4
++                    minCp = 0x10000
++                    leadMask = 0x07
++                }
++                else -> {
++                    // Invalid lead byte: one replacement, consume a single byte.
++                    chars[o++] = REPLACEMENT
++                    i++
++                    continue
++                }
++            }
++            if (i + needed > byteLimit) break // incomplete; caller refills or reports EOF
++            var cp = b0 and leadMask
++            var k = 1
++            var badAt = -1
++            while (k < needed) {
++                val bk = bytes[i + k].toInt() and 0xFF
++                if (bk and 0xC0 != 0x80) {
++                    badAt = k
++                    break
++                }
++                cp = (cp shl 6) or (bk and 0x3F)
++                k++
++            }
++            if (badAt >= 0) {
++                // Consume bytes before the bad continuation; it is reprocessed next.
++                i += badAt
++                chars[o++] = REPLACEMENT
++                continue
++            }
++            i += needed
++            if (cp > 0x10FFFF || cp in 0xD800..0xDFFF || cp < minCp) {
++                chars[o++] = REPLACEMENT
++                continue
++            }
++            if (cp <= 0xFFFF) {
++                chars[o++] = cp.toChar()
++            } else {
++                chars[o++] = ((cp ushr 10) + HIGH_SURROGATE_HEADER).toChar()
++                val low = ((cp and 0x3FF) + LOW_SURROGATE_HEADER).toChar()
++                if (o < charEnd) {
++                    chars[o++] = low
++                } else {
++                    pendingLow = low
++                    hasPendingLow = true
++                }
++            }
++        }
++        val consumed = i - byteIndex
++        val written = o - charIndex
++        return (consumed.toLong() shl 32) or written.toLong()
++    }
++
++    /**
++     * Moves an unconsumed tail to the front of [bytes] and appends whatever the source can
++     * provide. Returns false when no additional byte was read.
++     */
++    private fun pull(): Boolean {
++        var scratch = bytes
++        if (scratch == null) {
++            val cap = scratchCap()
++            if (cap == 0) return false
++            scratch = ByteArray(cap)
++            bytes = scratch
++        }
++        val tail = limit - pos
++        if (tail > 0 && pos > 0) {
++            scratch.copyInto(scratch, destinationOffset = 0, startIndex = pos, endIndex = limit)
++        }
++        pos = 0
++        limit = tail
++        var got = false
++        while (limit < scratch.size) {
++            val n = source.read(scratch, limit, scratch.size - limit)
++            if (n <= 0) break
++            limit += n
++            got = true
++        }
++        return got
++    }
++
++    private fun scratchCap(): Int {
++        val buffered = source
++        if (buffered is Buffer) {
++            val sz = buffered.size
++            if (sz <= 0L) return 0
++            if (sz < BYTE_BUFFER_SIZE) return sz.toInt()
++        }
++        return BYTE_BUFFER_SIZE
++    }
++
++    private fun throwTruncated(): Nothing {
++        val available = limit - pos
++        val lead = bytes!![pos].toInt() and 0xFF
++        val needed = when {
++            lead and 0xE0 == 0xC0 -> 2
++            lead and 0xF0 == 0xE0 -> 3
++            lead and 0xF8 == 0xF0 -> 4
++            else -> 1
++        }
++        // Buffer reports a sized EOFException; RealBufferedSource fails in require() with an empty one.
++        if (source is Buffer) {
++            val hex = "0123456789abcdef"
++            val rendered = "${hex[lead ushr 4]}${hex[lead and 0xF]}"
++            throw EOFException("size < $needed: $available (to read code point prefixed 0x$rendered)")
++        } else {
++            throw EOFException()
++        }
++    }
++
++    private companion object {
++        private const val BYTE_BUFFER_SIZE = 16 * 1024
++        private const val REPLACEMENT = '�'
++        private const val HIGH_SURROGATE_HEADER = 0xD800 - (0x10000 ushr 10)
++        private const val LOW_SURROGATE_HEADER = 0xDC00
++    }
+ }
+ 
+diff --git a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+index f9b73a4..027451b 100644
+--- a/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
++++ b/formats/json/commonMain/src/kotlinx/serialization/json/internal/lexer/ReaderJsonLexer.kt
+@@ -41,6 +41,29 @@ internal fun ReaderJsonLexer(json: Json, reader: InternalJsonReader, buffer: Cha
+     else
+         ReaderJsonLexerWithComments(reader, buffer, json.configuration)
+ 
++/** Index of the next `"` or `\`, or -1. Split out so the long-string scan stays a tiny loop. */
++private fun scanQuoteOrEscape(buf: CharArray, start: Int, len: Int): Int {
++    var i = start
++    val wideEnd = len - 3
++    while (i < wideEnd) {
++        val c0 = buf[i]
++        if (c0 == STRING || c0 == STRING_ESC) return i
++        val c1 = buf[i + 1]
++        if (c1 == STRING || c1 == STRING_ESC) return i + 1
++        val c2 = buf[i + 2]
++        if (c2 == STRING || c2 == STRING_ESC) return i + 2
++        val c3 = buf[i + 3]
++        if (c3 == STRING || c3 == STRING_ESC) return i + 3
++        i += 4
++    }
++    while (i < len) {
++        val c = buf[i]
++        if (c == STRING || c == STRING_ESC) return i
++        i++
++    }
++    return -1
++}
++
+ internal open class ReaderJsonLexer(
+     val reader: InternalJsonReader,
+     val buffer: CharArray = CharArrayPoolBatchSize.take(),
+@@ -170,36 +193,75 @@ internal open class ReaderJsonLexer(
+ 
+     override fun consumeKeyString(): String {
+         /*
+-         * For strings we assume that escaped symbols are rather an exception, so firstly
+-         * we optimistically scan for closing quote via intrinsified and blazing-fast 'indexOf',
+-         * than do our pessimistic check for backslash and fallback to slow-path if necessary.
++         * One pass over the raw char buffer. Strings that fit in the current window (the common
++         * case) never allocate. A string that runs off the end is finished by [consumePlainTail],
++         * which is a separate small method so its scan can be optimized on its own.
++         * Escapes still go through [consumeString], so escape decoding and its errors stay put.
+          */
+         consumeNextToken(STRING)
+-        var current = currentPosition
+-        val closingQuote = indexOf('"', current)
+-        if (closingQuote == -1) {
+-            current = prefetchOrEof(current)
+-            if (current == -1) fail(TC_STRING)
+-            // it's also possible just to resize buffer,
+-            // instead of falling back to slow path,
+-            // not sure what is better
+-            else return consumeString(source, currentPosition, current)
++        val buf = buffer
++        var start = currentPosition
++        while (true) {
++            val len = source.length
++            var i = start
++            while (i < len) {
++                val c = buf[i]
++                if (c == STRING) {
++                    currentPosition = i + 1
++                    return buf.concatToString(start, i)
++                }
++                if (c == STRING_ESC) return consumeString(source, start, i)
++                i++
++            }
++            if (i == start) {
++                // Parked at the end of the window, no char consumed. Matches the old
++                // indexOf == -1 path: EOF here is "expected quotation mark".
++                val next = prefetchOrEof(start)
++                if (next == -1) fail(TC_STRING)
++                start = next
++                continue
++            }
++            return consumePlainTail(start, len)
+         }
+-        // Now we _optimistically_ know where the string ends (it might have been an escaped quote)
+-        for (i in current until closingQuote) {
+-            // Encountered escape sequence, should fallback to "slow" path and symmbolic scanning
+-            if (source[i] == STRING_ESC) {
+-                return consumeString(source, currentPosition, i)
++    }
++
++    /**
++     * The opening slice `[start, end)` of an unescaped string filled the window.
++     * Copy it and keep scanning subsequent batches until the closing quote or an escape.
++     */
++    private fun consumePlainTail(start: Int, end: Int): String {
++        val carried = StringBuilder(end - start + 64)
++        carried.append(buffer, start, end - start)
++        var from = end
++        while (true) {
++            currentPosition = from
++            val next = prefetchOrEof(from)
++            if (next == -1) fail("Unexpected EOF", next)
++            val buf = buffer
++            val len = source.length
++            val hit = scanQuoteOrEscape(buf, next, len)
++            if (hit >= 0) {
++                val c = buf[hit]
++                if (c == STRING) {
++                    currentPosition = hit + 1
++                    carried.append(buf, next, hit - next)
++                    return carried.toString()
++                }
++                escapedString.append(carried)
++                return consumeString(source, next, hit)
+             }
++            carried.append(buf, next, len - next)
++            from = len
+         }
+-        this.currentPosition = closingQuote + 1
+-        return substring(current, closingQuote)
+     }
+ 
+     override fun indexOf(char: Char, startPos: Int): Int {
+-        val src = source
+-        for (i in startPos until src.length) {
+-            if (src[i] == char) return i
++        val buf = buffer
++        val len = source.length
++        var i = startPos
++        while (i < len) {
++            if (buf[i] == char) return i
++            i++
+         }
+         return -1
+     }

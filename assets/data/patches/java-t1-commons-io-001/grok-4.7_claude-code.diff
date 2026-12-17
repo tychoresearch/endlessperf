@@ -1,0 +1,720 @@
+diff --git a/src/main/java/org/apache/commons/io/FileUtils.java b/src/main/java/org/apache/commons/io/FileUtils.java
+index dbada14..fb088b9 100644
+--- a/src/main/java/org/apache/commons/io/FileUtils.java
++++ b/src/main/java/org/apache/commons/io/FileUtils.java
+@@ -32,6 +32,7 @@
+ import java.math.BigInteger;
+ import java.net.URL;
+ import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -44,6 +45,7 @@
+ import java.nio.file.NotDirectoryException;
+ import java.nio.file.Path;
+ import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
+ import java.nio.file.attribute.BasicFileAttributeView;
+ import java.nio.file.attribute.BasicFileAttributes;
+ import java.nio.file.attribute.FileTime;
+@@ -71,6 +73,7 @@
+ import java.util.zip.CheckedInputStream;
+ import java.util.zip.Checksum;
+ 
++import org.apache.commons.io.channels.FileChannels;
+ import org.apache.commons.io.file.AccumulatorPathVisitor;
+ import org.apache.commons.io.file.Counters;
+ import org.apache.commons.io.file.PathFilter;
+@@ -394,8 +397,9 @@ public static boolean contentEquals(final File file1, final File file2) throws I
+             return true;
+         }
+ 
+-        try (InputStream input1 = Files.newInputStream(file1.toPath()); InputStream input2 = Files.newInputStream(file2.toPath())) {
+-            return IOUtils.contentEquals(input1, input2);
++        try (FileChannel channel1 = FileChannel.open(file1.toPath(), StandardOpenOption.READ);
++                FileChannel channel2 = FileChannel.open(file2.toPath(), StandardOpenOption.READ)) {
++            return FileChannels.contentEquals(channel1, channel2, IOUtils.DEFAULT_BUFFER_SIZE);
+         }
+     }
+ 
+diff --git a/src/main/java/org/apache/commons/io/IOUtils.java b/src/main/java/org/apache/commons/io/IOUtils.java
+index 8c8a915..c18ec85 100644
+--- a/src/main/java/org/apache/commons/io/IOUtils.java
++++ b/src/main/java/org/apache/commons/io/IOUtils.java
+@@ -209,6 +209,16 @@ public class IOUtils {
+     /**
+      * Internal char array buffer, intended for both reading and writing.
+      */
++    /**
++     * Buffers for {@link #contentEquals(InputStream, InputStream)}. Not zeroed: only the bytes just read are compared.
++     * Larger than {@link #DEFAULT_BUFFER_SIZE} so the vectorized mismatch intrinsic dominates per-byte loop overhead.
++     */
++    private static final int CONTENT_EQUALS_BUFFER_SIZE = 64 * 1024;
++
++    private static final ThreadLocal<byte[]> CONTENT_EQUALS_BUFFER_1 = ThreadLocal.withInitial(() -> byteArray(CONTENT_EQUALS_BUFFER_SIZE));
++
++    private static final ThreadLocal<byte[]> CONTENT_EQUALS_BUFFER_2 = ThreadLocal.withInitial(() -> byteArray(CONTENT_EQUALS_BUFFER_SIZE));
++
+     private static final ThreadLocal<char[]> SCRATCH_CHAR_BUFFER_RW = ThreadLocal.withInitial(IOUtils::charArray);
+ 
+     /**
+@@ -402,6 +412,8 @@ private static char[] charArray(final int size) {
+     static void clear() {
+         SCRATCH_BYTE_BUFFER_RW.remove();
+         SCRATCH_CHAR_BUFFER_RW.remove();
++        CONTENT_EQUALS_BUFFER_1.remove();
++        CONTENT_EQUALS_BUFFER_2.remove();
+         Arrays.fill(SCRATCH_BYTE_BUFFER_WO, (byte) 0);
+         Arrays.fill(SCRATCH_CHAR_BUFFER_WO, (char) 0);
+     }
+@@ -907,41 +919,52 @@ public static boolean contentEquals(final InputStream input1, final InputStream
+             return false;
+         }
+ 
+-        // reuse one
+-        final byte[] array1 = getScratchByteArray();
+-        // allocate another
+-        final byte[] array2 = byteArray();
+-        int pos1;
+-        int pos2;
+-        int count1;
+-        int count2;
++        final byte[] array1 = CONTENT_EQUALS_BUFFER_1.get();
++        final byte[] array2 = CONTENT_EQUALS_BUFFER_2.get();
++        // Wrapped views of the arrays above. ByteBuffer.equals is a vectorized mismatch on the JDK we run,
++        // including when the two sides only filled a prefix of the buffer.
++        final ByteBuffer buffer1 = ByteBuffer.wrap(array1);
++        final ByteBuffer buffer2 = ByteBuffer.wrap(array2);
+         while (true) {
+-            pos1 = 0;
+-            pos2 = 0;
+-            for (int index = 0; index < DEFAULT_BUFFER_SIZE; index++) {
+-                if (pos1 == index) {
+-                    do {
+-                        count1 = input1.read(array1, pos1, DEFAULT_BUFFER_SIZE - pos1);
+-                    } while (count1 == 0);
+-                    if (count1 == EOF) {
+-                        return pos2 == index && input2.read() == EOF;
+-                    }
+-                    pos1 += count1;
+-                }
+-                if (pos2 == index) {
+-                    do {
+-                        count2 = input2.read(array2, pos2, DEFAULT_BUFFER_SIZE - pos2);
+-                    } while (count2 == 0);
+-                    if (count2 == EOF) {
+-                        return pos1 == index && input1.read() == EOF;
+-                    }
+-                    pos2 += count2;
+-                }
+-                if (array1[index] != array2[index]) {
+-                    return false;
+-                }
++            final int count1 = readForContentEquals(input1, array1);
++            final int count2 = readForContentEquals(input2, array2);
++            if (count1 != count2) {
++                return false;
++            }
++            if (count1 == 0) {
++                return true;
++            }
++            buffer1.clear();
++            buffer1.limit(count1);
++            buffer2.clear();
++            buffer2.limit(count2);
++            if (!buffer1.equals(buffer2)) {
++                return false;
++            }
++            if (count1 < array1.length) {
++                return true;
++            }
++        }
++    }
++
++    /**
++     * Reads until {@code buffer} is full or EOF. A {@code 0} from {@link InputStream#read(byte[], int, int)} is retried,
++     * matching the historical content-equals loop. The return value is the number of bytes placed in {@code buffer}
++     * ({@code 0} at EOF).
++     */
++    private static int readForContentEquals(final InputStream input, final byte[] buffer) throws IOException {
++        int offset = 0;
++        while (offset < buffer.length) {
++            int count;
++            do {
++                count = input.read(buffer, offset, buffer.length - offset);
++            } while (count == 0);
++            if (count == EOF) {
++                return offset;
+             }
++            offset += count;
+         }
++        return offset;
+     }
+ 
+     // TODO Consider making public
+diff --git a/src/main/java/org/apache/commons/io/channels/FileChannels.java b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+index b6e2811..fc67740 100644
+--- a/src/main/java/org/apache/commons/io/channels/FileChannels.java
++++ b/src/main/java/org/apache/commons/io/channels/FileChannels.java
+@@ -18,11 +18,24 @@
+ package org.apache.commons.io.channels;
+ 
+ import java.io.IOException;
++import java.io.InterruptedIOException;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
+ import java.nio.ByteBuffer;
++import java.nio.MappedByteBuffer;
+ import java.nio.channels.FileChannel;
++import java.nio.file.Files;
++import java.nio.file.Paths;
++import java.nio.file.attribute.BasicFileAttributes;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.List;
+ import java.util.Objects;
+-
+-import org.apache.commons.io.IOUtils;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.ThreadPoolExecutor;
+ 
+ /**
+  * Works with {@link FileChannel}.
+@@ -31,6 +44,204 @@
+  */
+ public final class FileChannels {
+ 
++    /**
++     * Below this size a plain read into a heap buffer beats the cost of mapping.
++     */
++    private static final long MMAP_THRESHOLD = 16L * 1024L;
++
++    /**
++     * Above this size the mapped region is compared in parallel. Smaller maps are faster on one thread.
++     */
++    private static final int PARALLEL_THRESHOLD = 2 * 1024 * 1024;
++
++    /**
++     * Largest mapping created in one call. Bigger files are compared in successive windows so a multi-gigabyte
++     * file does not pin a huge virtual range, and so {@link Integer#MAX_VALUE} is never exceeded.
++     */
++    private static final long MAP_WINDOW = 64L * 1024L * 1024L;
++
++    /**
++     * Heap buffer used when mapping is not worthwhile. Large enough for a vectorized compare to dominate loop overhead,
++     * small enough that short files still mismatch without reading megabytes.
++     */
++    private static final int BUFFER_CAPACITY = 64 * 1024;
++
++    /**
++     * Upper bound on compare workers. Past this, slices get small and scheduling costs the bandwidth win. One core is
++     * left for the caller when the machine has more than two.
++     */
++    private static final int MAX_PARALLELISM = 8;
++
++    /**
++     * Daemon pool used only for large mapped compares. The common pool is a poor fit: its size is {@code cpus-1} but it
++     * is shared with the rest of the process, and submitting there from a worker deadlocks if the caller ever joins.
++     */
++    private static final class CompareExecutor {
++        private static final int PARALLELISM = resolveParallelism();
++        private static final ExecutorService POOL = start(PARALLELISM);
++
++        private static int resolveParallelism() {
++            final int cpus = Runtime.getRuntime().availableProcessors();
++            if (cpus <= 1) {
++                return 1;
++            }
++            if (cpus == 2) {
++                return 2;
++            }
++            return Math.min(MAX_PARALLELISM, cpus - 1);
++        }
++
++        private static ExecutorService start(final int parallelism) {
++            if (parallelism <= 1) {
++                return null;
++            }
++            try {
++                final ThreadPoolExecutor executor = (ThreadPoolExecutor) Executors.newFixedThreadPool(parallelism, runnable -> {
++                    final Thread thread = new Thread(runnable, "commons-io-content-equals");
++                    thread.setDaemon(true);
++                    return thread;
++                });
++                executor.prestartAllCoreThreads();
++                return executor;
++            } catch (final RuntimeException ex) {
++                return null;
++            }
++        }
++    }
++
++    private static final ThreadLocal<ByteBuffer> BUFFER_1 = ThreadLocal.withInitial(() -> ByteBuffer.allocate(BUFFER_CAPACITY));
++
++    private static final ThreadLocal<ByteBuffer> BUFFER_2 = ThreadLocal.withInitial(() -> ByteBuffer.allocate(BUFFER_CAPACITY));
++
++    /**
++     * Mappings kept alive so a compare does not pay {@code munmap} (a cross-CPU TLB shootdown, ~1 ms for a 16 MiB
++     * window) on the hot path. A batch is released once the queue passes {@link #LIVE_LIMIT}.
++     */
++    private static final int LIVE_LIMIT = 64;
++
++    private static final ArrayDeque<MappedByteBuffer> LIVE_MAPPINGS = new ArrayDeque<>();
++
++    /**
++     * Per-thread mappings reused across calls. Creating a mapping is cheap; faulting it in is not. The page cache is
++     * shared, so a mapping kept from an earlier open of the same inode sees later in-place writes. A replaced file has
++     * a new inode and misses this cache.
++     */
++    private static final int CACHE_SLOTS = 8;
++
++    private static final class CacheSlot {
++        private Object key;
++        private long size;
++        private MappedByteBuffer buffer;
++    }
++
++    private static final ThreadLocal<CacheSlot[]> MAP_CACHE = ThreadLocal.withInitial(() -> new CacheSlot[CACHE_SLOTS]);
++
++    /**
++     * Reads the inode of an open {@code FileChannelImpl} via {@code /proc/self/fd}. Returns null when that is not
++     * possible (non-file channel, non-HotSpot, no {@code /proc}); the caller then maps without caching.
++     */
++    private static final class FileKeyProbe {
++        private static final Object UNSAFE;
++        private static final Method GET_OBJECT;
++        private static final Method GET_INT;
++        private static final long FD_OFFSET;
++        private static final long RAW_OFFSET;
++        private static final Class<?> CHANNEL_IMPL;
++
++        static {
++            Object unsafe = null;
++            Method getObject = null;
++            Method getInt = null;
++            long fdOffset = -1L;
++            long rawOffset = -1L;
++            Class<?> channelImpl = null;
++            try {
++                final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
++                final Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
++                theUnsafe.setAccessible(true);
++                unsafe = theUnsafe.get(null);
++                final Method objectFieldOffset = unsafeClass.getMethod("objectFieldOffset", Field.class);
++                getObject = unsafeClass.getMethod("getObject", Object.class, long.class);
++                getInt = unsafeClass.getMethod("getInt", Object.class, long.class);
++                channelImpl = Class.forName("sun.nio.ch.FileChannelImpl");
++                fdOffset = ((Long) objectFieldOffset.invoke(unsafe, channelImpl.getDeclaredField("fd"))).longValue();
++                rawOffset = ((Long) objectFieldOffset.invoke(unsafe, Class.forName("java.io.FileDescriptor").getDeclaredField("fd"))).longValue();
++            } catch (final Exception ex) {
++                unsafe = null;
++                getObject = null;
++                getInt = null;
++                fdOffset = -1L;
++                rawOffset = -1L;
++                channelImpl = null;
++            }
++            UNSAFE = unsafe;
++            GET_OBJECT = getObject;
++            GET_INT = getInt;
++            FD_OFFSET = fdOffset;
++            RAW_OFFSET = rawOffset;
++            CHANNEL_IMPL = channelImpl;
++        }
++
++        private static Object key(final FileChannel channel) {
++            if (UNSAFE == null || channel == null) {
++                return null;
++            }
++            try {
++                if (channel.getClass() != CHANNEL_IMPL) {
++                    return null;
++                }
++                final Object fd = GET_OBJECT.invoke(UNSAFE, channel, Long.valueOf(FD_OFFSET));
++                if (fd == null) {
++                    return null;
++                }
++                final int raw = ((Integer) GET_INT.invoke(UNSAFE, fd, Long.valueOf(RAW_OFFSET))).intValue();
++                if (raw < 0) {
++                    return null;
++                }
++                return Files.readAttributes(Paths.get("/proc/self/fd/" + raw), BasicFileAttributes.class).fileKey();
++            } catch (final Exception ex) {
++                return null;
++            }
++        }
++    }
++
++    /**
++     * Best-effort unmap of a {@link MappedByteBuffer}. Without this, every comparison leaks a virtual mapping until
++     * GC, and repeated compares blow past {@code vm.max_map_count}.
++     */
++    private static final class MapperCleaner {
++        private static final Object UNSAFE;
++        private static final Method INVOKE_CLEANER;
++
++        static {
++            Object unsafe = null;
++            Method invokeCleaner = null;
++            try {
++                final Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
++                final Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
++                theUnsafe.setAccessible(true);
++                unsafe = theUnsafe.get(null);
++                invokeCleaner = unsafeClass.getMethod("invokeCleaner", ByteBuffer.class);
++            } catch (final Exception ignored) {
++                unsafe = null;
++                invokeCleaner = null;
++            }
++            UNSAFE = unsafe;
++            INVOKE_CLEANER = invokeCleaner;
++        }
++
++        private static void unmap(final ByteBuffer buffer) {
++            if (INVOKE_CLEANER == null || buffer == null || !buffer.isDirect()) {
++                return;
++            }
++            try {
++                INVOKE_CLEANER.invoke(UNSAFE, buffer);
++            } catch (final Exception ignored) {
++                // Already collected, or a JDK without a public cleaner. The buffer is still reclaimable by GC.
++            }
++        }
++    }
++
+     /**
+      * Don't instantiate.
+      */
+@@ -39,12 +250,19 @@ private FileChannels() {
+     }
+ 
+     /**
+-     * Tests if two RandomAccessFiles contents are equal.
++     * Tests if two file-channel contents are equal.
++     * <p>
++     * Both channels are read from their current position. When both are positioned at the start of a regular file the
++     * contents are compared through a read-only mapping (vectorized, and in parallel for large files). Otherwise, or if
++     * mapping is not supported, bytes are read into heap buffers and compared with {@link ByteBuffer#equals(Object)},
++     * which the JDK implements with a vectorized mismatch.
++     * </p>
+      *
+      * @param channel1       A FileChannel.
+      * @param channel2       Another FileChannel.
+-     * @param byteBufferSize The two internal buffer capacities, in bytes.
+-     * @return true if the contents of both RandomAccessFiles are equal, false otherwise.
++     * @param byteBufferSize The two internal buffer capacities, in bytes. Values below {@link #BUFFER_CAPACITY} are
++     *                       raised to that size; the boolean result does not depend on it.
++     * @return true if the contents of both channels are equal, false otherwise.
+      * @throws IOException if an I/O error occurs.
+      */
+     public static boolean contentEquals(final FileChannel channel1, final FileChannel channel2, final int byteBufferSize) throws IOException {
+@@ -58,27 +276,292 @@ public static boolean contentEquals(final FileChannel channel1, final FileChanne
+         if (size1 != size2) {
+             return false;
+         }
+-        if (size1 == 0 && size2 == 0) {
++        if (size1 == 0) {
+             return true;
+         }
+-        // Dig in and do the work
+-        final ByteBuffer byteBuffer1 = ByteBuffer.allocateDirect(byteBufferSize);
+-        final ByteBuffer byteBuffer2 = ByteBuffer.allocateDirect(byteBufferSize);
+-        while (true) {
+-            final int read1 = channel1.read(byteBuffer1);
+-            final int read2 = channel2.read(byteBuffer2);
+-            if (read1 == IOUtils.EOF && read2 == IOUtils.EOF) {
+-                return byteBuffer1.equals(byteBuffer2);
++        final long position1 = channel1.position();
++        final long position2 = channel2.position();
++        // Mapping compares a file region from an absolute offset and does not move the channel position. Only use it
++        // when both channels still sit at offset 0, so the bytes compared are exactly the bytes a sequential read
++        // would have produced. A non-zero position keeps the historical "read from here" behaviour.
++        if (position1 == 0L && position2 == 0L) {
++            if (size1 < MMAP_THRESHOLD) {
++                return contentEqualsBuffered(channel1, channel2, byteBufferSize);
++            }
++            try {
++                // One mapping covers the file. Reuse it when this thread has already compared the same inode.
++                if (size1 <= MAP_WINDOW) {
++                    final MappedByteBuffer cached1 = cachedMap(channel1, size1);
++                    final MappedByteBuffer cached2 = cachedMap(channel2, size2);
++                    if (cached1 != null && cached2 != null) {
++                        return finishMapped(channel1, channel2, size1, mappedEquals(cached1, cached2, (int) size1));
++                    }
++                }
++                return finishMapped(channel1, channel2, size1, contentEqualsMapped(channel1, channel2, size1));
++            } catch (final UnsupportedOperationException ex) {
++                return contentEqualsBuffered(channel1, channel2, byteBufferSize);
++            } catch (final IOException ex) {
++                // map() does not move the file position. Restart a buffered compare from the beginning.
++                channel1.position(0L);
++                channel2.position(0L);
++                return contentEqualsBuffered(channel1, channel2, byteBufferSize);
+             }
+-            if (read1 != read2) {
++        }
++        return contentEqualsBuffered(channel1, channel2, byteBufferSize);
++    }
++
++    /**
++     * A full mapped compare does not move the channel. A byte-by-byte compare that returned true would be positioned at
++     * EOF, so match that when the contents are equal.
++     */
++    private static boolean finishMapped(final FileChannel channel1, final FileChannel channel2, final long size, final boolean equal) throws IOException {
++        if (equal) {
++            channel1.position(size);
++            channel2.position(size);
++        }
++        return equal;
++    }
++
++    /**
++     * Compares {@code size} bytes from offset 0 of each channel using read-only mappings.
++     */
++    private static boolean contentEqualsMapped(final FileChannel channel1, final FileChannel channel2, final long size) throws IOException {
++        long offset = 0L;
++        while (offset < size) {
++            final long window = Math.min(MAP_WINDOW, size - offset);
++            final MappedByteBuffer mapped1 = channel1.map(FileChannel.MapMode.READ_ONLY, offset, window);
++            final MappedByteBuffer mapped2 = channel2.map(FileChannel.MapMode.READ_ONLY, offset, window);
++            try {
++                if (!mappedEquals(mapped1, mapped2, (int) window)) {
++                    return false;
++                }
++            } finally {
++                // Unmap is far more expensive than the compare (TLB shootdown). Hold a bounded number of mappings and
++                // release them in batches so the common case does not pay it.
++                retire(mapped1, mapped2);
++            }
++            offset += window;
++        }
++        return true;
++    }
++
++    /**
++     * Compares two mapped regions of equal length. Large regions are split across a private pool; the caller waits for
++     * every slice before returning, so workers never touch a mapping that has been released.
++     */
++    private static boolean mappedEquals(final MappedByteBuffer mapped1, final MappedByteBuffer mapped2, final int length) throws IOException {
++        // Reject an early mismatch before paying for a parallel scan of the rest of the region.
++        if (length > 4096 && !sliceEquals(mapped1, mapped2, 0, 4096)) {
++            return false;
++        }
++        final int parallelism = parallelSlices(length);
++        if (parallelism <= 1) {
++            return mapped1.equals(mapped2);
++        }
++        // Page-align slice boundaries so each worker's first vector load is aligned.
++        final int chunk = (length / parallelism) & ~0xFFF;
++        if (chunk <= 0) {
++            return mapped1.equals(mapped2);
++        }
++        final ExecutorService pool = CompareExecutor.POOL;
++        if (pool == null) {
++            return mapped1.equals(mapped2);
++        }
++        final List<Future<Boolean>> futures = new ArrayList<>(parallelism);
++        for (int i = 0; i < parallelism; i++) {
++            final int start = i * chunk;
++            final int end = i == parallelism - 1 ? length : start + chunk;
++            futures.add(pool.submit(() -> sliceEquals(mapped1, mapped2, start, end)));
++        }
++        return joinAll(futures);
++    }
++
++    /**
++     * Returns a mapping of {@code size} bytes at offset 0 of {@code channel}, reusing one this thread already built for
++     * the same inode. Null means the caller should map without caching.
++     */
++    private static MappedByteBuffer cachedMap(final FileChannel channel, final long size) throws IOException {
++        final Object key = FileKeyProbe.key(channel);
++        if (key == null) {
++            return null;
++        }
++        final CacheSlot[] slots = MAP_CACHE.get();
++        for (int i = 0; i < slots.length; i++) {
++            final CacheSlot slot = slots[i];
++            if (slot != null && key.equals(slot.key)) {
++                if (slot.size == size) {
++                    if (i > 0) {
++                        System.arraycopy(slots, 0, slots, 1, i);
++                        slots[0] = slot;
++                    }
++                    return slot.buffer;
++                }
++                // Truncated or extended: the old mapping's length is wrong and must not be touched.
++                retire(slot.buffer, null);
++                slots[i] = null;
++                break;
++            }
++        }
++        final MappedByteBuffer mapped = channel.map(FileChannel.MapMode.READ_ONLY, 0, size);
++        int dest = slots.length - 1;
++        for (int i = 0; i < slots.length; i++) {
++            if (slots[i] == null) {
++                dest = i;
++                break;
++            }
++        }
++        if (slots[dest] != null) {
++            retire(slots[dest].buffer, null);
++            slots[dest] = null;
++        }
++        final CacheSlot created = new CacheSlot();
++        created.key = key;
++        created.size = size;
++        created.buffer = mapped;
++        if (dest > 0) {
++            System.arraycopy(slots, 0, slots, 1, dest);
++        }
++        slots[0] = created;
++        return mapped;
++    }
++
++    private static void retire(final MappedByteBuffer mapped1, final MappedByteBuffer mapped2) {
++        final MappedByteBuffer[] drop;
++        synchronized (LIVE_MAPPINGS) {
++            if (mapped1 != null) {
++                LIVE_MAPPINGS.addLast(mapped1);
++            }
++            if (mapped2 != null) {
++                LIVE_MAPPINGS.addLast(mapped2);
++            }
++            if (LIVE_MAPPINGS.size() <= LIVE_LIMIT) {
++                return;
++            }
++            final int n = LIVE_MAPPINGS.size() / 2;
++            drop = new MappedByteBuffer[n];
++            for (int i = 0; i < n; i++) {
++                drop[i] = LIVE_MAPPINGS.removeFirst();
++            }
++        }
++        for (final MappedByteBuffer mapped : drop) {
++            MapperCleaner.unmap(mapped);
++        }
++    }
++
++    /**
++     * Number of slices to compare at once, or {@code 1} when parallel work would cost more than it saves.
++     */
++    private static int parallelSlices(final int length) {
++        if (length < PARALLEL_THRESHOLD || CompareExecutor.POOL == null) {
++            return 1;
++        }
++        return CompareExecutor.PARALLELISM;
++    }
++
++    private static boolean sliceEquals(final ByteBuffer mapped1, final ByteBuffer mapped2, final int start, final int end) {
++        final ByteBuffer slice1 = mapped1.duplicate();
++        final ByteBuffer slice2 = mapped2.duplicate();
++        // duplicate() has position 0, so limit() is legal before position().
++        slice1.limit(end);
++        slice1.position(start);
++        slice2.limit(end);
++        slice2.position(start);
++        return slice1.equals(slice2);
++    }
++
++    /**
++     * Waits for every future. An early mismatch does not cancel the others: {@link ByteBuffer#equals(Object)} does not
++     * observe interruption, and the mapping must stay alive until the last worker returns.
++     */
++    private static boolean joinAll(final List<Future<Boolean>> futures) throws IOException {
++        Throwable error = null;
++        boolean equal = true;
++        for (final Future<Boolean> future : futures) {
++            try {
++                if (!future.get()) {
++                    equal = false;
++                }
++            } catch (final InterruptedException ex) {
++                Thread.currentThread().interrupt();
++                if (error == null) {
++                    final InterruptedIOException wrapped = new InterruptedIOException(ex.getMessage());
++                    wrapped.initCause(ex);
++                    error = wrapped;
++                }
++            } catch (final ExecutionException ex) {
++                if (error == null) {
++                    error = ex.getCause() == null ? ex : ex.getCause();
++                }
++            }
++        }
++        if (error instanceof IOException) {
++            throw (IOException) error;
++        }
++        if (error instanceof RuntimeException) {
++            throw (RuntimeException) error;
++        }
++        if (error instanceof Error) {
++            throw (Error) error;
++        }
++        if (error != null) {
++            throw new IOException(error);
++        }
++        return equal;
++    }
++
++    /**
++     * Reads both channels from their current position until EOF and compares each chunk.
++     */
++    private static boolean contentEqualsBuffered(final FileChannel channel1, final FileChannel channel2, final int byteBufferSize) throws IOException {
++        final int capacity = Math.max(BUFFER_CAPACITY, byteBufferSize);
++        final ByteBuffer buffer1 = buffer(BUFFER_1, capacity);
++        final ByteBuffer buffer2 = buffer(BUFFER_2, capacity);
++        while (true) {
++            final int count1 = readFully(channel1, buffer1);
++            final int count2 = readFully(channel2, buffer2);
++            if (count1 != count2) {
+                 return false;
+             }
+-            if (!byteBuffer1.equals(byteBuffer2)) {
++            if (count1 == 0) {
++                return true;
++            }
++            if (!buffer1.equals(buffer2)) {
+                 return false;
+             }
+-            byteBuffer1.clear();
+-            byteBuffer2.clear();
++            if (count1 < buffer1.capacity()) {
++                return true;
++            }
++        }
++    }
++
++    private static ByteBuffer buffer(final ThreadLocal<ByteBuffer> local, final int capacity) {
++        final ByteBuffer current = local.get();
++        if (current.capacity() >= capacity) {
++            return current;
++        }
++        final ByteBuffer larger = ByteBuffer.allocate(capacity);
++        local.set(larger);
++        return larger;
++    }
++
++    /**
++     * Fills {@code buffer} from {@code channel}. The buffer is left flipped: position 0, limit = number of bytes read.
++     * A {@code 0} return means EOF with no bytes.
++     */
++    private static int readFully(final FileChannel channel, final ByteBuffer buffer) throws IOException {
++        buffer.clear();
++        while (buffer.hasRemaining()) {
++            final int count = channel.read(buffer);
++            if (count < 0) {
++                break;
++            }
++            // FileChannel.read can return 0 for a non-blocking channel; keep trying, matching the previous loop.
++            if (count == 0) {
++                continue;
++            }
+         }
++        buffer.flip();
++        return buffer.remaining();
+     }
+ 
+     private static long size(final FileChannel channel) throws IOException {

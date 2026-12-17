@@ -1,0 +1,162 @@
+diff --git a/include/fmt/core.h b/include/fmt/core.h
+index 1c9a4965..ccd65fe8 100644
+--- a/include/fmt/core.h
++++ b/include/fmt/core.h
+@@ -1845,9 +1845,15 @@ template <typename T> class buffer {
+         free_cap = capacity_ - size;
+         count = count < free_cap ? count : free_cap;
+       }
+-      // A loop is faster than memcpy on small sizes.
++      // A loop is faster than memcpy for small sizes but memcpy wins for
++      // larger ones where the per-byte overhead dominates.
+       T* out = ptr_ + size;
+-      for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      if (count >= 16 && !is_constant_evaluated() &&
++          std::is_trivially_copyable<T>::value) {
++        memcpy(out, begin, count * sizeof(T));
++      } else {
++        for (size_t i = 0; i < count; ++i) out[i] = static_cast<T>(begin[i]);
++      }
+       size_ += count;
+       begin += count;
+     }
+diff --git a/include/fmt/format-inl.h b/include/fmt/format-inl.h
+index 740ec21b..ed2744db 100644
+--- a/include/fmt/format-inl.h
++++ b/include/fmt/format-inl.h
+@@ -143,10 +143,11 @@ FMT_FUNC auto decimal_point_impl(locale_ref loc) -> Char {
+ #if FMT_USE_LOCALE
+ FMT_FUNC auto write_loc(appender out, loc_value value,
+                         const format_specs& specs, locale_ref loc) -> bool {
+-  auto locale = loc.get<std::locale>();
++  if (!loc) return false;  // The classic locale, no custom formatting.
+   // We cannot use the num_put<char> facet because it may produce output in
+   // a wrong encoding.
+   using facet = format_facet<std::locale>;
++  auto locale = loc.get<std::locale>();
+   if (std::has_facet<facet>(locale))
+     return use_facet<facet>(locale).put(out, value, specs);
+   return facet(locale).put(out, value, specs);
+diff --git a/include/fmt/format.h b/include/fmt/format.h
+index 922b16c2..e698d869 100644
+--- a/include/fmt/format.h
++++ b/include/fmt/format.h
+@@ -545,6 +545,32 @@ FMT_CONSTEXPR20 auto fill_n(T* out, Size count, char value) -> T* {
+   return out + count;
+ }
+ 
++// A fill_n overload for buffer appenders that writes to the underlying storage
++// instead of going through push_back one element at a time.
++template <typename T, typename Size>
++FMT_CONSTEXPR20 auto fill_n(basic_appender<T> out, Size count, T value)
++    -> basic_appender<T> {
++  if (is_constant_evaluated())
++    return fill_n<basic_appender<T>, Size, T>(out, count, value);
++  buffer<T>& buf = get_container(out);
++  size_t n = to_unsigned(count);
++  size_t remaining = n;
++  while (remaining > 0) {
++    buf.try_reserve(buf.size() + remaining);
++    size_t m = min_of(buf.capacity() - buf.size(), remaining);
++    if (m == 0) break;
++    T* p = buf.data() + buf.size();
++    if constexpr (sizeof(T) == 1 && std::is_trivially_copyable<T>::value) {
++      memset(p, static_cast<unsigned char>(static_cast<T>(value)), m);
++    } else {
++      for (size_t i = 0; i < m; ++i) p[i] = value;
++    }
++    buf.try_resize(buf.size() + m);
++    remaining -= m;
++  }
++  return out;
++}
++
+ template <typename T, typename V, typename OutputIt>
+ FMT_CONSTEXPR auto copy(basic_string_view<V> s, OutputIt out) -> OutputIt {
+   return copy<T>(s.begin(), s.end(), out);
+@@ -556,6 +582,30 @@ FMT_CONSTEXPR FMT_NOINLINE auto copy_noinline(InputIt begin, InputIt end,
+   return copy<OutChar>(begin, end, out);
+ }
+ 
++// Returns a pointer to the first byte in [begin, end) that is not ASCII or end
++// if the whole range is ASCII.
++FMT_CONSTEXPR20 inline auto find_ascii_end(const char* begin,
++                                           const char* end) -> const char* {
++  if (is_constant_evaluated()) {
++    for (auto p = begin; p != end; ++p)
++      if ((*p & 0x80) != 0) return p;
++    return end;
++  }
++  auto p = begin;
++  for (; p + 8 <= end; p += 8) {
++    uint64_t v;
++    memcpy(&v, p, 8);
++    if ((v & UINT64_C(0x8080808080808080)) != 0) {
++      while ((*reinterpret_cast<const unsigned char*>(p) & 0x80) == 0) ++p;
++      return p;
++    }
++  }
++  for (; p != end; ++p) {
++    if ((*reinterpret_cast<const unsigned char*>(p) & 0x80) != 0) return p;
++  }
++  return end;
++}
++
+ // A public domain branchless UTF-8 decoder by Christopher Wellons:
+ // https://github.com/skeeto/branchless-utf8
+ /* Decode the next character, c, from s, reporting errors in e.
+@@ -1954,6 +2004,9 @@ FMT_API auto is_printable(uint32_t cp) -> bool;
+ inline auto needs_escape(uint32_t cp) -> bool {
+   if (cp < 0x20 || cp == 0x7f || cp == '"' || cp == '\\') return true;
+   if FMT_CONSTEXPR20 (FMT_OPTIMIZE_SIZE > 1) return false;
++  // All ASCII code points other than the ones handled above are printable,
++  // so the (expensive) is_printable table walk can be skipped for them.
++  if (cp < 0x80) return false;
+   return !is_printable(cp);
+ }
+ 
+@@ -1977,6 +2030,17 @@ auto find_escape(const Char* begin, const Char* end)
+ inline auto find_escape(const char* begin, const char* end)
+     -> find_escape_result<char> {
+   if FMT_CONSTEXPR20 (!use_utf8) return find_escape<char>(begin, end);
++  // Fast path: ASCII characters cannot be part of a multi-byte sequence, so an
++  // all-ASCII range can be scanned byte by byte instead of via UTF-8 decoding.
++  auto ascii_end = find_ascii_end(begin, end);
++  if (ascii_end == end) {
++    for (auto* p = begin; p != end; ++p) {
++      auto cp = static_cast<uint32_t>(static_cast<unsigned char>(*p));
++      if (cp < 0x20 || cp == 0x7f || cp == '"' || cp == '\\')
++        return {p, p + 1, cp};
++    }
++    return {end, nullptr, 0};
++  }
+   auto result = find_escape_result<char>{end, nullptr, 0};
+   for_each_codepoint(string_view(begin, to_unsigned(end - begin)),
+                      [&](uint32_t cp, string_view sv) {
+@@ -2400,6 +2464,16 @@ FMT_CONSTEXPR auto write(OutputIt out, basic_string_view<Char> s,
+     return is_debug ? write_escaped_string(it, s) : copy<char>(s, it);
+   }
+ 
++  // Fast path: an all-ASCII string has one code unit per code point and the
++  // display width equals its size, so the scan for code points can be skipped.
++  if (!is_debug && specs.precision < 0 &&
++      find_ascii_end(s.data(), s.data() + s.size()) == s.data() + s.size()) {
++    return write_padded<char>(
++        out, specs, s.size(), [=](reserve_iterator<OutputIt> it) {
++          return copy<char>(s.data(), s.data() + s.size(), it);
++        });
++  }
++
+   size_t display_width_limit =
+       specs.precision < 0 ? SIZE_MAX : to_unsigned(specs.precision);
+   size_t display_width =
+@@ -2833,7 +2907,8 @@ template <typename Char, typename OutputIt, typename DecimalFP>
+ FMT_CONSTEXPR20 auto write_float(OutputIt out, const DecimalFP& f,
+                                  const format_specs& specs, sign s,
+                                  int exp_upper, locale_ref loc) -> OutputIt {
+-  if (is_constant_evaluated() || !FMT_USE_LOCALE) {
++  if (is_constant_evaluated() || !FMT_USE_LOCALE ||
++      (FMT_USE_LOCALE && !specs.localized())) {
+     return do_write_float<Char, fallback_digit_grouping<Char>>(out, f, specs, s,
+                                                                exp_upper, loc);
+   } else {
